@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-runtime"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Shared terminal sanitization, verified GitHub Releases self-updater, and cross-platform local IPC daemon primitives for BiteFoundry Rust CLI/TUI apps"
 license = "MIT"

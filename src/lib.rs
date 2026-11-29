@@ -1,8 +1,8 @@
 //! Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps.
 //!
 //! Provides:
-//! - [`safe_text`]: Zero-allocation terminal/agent output sanitization, safe OS-openable URL
-//!   validation, and SQL `LIKE` escaping.
+//! - [`safe_text`]: Zero-allocation terminal/agent output sanitization, Hangul NFD-to-NFC
+//!   composition, safe OS-openable URL validation, and SQL `LIKE` escaping.
 //! - [`util`]: Hex encoding, constant-time comparison, and path canonicalization helpers.
 //! - [`updater`] (feature `updater`, enabled by default): Verified GitHub Releases self-updater
 //!   with SHA-256 verification and atomic Windows/Unix binary replacement.
@@ -30,7 +30,8 @@ pub mod updater;
 pub mod daemon;
 
 pub use safe_text::{
-    escape_like, is_openable_url, sanitize_terminal_inline, sanitize_terminal_text,
+    compose_hangul_nfd, escape_like, is_openable_url, sanitize_terminal_inline,
+    sanitize_terminal_text,
 };
 pub use util::{
     canonicalize_existing_ancestor, constant_time_eq, hex_encode, strip_verbatim_prefix,
