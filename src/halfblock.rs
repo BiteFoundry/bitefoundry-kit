@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use image::{Rgba, RgbaImage};
-use ratatui::{
+use ratatui_core::{
     style::{Color, Style},
     text::{Line, Span},
 };

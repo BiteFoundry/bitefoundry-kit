@@ -7,7 +7,7 @@ use image::{
     codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
     DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat, Rgba, RgbaImage,
 };
-use ratatui::{layout::Rect, style::Color};
+use ratatui_core::{layout::Rect, style::Color};
 
 fn encode_test_png(img: &DynamicImage) -> Vec<u8> {
     let mut out = Vec::new();
