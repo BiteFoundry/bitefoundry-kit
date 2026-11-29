@@ -197,7 +197,10 @@ impl CanvasSurface {
 
     pub fn set_text_align(&mut self, align: &str) {
         let lower = align.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "left" | "right" | "center" | "start" | "end") {
+        if matches!(
+            lower.as_str(),
+            "left" | "right" | "center" | "start" | "end"
+        ) {
             self.state.text_align = lower;
         }
     }
@@ -255,12 +258,15 @@ impl CanvasSurface {
     fn make_paint(&self, rgba: [u8; 4]) -> Paint<'static> {
         let mut paint = Paint::default();
         let alpha = ((rgba[3] as f32 / 255.0) * self.state.global_alpha).clamp(0.0, 1.0);
-        paint.set_color(Color::from_rgba(
-            rgba[0] as f32 / 255.0,
-            rgba[1] as f32 / 255.0,
-            rgba[2] as f32 / 255.0,
-            alpha,
-        ).unwrap_or(Color::BLACK));
+        paint.set_color(
+            Color::from_rgba(
+                rgba[0] as f32 / 255.0,
+                rgba[1] as f32 / 255.0,
+                rgba[2] as f32 / 255.0,
+                alpha,
+            )
+            .unwrap_or(Color::BLACK),
+        );
         paint.anti_alias = true;
         paint
     }
@@ -292,8 +298,13 @@ impl CanvasSurface {
             return;
         };
         let paint = self.make_paint(self.state.fill_rgba);
-        self.pixmap
-            .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
         self.has_drawn = true;
     }
 
@@ -319,8 +330,13 @@ impl CanvasSurface {
         let mut paint = Paint::default();
         paint.set_color(Color::TRANSPARENT);
         paint.blend_mode = BlendMode::Clear;
-        self.pixmap
-            .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        self.pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     pub fn begin_path(&mut self) {
@@ -380,15 +396,7 @@ impl CanvasSurface {
         self.path_builder.quad_to(tcx, tcy, tx, ty);
     }
 
-    pub fn bezier_curve_to(
-        &mut self,
-        cp1x: f32,
-        cp1y: f32,
-        cp2x: f32,
-        cp2y: f32,
-        x: f32,
-        y: f32,
-    ) {
+    pub fn bezier_curve_to(&mut self, cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32) {
         if ![cp1x, cp1y, cp2x, cp2y, x, y].iter().all(|v| v.is_finite()) {
             return;
         }
@@ -414,7 +422,16 @@ impl CanvasSurface {
         if radius < 0.0 {
             return;
         }
-        self.ellipse(x, y, radius, radius, 0.0, start_angle, end_angle, counterclockwise);
+        self.ellipse(
+            x,
+            y,
+            radius,
+            radius,
+            0.0,
+            start_angle,
+            end_angle,
+            counterclockwise,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -620,7 +637,10 @@ fn parse_css_font(raw: &str) -> ParsedFont {
     for token in raw.split_whitespace() {
         let lower = token.to_ascii_lowercase();
         if !found_size {
-            if lower == "bold" || lower == "bolder" || matches!(lower.as_str(), "600" | "700" | "800" | "900") {
+            if lower == "bold"
+                || lower == "bolder"
+                || matches!(lower.as_str(), "600" | "700" | "800" | "900")
+            {
                 weight = "bold";
                 continue;
             }
@@ -632,17 +652,27 @@ fn parse_css_font(raw: &str) -> ParsedFont {
                 continue;
             }
             let size_part = lower.split('/').next().unwrap_or(&lower);
-            if let Some(num) = size_part.strip_suffix("px").and_then(|n| n.parse::<f32>().ok()) {
+            if let Some(num) = size_part
+                .strip_suffix("px")
+                .and_then(|n| n.parse::<f32>().ok())
+            {
                 size_px = num.clamp(4.0, 256.0);
                 found_size = true;
                 continue;
             }
-            if let Some(num) = size_part.strip_suffix("pt").and_then(|n| n.parse::<f32>().ok()) {
+            if let Some(num) = size_part
+                .strip_suffix("pt")
+                .and_then(|n| n.parse::<f32>().ok())
+            {
                 size_px = (num * 1.333).clamp(4.0, 256.0);
                 found_size = true;
                 continue;
             }
-            if let Some(num) = size_part.strip_suffix("rem").or_else(|| size_part.strip_suffix("em")).and_then(|n| n.parse::<f32>().ok()) {
+            if let Some(num) = size_part
+                .strip_suffix("rem")
+                .or_else(|| size_part.strip_suffix("em"))
+                .and_then(|n| n.parse::<f32>().ok())
+            {
                 size_px = (num * 16.0).clamp(4.0, 256.0);
                 found_size = true;
                 continue;

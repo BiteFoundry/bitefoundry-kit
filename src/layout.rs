@@ -1,8 +1,8 @@
 //! Pure Ratatui lossless text layout primitives: styled wrapping, wrapped tables,
 //! CJK display-width padding, and cursor-following single-line input windowing.
 
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui_core::style::Style;
+use ratatui_core::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Prefix spans prepended to the first and continuation lines of [`wrap_styled_spans`].
@@ -648,65 +648,60 @@ pub fn render_wrapped_table(spec: &TableSpec<'_>, max_width: usize) -> Vec<Line<
         out.push(Line::from(top));
     }
 
-    let render_row = |cells: &[Vec<Span<'static>>],
-                      default_style: Style,
-                      out: &mut Vec<Line<'static>>| {
-        let mut wrapped_cols: Vec<Vec<Line<'static>>> = Vec::with_capacity(cols);
-        for (c, &col_w) in col_widths.iter().enumerate() {
-            let cell_spans = cells
-                .get(c)
-                .map(|s| patch_cell_spans(s, default_style))
-                .unwrap_or_default();
-            let lines = if cell_spans.is_empty() {
-                vec![Line::default()]
-            } else {
-                wrap_styled_spans(&cell_spans, col_w, WrapPrefix::empty())
-            };
-            wrapped_cols.push(lines);
-        }
-
-        let row_height = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
-        for sub_row in 0..row_height {
-            let mut spans = spec.prefix.to_vec();
-            if spec.border == TableBorder::Box {
-                spans.push(Span::styled("│ ", spec.border_style));
-            }
+    let render_row =
+        |cells: &[Vec<Span<'static>>], default_style: Style, out: &mut Vec<Line<'static>>| {
+            let mut wrapped_cols: Vec<Vec<Line<'static>>> = Vec::with_capacity(cols);
             for (c, &col_w) in col_widths.iter().enumerate() {
-                if c > 0 {
-                    spans.push(Span::styled(" │ ", spec.border_style));
-                }
-                let align = spec
-                    .alignments
+                let cell_spans = cells
                     .get(c)
-                    .copied()
-                    .unwrap_or(TableAlign::Left);
-                let cell_line = wrapped_cols[c].get(sub_row);
-                let cell_w = cell_line.map(Line::width).unwrap_or(0);
-                let pad = col_w.saturating_sub(cell_w);
-                let (left_pad, right_pad) = match align {
-                    TableAlign::Left => (0, pad),
-                    TableAlign::Right => (pad, 0),
-                    TableAlign::Center => {
-                        let l = pad / 2;
-                        (l, pad.saturating_sub(l))
-                    }
+                    .map(|s| patch_cell_spans(s, default_style))
+                    .unwrap_or_default();
+                let lines = if cell_spans.is_empty() {
+                    vec![Line::default()]
+                } else {
+                    wrap_styled_spans(&cell_spans, col_w, WrapPrefix::empty())
                 };
-                if left_pad > 0 {
-                    spans.push(Span::styled(" ".repeat(left_pad), default_style));
-                }
-                if let Some(line) = cell_line {
-                    spans.extend(line.spans.iter().cloned());
-                }
-                if right_pad > 0 {
-                    spans.push(Span::styled(" ".repeat(right_pad), default_style));
-                }
+                wrapped_cols.push(lines);
             }
-            if spec.border == TableBorder::Box {
-                spans.push(Span::styled(" │", spec.border_style));
+
+            let row_height = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
+            for sub_row in 0..row_height {
+                let mut spans = spec.prefix.to_vec();
+                if spec.border == TableBorder::Box {
+                    spans.push(Span::styled("│ ", spec.border_style));
+                }
+                for (c, &col_w) in col_widths.iter().enumerate() {
+                    if c > 0 {
+                        spans.push(Span::styled(" │ ", spec.border_style));
+                    }
+                    let align = spec.alignments.get(c).copied().unwrap_or(TableAlign::Left);
+                    let cell_line = wrapped_cols[c].get(sub_row);
+                    let cell_w = cell_line.map(Line::width).unwrap_or(0);
+                    let pad = col_w.saturating_sub(cell_w);
+                    let (left_pad, right_pad) = match align {
+                        TableAlign::Left => (0, pad),
+                        TableAlign::Right => (pad, 0),
+                        TableAlign::Center => {
+                            let l = pad / 2;
+                            (l, pad.saturating_sub(l))
+                        }
+                    };
+                    if left_pad > 0 {
+                        spans.push(Span::styled(" ".repeat(left_pad), default_style));
+                    }
+                    if let Some(line) = cell_line {
+                        spans.extend(line.spans.iter().cloned());
+                    }
+                    if right_pad > 0 {
+                        spans.push(Span::styled(" ".repeat(right_pad), default_style));
+                    }
+                }
+                if spec.border == TableBorder::Box {
+                    spans.push(Span::styled(" │", spec.border_style));
+                }
+                out.push(Line::from(spans));
             }
-            out.push(Line::from(spans));
-        }
-    };
+        };
 
     if !spec.headers.is_empty() {
         render_row(spec.headers, spec.header_style, &mut out);
@@ -916,8 +911,7 @@ pub fn windowed_single_line_input(
     // Give any leftover width (e.g., from a wide CJK boundary on the right) back to the left side.
     let remaining = inner_budget.saturating_sub(used_l + used_r);
     if remaining > 0 {
-        let (expanded_left, expanded_w) =
-            take_suffix_clusters(&left_clusters, used_l + remaining);
+        let (expanded_left, expanded_w) = take_suffix_clusters(&left_clusters, used_l + remaining);
         before_cursor = expanded_left;
         used_l = expanded_w;
     }
@@ -934,7 +928,7 @@ pub fn windowed_single_line_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Color;
+    use ratatui_core::style::Color;
 
     fn lines_to_text(lines: &[Line<'_>]) -> String {
         lines
@@ -1055,7 +1049,9 @@ mod tests {
         let rows_2 = vec![
             vec![
                 vec![Span::raw("첫번째")],
-                vec![Span::raw("첫줄 내용\n둘째줄 상세한 한글 텍스트와 English words")],
+                vec![Span::raw(
+                    "첫줄 내용\n둘째줄 상세한 한글 텍스트와 English words",
+                )],
             ],
             vec![
                 vec![Span::raw("Alpha")],
@@ -1099,9 +1095,29 @@ mod tests {
         ]];
 
         let cases = [
-            (&headers_2, &rows_2, vec!["항목", "첫번째", "첫줄", "둘째줄", "Alpha", "긴한글단어"]),
-            (&headers_4, &rows_4, vec!["이름", "배포작업", "홍길동", "라인1", "라인2", "Release", "Verified"]),
-            (&headers_8, &rows_8, vec!["Col1", "Col8", "값1", "val4", "끝값8"]),
+            (
+                &headers_2,
+                &rows_2,
+                vec!["항목", "첫번째", "첫줄", "둘째줄", "Alpha", "긴한글단어"],
+            ),
+            (
+                &headers_4,
+                &rows_4,
+                vec![
+                    "이름",
+                    "배포작업",
+                    "홍길동",
+                    "라인1",
+                    "라인2",
+                    "Release",
+                    "Verified",
+                ],
+            ),
+            (
+                &headers_8,
+                &rows_8,
+                vec!["Col1", "Col8", "값1", "val4", "끝값8"],
+            ),
         ];
 
         for (headers, rows, must_contain) in cases {
@@ -1130,9 +1146,7 @@ mod tests {
 
                     // Check lossless token presence: in grid mode reconstruct each column vertically
                     // across wrapped sub-rows; in stacked fallback join lines directly.
-                    let is_grid = lines
-                        .iter()
-                        .any(|l| l.to_string().contains('│'));
+                    let is_grid = lines.iter().any(|l| l.to_string().contains('│'));
                     let reconstructed = if is_grid {
                         let mut per_col: Vec<String> = vec![String::new(); headers.len()];
                         for l in &lines {
@@ -1141,11 +1155,12 @@ mod tests {
                                 continue;
                             }
                             let parts: Vec<&str> = s.split('│').collect();
-                            let slice = if border == TableBorder::Box && parts.len() >= headers.len() + 2 {
-                                &parts[1..1 + headers.len()]
-                            } else {
-                                &parts[..parts.len().min(headers.len())]
-                            };
+                            let slice =
+                                if border == TableBorder::Box && parts.len() >= headers.len() + 2 {
+                                    &parts[1..1 + headers.len()]
+                                } else {
+                                    &parts[..parts.len().min(headers.len())]
+                                };
                             for (c, seg) in slice.iter().enumerate() {
                                 per_col[c].extend(seg.chars().filter(|ch| !ch.is_whitespace()));
                             }
@@ -1171,7 +1186,8 @@ mod tests {
                         let pipe_cols: Vec<Vec<usize>> = lines
                             .iter()
                             .filter_map(|l| {
-                                let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+                                let text: String =
+                                    l.spans.iter().map(|s| s.content.as_ref()).collect();
                                 if !text.contains('│') {
                                     return None;
                                 }
