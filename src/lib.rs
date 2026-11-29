@@ -1,6 +1,6 @@
-//! Shared semantic theme tokens, 14 curated built-in palettes, drop-in `.toml` theme loader,
-//! shared [`SemanticStyles`] style helpers, and live-preview Ratatui Theme Picker for BiteFoundry
-//! TUI applications.
+//! Shared semantic theme tokens, 16 curated built-in palettes, OSC 11 automatic terminal
+//! dark/light background detection, drop-in `.toml` theme loader, shared [`SemanticStyles`]
+//! style helpers, and live-preview Ratatui Theme Picker for BiteFoundry TUI applications.
 //!
 //! # Quick Example
 //!
@@ -9,9 +9,9 @@
 //!     discover_themes, resolve_from_catalog, SemanticStyles, ThemePickerState, ThemeTokens,
 //! };
 //!
-//! // Discover the 14 built-in themes (plus any user `.toml` themes in custom dirs).
+//! // Discover the 16 built-in themes (plus any user `.toml` themes in custom dirs).
 //! let catalog = discover_themes(&[]);
-//! assert_eq!(catalog.len(), 14);
+//! assert_eq!(catalog.len(), 16);
 //!
 //! // Resolve a theme by canonical name or alias.
 //! let tokens: ThemeTokens = resolve_from_catalog(&catalog, "catppuccin").unwrap();
@@ -28,11 +28,13 @@
 //! assert_eq!(picker.original_id(), Some("midnight-dark"));
 //! ```
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod builtin;
 pub mod color;
 pub mod loader;
+pub mod osc11;
 pub mod picker;
 pub mod styles;
 pub mod tokens;
@@ -40,10 +42,10 @@ pub mod tokens;
 pub use builtin::{
     ansi16, ansi256, builtin_entries, builtin_theme, catppuccin_latte, catppuccin_mocha,
     daylight_light, detect_terminal_theme, detect_terminal_tier, detect_terminal_tier_from,
-    display_label_for, dracula, everforest_dark, gruvbox_dark, gruvbox_light, is_no_color_env,
-    midnight_dark, no_color, nord, normalize_theme_id, obsidian_dark, resolve_builtin_alias,
-    rose_pine, terminal_default, tokyo_night, warm_paper, BuiltinThemeSpec, TerminalColorTier,
-    BUILTIN_THEMES,
+    display_label_for, dracula, editorial_dark, editorial_light, everforest_dark, gruvbox_dark,
+    gruvbox_light, is_no_color_env, midnight_dark, no_color, nord, normalize_theme_id,
+    obsidian_dark, resolve_builtin_alias, rose_pine, terminal_default, tokyo_night, warm_paper,
+    BuiltinThemeSpec, TerminalColorTier, BUILTIN_THEMES,
 };
 pub use color::{parse_color, ColorParseError};
 pub use loader::{
@@ -51,6 +53,10 @@ pub use loader::{
     resolve_from_catalog, resolve_named_theme, resolve_named_theme_with_no_color,
     resolve_theme_by_name, shared_themes_dir, NamedThemeResolution, ThemeCatalog, ThemeEntry,
     ThemeLoadError, ThemeSource,
+};
+pub use osc11::{
+    classify_luminance, probe_terminal_brightness, resolve_auto_theme, resolve_auto_theme_id,
+    TerminalBrightness, DEFAULT_OSC11_TIMEOUT,
 };
 pub use picker::{
     draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout, ThemePickerState,

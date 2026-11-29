@@ -252,7 +252,7 @@ pub fn load_theme_file(path: &Path) -> Result<ThemeEntry, ThemeLoadError> {
 
 /// Discovers built-in and user `.toml` themes from `dirs`.
 ///
-/// - Starts with all 14 curated built-in themes in display order.
+/// - Starts with all 16 curated built-in themes in display order.
 /// - Scans each directory in `dirs` in order; later directories override earlier ones.
 /// - User themes matching a built-in ID override it in-place with [`ThemeSource::User`].
 /// - Additional custom user themes are appended sorted alphabetically by ID.
@@ -304,6 +304,15 @@ pub fn discover_themes(dirs: &[&Path]) -> ThemeCatalog {
 pub fn resolve_from_catalog(catalog: &ThemeCatalog, name: &str) -> Option<ThemeTokens> {
     if let Some(entry) = catalog.get(name) {
         return Some(entry.tokens.clone());
+    }
+    if resolve_builtin_alias(name) == "editorial-auto" {
+        let brightness =
+            crate::osc11::probe_terminal_brightness(crate::osc11::DEFAULT_OSC11_TIMEOUT);
+        let target =
+            crate::osc11::resolve_auto_theme_id(brightness, "editorial-dark", "editorial-light");
+        if let Some(entry) = catalog.get(target) {
+            return Some(entry.tokens.clone());
+        }
     }
     builtin_theme(name)
 }
@@ -677,8 +686,8 @@ author-palette = ["#268bd2", "#2aa198"]
         let dirs = [shared.as_path(), app.as_path()];
         let catalog = discover_themes(&dirs);
 
-        // 14 built-ins (with `nord` replaced in-place) + 2 custom themes (`alpha`, `zeta`).
-        assert_eq!(catalog.len(), 16);
+        // 16 built-ins (with `nord` replaced in-place) + 2 custom themes (`alpha`, `zeta`).
+        assert_eq!(catalog.len(), 18);
 
         let nord_idx = catalog.index_of("nord").unwrap();
         assert_eq!(nord_idx, 10);
@@ -687,11 +696,11 @@ author-palette = ["#268bd2", "#2aa198"]
         assert_eq!(nord_entry.tokens.accent, Color::Rgb(255, 85, 0));
         assert!(matches!(nord_entry.source, ThemeSource::User(_)));
 
-        // Custom themes appear after the 14 built-ins, sorted alphabetically.
-        assert_eq!(catalog.entries[14].id, "alpha");
-        assert_eq!(catalog.entries[15].id, "zeta");
-        assert_eq!(catalog.entries[15].label, "Zeta App");
-        assert_eq!(catalog.entries[15].tokens.accent, Color::Rgb(171, 205, 239));
+        // Custom themes appear after the 16 built-ins, sorted alphabetically.
+        assert_eq!(catalog.entries[16].id, "alpha");
+        assert_eq!(catalog.entries[17].id, "zeta");
+        assert_eq!(catalog.entries[17].label, "Zeta App");
+        assert_eq!(catalog.entries[17].tokens.accent, Color::Rgb(171, 205, 239));
 
         // Direct name resolution respects overrides and terminal fallbacks.
         let resolved_nord = resolve_theme_by_name("nord", &dirs).unwrap();

@@ -1,4 +1,4 @@
-//! 14 curated built-in themes, terminal capability fallbacks (`ansi256`, `ansi16`, `no-color`),
+//! 16 curated built-in themes, terminal capability fallbacks (`ansi256`, `ansi16`, `no-color`),
 //! and canonical theme ID normalization & alias resolution.
 
 use ratatui::style::Color;
@@ -14,7 +14,7 @@ pub struct BuiltinThemeSpec {
     pub builder: fn() -> ThemeTokens,
 }
 
-/// Ordered list of all 14 curated built-in themes displayed in the Theme Picker.
+/// Ordered list of all 16 curated built-in themes displayed in the Theme Picker.
 pub const BUILTIN_THEMES: &[BuiltinThemeSpec] = &[
     BuiltinThemeSpec {
         id: "default",
@@ -86,6 +86,16 @@ pub const BUILTIN_THEMES: &[BuiltinThemeSpec] = &[
         label: "Rosé Pine",
         builder: rose_pine,
     },
+    BuiltinThemeSpec {
+        id: "editorial-dark",
+        label: "Editorial Dark",
+        builder: editorial_dark,
+    },
+    BuiltinThemeSpec {
+        id: "editorial-light",
+        label: "Editorial Light",
+        builder: editorial_light,
+    },
 ];
 
 /// Normalizes a theme identifier to lowercase kebab-case (underscore- and space-insensitive).
@@ -132,6 +142,9 @@ pub fn resolve_builtin_alias(name: &str) -> String {
         "dracula" => "dracula".to_string(),
         "everforest" | "everforest-dark" => "everforest-dark".to_string(),
         "rose-pine" | "rosepine" => "rose-pine".to_string(),
+        "editorial" | "editorial-dark" => "editorial-dark".to_string(),
+        "editorial-light" => "editorial-light".to_string(),
+        "editorial-auto" | "editorialauto" => "editorial-auto".to_string(),
         "ansi256" | "ansi-256" | "256" => "ansi256".to_string(),
         "ansi16" | "ansi-16" | "16" => "ansi16".to_string(),
         "no-color" | "nocolor" | "mono" | "monochrome" => "no-color".to_string(),
@@ -139,7 +152,7 @@ pub fn resolve_builtin_alias(name: &str) -> String {
     }
 }
 
-/// Returns all 14 curated built-in themes as [`ThemeEntry`] values in curated display order.
+/// Returns all 16 curated built-in themes as [`ThemeEntry`] values in curated display order.
 pub fn builtin_entries() -> Vec<ThemeEntry> {
     BUILTIN_THEMES
         .iter()
@@ -156,14 +169,22 @@ pub fn builtin_entries() -> Vec<ThemeEntry> {
         .collect()
 }
 
-/// Resolves a built-in theme (any of the 14 curated themes, terminal fallbacks `ansi256`/`ansi16`/`no-color`,
-/// or their aliases) by name.
+/// Resolves a built-in theme (any of the 16 curated themes, `"editorial-auto"`,
+/// terminal fallbacks `ansi256`/`ansi16`/`no-color`, or their aliases) by name.
 pub fn builtin_theme(name: &str) -> Option<ThemeTokens> {
     let canonical = resolve_builtin_alias(name);
     match canonical.as_str() {
         "ansi256" => return Some(ansi256()),
         "ansi16" => return Some(ansi16()),
         "no-color" => return Some(no_color()),
+        "editorial-auto" => {
+            return Some(
+                match crate::osc11::probe_terminal_brightness(crate::osc11::DEFAULT_OSC11_TIMEOUT) {
+                    Some(crate::osc11::TerminalBrightness::Light) => editorial_light(),
+                    Some(crate::osc11::TerminalBrightness::Dark) | None => editorial_dark(),
+                },
+            );
+        }
         _ => {}
     }
     BUILTIN_THEMES
@@ -242,6 +263,7 @@ pub fn display_label_for(name: &str) -> String {
     }
     match canonical.as_str() {
         "auto" => "Auto".to_string(),
+        "editorial-auto" => "Editorial Auto".to_string(),
         "ansi256" => "ANSI 256".to_string(),
         "ansi16" => "ANSI 16".to_string(),
         "no-color" => "No Color".to_string(),
@@ -974,6 +996,120 @@ pub fn rose_pine() -> ThemeTokens {
     }
 }
 
+/// 15. `editorial-dark` — Calm RTT-inspired editorial minimal dark palette.
+///
+/// Uses `Color::Reset` for `bg_canvas` and `bg_sidebar` so the host terminal's
+/// native background and translucency shine through, paired with a calibrated
+/// 4-step neutral contrast ladder (`#ffffff`, `#c8c8c8`, `#8c8c8c`, `#555555`)
+/// without relying on `Modifier::DIM`.
+pub fn editorial_dark() -> ThemeTokens {
+    let bg_elevated = Color::Rgb(28, 30, 36);
+    let bg_selected = Color::Rgb(55, 55, 61);
+    let fg_primary = Color::Rgb(255, 255, 255);
+    let fg_muted = Color::Rgb(140, 140, 140);
+    let border = Color::Rgb(85, 85, 85);
+    let accent = Color::Rgb(122, 162, 247);
+    ThemeTokens {
+        is_light: false,
+        no_color: false,
+        ansi16_only: false,
+        bg_canvas: Color::Reset,
+        bg_sidebar: Color::Reset,
+        bg_header: Color::Reset,
+        bg_composer: bg_elevated,
+        bg_elevated,
+        bg_selected,
+        bg_code: bg_elevated,
+        bg_card: bg_elevated,
+        fg_primary,
+        fg_secondary: Color::Rgb(200, 200, 200),
+        fg_muted,
+        fg_subtle: border,
+        accent,
+        accent_deep: Color::Rgb(61, 89, 161),
+        accent_soft: Color::Rgb(147, 197, 253),
+        success: Color::Rgb(52, 211, 153),
+        warning: Color::Rgb(251, 191, 36),
+        error: Color::Rgb(241, 76, 76),
+        info: Color::Rgb(56, 189, 248),
+        code_fg: Color::Rgb(251, 191, 36),
+        tag_fg: Color::Rgb(196, 181, 253),
+        tag_bg: bg_selected,
+        border,
+        border_focus: accent,
+        selection_bg: bg_selected,
+        selection_fg: fg_primary,
+        divider: border,
+        author_palette: [
+            Color::Rgb(52, 211, 153),
+            Color::Rgb(251, 191, 36),
+            Color::Rgb(192, 132, 252),
+            Color::Rgb(56, 189, 248),
+            Color::Rgb(241, 76, 76),
+            Color::Rgb(122, 162, 247),
+            Color::Rgb(251, 146, 60),
+            Color::Rgb(45, 212, 191),
+        ],
+    }
+}
+
+/// 16. `editorial-light` — Calm RTT-inspired editorial minimal light palette.
+///
+/// Uses `Color::Reset` for `bg_canvas` and `bg_sidebar` so the host terminal's
+/// native light background shines through, paired with a calibrated 4-step
+/// neutral contrast ladder (`#000000`, `#3c3c3c`, `#707070`, `#c4c4c4`)
+/// without relying on `Modifier::DIM`.
+pub fn editorial_light() -> ThemeTokens {
+    let bg_elevated = Color::Rgb(245, 246, 248);
+    let bg_selected = Color::Rgb(228, 228, 228);
+    let fg_primary = Color::Rgb(0, 0, 0);
+    let fg_muted = Color::Rgb(112, 112, 112);
+    let border = Color::Rgb(196, 196, 196);
+    let accent = Color::Rgb(37, 99, 235);
+    ThemeTokens {
+        is_light: true,
+        no_color: false,
+        ansi16_only: false,
+        bg_canvas: Color::Reset,
+        bg_sidebar: Color::Reset,
+        bg_header: Color::Reset,
+        bg_composer: bg_elevated,
+        bg_elevated,
+        bg_selected,
+        bg_code: bg_elevated,
+        bg_card: bg_elevated,
+        fg_primary,
+        fg_secondary: Color::Rgb(60, 60, 60),
+        fg_muted,
+        fg_subtle: border,
+        accent,
+        accent_deep: Color::Rgb(29, 78, 216),
+        accent_soft: Color::Rgb(3, 105, 161),
+        success: Color::Rgb(21, 128, 61),
+        warning: Color::Rgb(180, 83, 9),
+        error: Color::Rgb(198, 40, 40),
+        info: Color::Rgb(3, 105, 161),
+        code_fg: Color::Rgb(157, 23, 77),
+        tag_fg: accent,
+        tag_bg: bg_selected,
+        border,
+        border_focus: accent,
+        selection_bg: bg_selected,
+        selection_fg: fg_primary,
+        divider: border,
+        author_palette: [
+            Color::Rgb(21, 128, 61),
+            Color::Rgb(180, 83, 9),
+            Color::Rgb(109, 40, 217),
+            Color::Rgb(3, 105, 161),
+            Color::Rgb(198, 40, 40),
+            Color::Rgb(15, 118, 110),
+            Color::Rgb(194, 65, 12),
+            Color::Rgb(37, 99, 235),
+        ],
+    }
+}
+
 /// Terminal fallback palette for 256-color terminals (`TERM=*256color*`).
 pub fn ansi256() -> ThemeTokens {
     let bg_selected = Color::Indexed(237);
@@ -1113,9 +1249,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_all_14_curated_builtin_themes() {
+    fn exposes_all_16_curated_builtin_themes() {
         let entries = builtin_entries();
-        assert_eq!(entries.len(), 14);
+        assert_eq!(entries.len(), 16);
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1134,6 +1270,8 @@ mod tests {
                 "dracula",
                 "everforest-dark",
                 "rose-pine",
+                "editorial-dark",
+                "editorial-light",
             ]
         );
     }
@@ -1159,6 +1297,7 @@ mod tests {
             "warm-paper",
             "catppuccin-latte",
             "gruvbox-light",
+            "editorial-light",
         ] {
             assert!(
                 builtin_theme(id).unwrap().is_light,
@@ -1176,11 +1315,65 @@ mod tests {
             "dracula",
             "everforest-dark",
             "rose-pine",
+            "editorial-dark",
         ] {
             assert!(
                 !builtin_theme(id).unwrap().is_light,
                 "{id} should have is_light = false"
             );
+        }
+    }
+
+    #[test]
+    fn editorial_presets_use_transparent_canvas_and_calibrated_contrast() {
+        let dark = editorial_dark();
+        assert!(!dark.is_light);
+        assert!(!dark.is_terminal_inherit());
+        assert_eq!(dark.bg_canvas, Color::Reset);
+        assert_eq!(dark.bg_sidebar, Color::Reset);
+        assert_eq!(dark.bg_elevated, Color::Rgb(28, 30, 36));
+        assert_eq!(dark.bg_selected, Color::Rgb(55, 55, 61));
+        assert_ne!(dark.bg_selected, dark.bg_canvas);
+        assert_ne!(dark.bg_selected, dark.bg_elevated);
+        assert_eq!(dark.fg_primary, Color::Rgb(255, 255, 255));
+        assert_eq!(dark.fg_secondary, Color::Rgb(200, 200, 200));
+        assert_eq!(dark.fg_muted, Color::Rgb(140, 140, 140));
+        assert_eq!(dark.border, Color::Rgb(85, 85, 85));
+        assert_eq!(dark.accent, Color::Rgb(122, 162, 247));
+        assert_eq!(dark.error, Color::Rgb(241, 76, 76));
+        assert_eq!(dark.success, Color::Rgb(52, 211, 153));
+        assert_eq!(dark.warning, Color::Rgb(251, 191, 36));
+        assert_eq!(dark.info, Color::Rgb(56, 189, 248));
+
+        let light = editorial_light();
+        assert!(light.is_light);
+        assert!(!light.is_terminal_inherit());
+        assert_eq!(light.bg_canvas, Color::Reset);
+        assert_eq!(light.bg_sidebar, Color::Reset);
+        assert_eq!(light.bg_elevated, Color::Rgb(245, 246, 248));
+        assert_eq!(light.bg_selected, Color::Rgb(228, 228, 228));
+        assert_ne!(light.bg_selected, light.bg_canvas);
+        assert_ne!(light.bg_selected, light.bg_elevated);
+        assert_eq!(light.fg_primary, Color::Rgb(0, 0, 0));
+        assert_eq!(light.fg_secondary, Color::Rgb(60, 60, 60));
+        assert_eq!(light.fg_muted, Color::Rgb(112, 112, 112));
+        assert_eq!(light.border, Color::Rgb(196, 196, 196));
+        assert_eq!(light.accent, Color::Rgb(37, 99, 235));
+        assert_eq!(light.error, Color::Rgb(198, 40, 40));
+        assert_eq!(light.success, Color::Rgb(21, 128, 61));
+        assert_eq!(light.warning, Color::Rgb(180, 83, 9));
+        assert_eq!(light.info, Color::Rgb(3, 105, 161));
+
+        // Direct ID, alias, and editorial-auto resolution
+        assert_eq!(builtin_theme("editorial-dark"), Some(dark.clone()));
+        assert_eq!(builtin_theme("editorial"), Some(dark.clone()));
+        assert_eq!(builtin_theme("editorial_light"), Some(light.clone()));
+        let auto_resolved = builtin_theme("editorial-auto").unwrap();
+        assert!(auto_resolved == dark || auto_resolved == light);
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        {
+            assert_eq!(auto_resolved, dark);
         }
     }
 
@@ -1193,6 +1386,8 @@ mod tests {
         assert_eq!(builtin_theme("catppuccin"), Some(catppuccin_mocha()));
         assert_eq!(builtin_theme("TOKYO_NIGHT"), Some(tokyo_night()));
         assert_eq!(builtin_theme("Rosé Pine"), Some(rose_pine()));
+        assert_eq!(builtin_theme("editorial"), Some(editorial_dark()));
+        assert_eq!(builtin_theme("Editorial_Light"), Some(editorial_light()));
         assert_eq!(builtin_theme("ansi_256"), Some(ansi256()));
         assert_eq!(builtin_theme("ansi16"), Some(ansi16()));
         assert_eq!(builtin_theme("nocolor"), Some(no_color()));
@@ -1243,6 +1438,9 @@ mod tests {
         assert_eq!(display_label_for("catppuccin"), "Catppuccin Mocha");
         assert_eq!(display_label_for("TOKYO_NIGHT"), "Tokyo Night");
         assert_eq!(display_label_for("auto"), "Auto");
+        assert_eq!(display_label_for("editorial-auto"), "Editorial Auto");
+        assert_eq!(display_label_for("editorial-dark"), "Editorial Dark");
+        assert_eq!(display_label_for("editorial-light"), "Editorial Light");
         assert_eq!(display_label_for("ansi256"), "ANSI 256");
         assert_eq!(display_label_for("ansi16"), "ANSI 16");
         assert_eq!(display_label_for("nocolor"), "No Color");

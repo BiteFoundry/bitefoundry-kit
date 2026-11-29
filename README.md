@@ -1,13 +1,14 @@
 # bitefoundry-theme
 
-Shared semantic theme tokens, 14 curated built-in palettes, drop-in `.toml` theme loader, and live-preview Ratatui Theme Picker for BiteFoundry TUI applications (`teams`, `outlook`, `atlassian`, `obsidian`, `onenote`, `sharepoint`, `notion`).
+Shared semantic theme tokens, 16 curated built-in palettes, OSC 11 automatic terminal dark/light background detection, drop-in `.toml` theme loader, and live-preview Ratatui Theme Picker for BiteFoundry TUI applications (`teams`, `outlook`, `atlassian`, `obsidian`, `onenote`, `sharepoint`, `notion`).
 
 ## Features
 
 - **Semantic [`ThemeTokens`](src/tokens.rs) & [`SemanticStyles`](src/styles.rs)**: Unified surface, foreground, accent, status, border, selection, badge/pill, markdown, table, diff, and 8-slot author color tokens plus `Deref`-friendly `SemanticStyles` composition and 5-chip preview `swatches()`.
-- **14 Curated Built-in Themes** ([`src/builtin.rs`](src/builtin.rs)) plus terminal capability tier detection (`TerminalColorTier`, `detect_terminal_tier`, `display_label_for`), fallbacks (`ansi256`, `ansi16`, `no-color`), and forgiving alias resolution (`dark`, `light`, `catppuccin`, `clean_dark`, underscore/hyphen-insensitive).
+- **16 Curated Built-in Themes** ([`src/builtin.rs`](src/builtin.rs)) including RTT-inspired zero-canvas-fill `editorial-dark` and `editorial-light`, plus terminal capability tier detection (`TerminalColorTier`, `detect_terminal_tier`, `display_label_for`), fallbacks (`ansi256`, `ansi16`, `no-color`), and forgiving alias resolution (`dark`, `light`, `editorial`, `editorial-auto`, `catppuccin`, `clean_dark`, underscore/hyphen-insensitive).
+- **OSC 11 Automatic Dark/Light Probing** ([`src/osc11.rs`](src/osc11.rs)): Opt-out `osc11` Cargo feature (enabled by default, powered by `terminal-colorsaurus`) that probes the host terminal background brightness (`probe_terminal_brightness`, `resolve_auto_theme`, `classify_luminance`) with instant non-TTY / `NO_COLOR` short-circuiting so pipes and CI never block.
 - **Drop-in `.toml` Theme Loader** ([`src/loader.rs`](src/loader.rs)): Basalt-inspired partial overrides with optional `[palette]` tables, top-level or `[roles]` overrides, `snake_case`/`kebab-case` keys, `resolve_named_theme` precedence (`NO_COLOR` > CLI > config > fallback), and layered directory precedence (`shared` -> `app`).
-- **Live-Preview Theme Picker** ([`src/picker.rs`](src/picker.rs)): Centered Ratatui modal with instant live preview on `↑`/`↓`, live `/` filtering, 5-chip color swatches, `[Dark]`/`[Light]`/`[Term]`/`[User]` badges, and clean `Esc` revert.
+- **Live-Preview Theme Picker** ([`src/picker.rs`](src/picker.rs)): Centered Ratatui modal with instant live preview on `↑`/`↓`, live `/` filtering, 5-chip color swatches, `[Dark]`/`[Light]`/`[Term]`/`[User]` badges, mouse hit-testing (`ThemePickerLayout`), and clean `Esc` revert.
 
 ## Built-in Themes
 
@@ -27,6 +28,8 @@ Shared semantic theme tokens, 14 curated built-in palettes, drop-in `.toml` them
 | `dracula` | Dracula | Dark | Classic Dracula dark palette |
 | `everforest-dark` | Everforest Dark | Dark | Soft organic green Everforest Dark Medium |
 | `rose-pine` | Rosé Pine | Dark | Muted Soho Rosé Pine palette |
+| `editorial-dark` | Editorial Dark | Dark | Calm RTT-inspired zero-canvas-fill dark with 4-step neutral contrast |
+| `editorial-light` | Editorial Light | Light | Calm RTT-inspired zero-canvas-fill light with 4-step neutral contrast |
 
 ## Custom Drop-in `.toml` Themes
 
