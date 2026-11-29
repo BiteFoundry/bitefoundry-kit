@@ -1,0 +1,21 @@
+[package]
+name = "bitefoundry-tui-chrome"
+version = "0.1.0"
+edition = "2021"
+description = "Shared leaf TUI chrome, Korean 2-beolsik IME, CJK-safe modals, and panic-safe DEC 2026 terminal lifecycle primitives for BiteFoundry apps"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/bitefoundry-tui-chrome"
+
+[dependencies]
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-theme", rev = "6f5fdf49425cf64dcb73d7933ab1427428c6c827" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-tui-mouse", rev = "a33e362d5a7493818e39432fa5b0aabe18b3ffd1" }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
