@@ -3,12 +3,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitefoundry_theme::{
-    ansi16, ansi256, builtin_entries, builtin_theme, default_theme_dirs, detect_terminal_tier_from,
-    discover_app_themes, discover_themes, display_label_for, draw_theme_picker,
-    draw_theme_picker_layout, midnight_dark, no_color, parse_color, parse_theme_toml,
-    resolve_from_catalog, resolve_named_theme_with_no_color, resolve_theme_by_name,
-    terminal_default, NamedThemeResolution, SemanticStyles, StatusTone, TerminalColorTier,
-    ThemePickerLayout, ThemePickerState, ThemeSource, ThemeTokens,
+    ansi16, ansi256, builtin_entries, builtin_theme, classify_luminance, default_theme_dirs,
+    detect_terminal_tier_from, discover_app_themes, discover_themes, display_label_for,
+    draw_theme_picker, draw_theme_picker_layout, editorial_dark, editorial_light, midnight_dark,
+    no_color, parse_color, parse_theme_toml, probe_terminal_brightness, resolve_auto_theme,
+    resolve_auto_theme_id, resolve_from_catalog, resolve_named_theme_with_no_color,
+    resolve_theme_by_name, terminal_default, NamedThemeResolution, SemanticStyles, StatusTone,
+    TerminalBrightness, TerminalColorTier, ThemePickerLayout, ThemePickerState, ThemeSource,
+    ThemeTokens, DEFAULT_OSC11_TIMEOUT,
 };
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier, Style};
@@ -42,9 +44,9 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 #[test]
-fn all_14_curated_themes_and_fallbacks_have_valid_swatches() {
+fn all_16_curated_themes_and_fallbacks_have_valid_swatches() {
     let entries = builtin_entries();
-    assert_eq!(entries.len(), 14);
+    assert_eq!(entries.len(), 16);
     for entry in &entries {
         let resolved = builtin_theme(&entry.id).expect("built-in should resolve by id");
         assert_eq!(resolved, entry.tokens);
@@ -121,7 +123,7 @@ heading = "#00f0ff"
 
     let dirs = [shared.as_path(), app.as_path()];
     let catalog = discover_themes(&dirs);
-    assert_eq!(catalog.len(), 15);
+    assert_eq!(catalog.len(), 17);
 
     // Directory override precedence: app overrides shared on `dracula`.
     let dracula_entry = catalog.get("dracula").unwrap();
@@ -170,7 +172,7 @@ heading = "#00f0ff"
 
     // Clear filter and verify original revert ID is preserved.
     picker.clear_filter();
-    assert_eq!(picker.filtered.len(), 15);
+    assert_eq!(picker.filtered.len(), 17);
     assert_eq!(picker.original_id(), Some("cyberpunk-neon"));
 
     let _ = std::fs::remove_dir_all(&shared);
@@ -354,4 +356,77 @@ fn picker_layout_and_mouse_selection_flow_end_to_end() {
     assert_eq!(hit, 5);
     let preview = picker.select_filtered(hit).unwrap();
     assert_eq!(preview.id, "catppuccin-mocha");
+}
+
+#[test]
+fn osc11_auto_detection_and_editorial_presets_work_end_to_end() {
+    assert_eq!(classify_luminance(0, 0, 0), TerminalBrightness::Dark);
+    assert_eq!(
+        classify_luminance(u16::MAX, u16::MAX, u16::MAX),
+        TerminalBrightness::Light
+    );
+    assert_eq!(
+        resolve_auto_theme_id(
+            Some(TerminalBrightness::Light),
+            "editorial-dark",
+            "editorial-light"
+        ),
+        "editorial-light"
+    );
+    assert_eq!(
+        resolve_auto_theme_id(
+            Some(TerminalBrightness::Dark),
+            "editorial-dark",
+            "editorial-light"
+        ),
+        "editorial-dark"
+    );
+    assert_eq!(
+        resolve_auto_theme_id(None, "editorial-dark", "editorial-light"),
+        "editorial-dark"
+    );
+
+    let probed = probe_terminal_brightness(DEFAULT_OSC11_TIMEOUT);
+    let non_tty = !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || !std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if non_tty {
+        assert_eq!(probed, None);
+    }
+
+    let dark = editorial_dark();
+    let light = editorial_light();
+    assert_eq!(dark.bg_canvas, Color::Reset);
+    assert_eq!(light.bg_canvas, Color::Reset);
+    assert_ne!(dark.bg_selected, Color::Reset);
+    assert_ne!(light.bg_selected, Color::Reset);
+
+    let auto_tokens = resolve_auto_theme("editorial-dark", "editorial-light");
+    if non_tty {
+        assert_eq!(auto_tokens, dark);
+    } else {
+        assert!(auto_tokens == dark || auto_tokens == light);
+    }
+
+    let catalog = discover_themes(&[]);
+    let resolved_auto = resolve_from_catalog(&catalog, "editorial-auto").unwrap();
+    if non_tty {
+        assert_eq!(resolved_auto, dark);
+    } else {
+        assert!(resolved_auto == dark || resolved_auto == light);
+    }
+
+    let app_cfg = scratch_dir("editorial-auto");
+    let named = resolve_named_theme_with_no_color(Some("editorial-auto"), None, &app_cfg, false);
+    match named {
+        NamedThemeResolution::Resolved(tokens) => {
+            if non_tty {
+                assert_eq!(tokens, dark);
+            } else {
+                assert!(tokens == dark || tokens == light);
+            }
+        }
+        other => panic!("expected Resolved for editorial-auto, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&app_cfg);
 }

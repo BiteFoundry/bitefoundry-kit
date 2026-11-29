@@ -659,7 +659,7 @@ mod tests {
         let catalog = builtin_catalog();
         let mut state = ThemePickerState::new(catalog, "midnight-dark");
 
-        assert_eq!(state.filtered.len(), 14);
+        assert_eq!(state.filtered.len(), 16);
         state.push_filter_char('c');
         state.push_filter_char('a');
         state.push_filter_char('t');
@@ -677,7 +677,7 @@ mod tests {
         state.clear_filter();
         assert!(!state.filter_active);
         assert!(state.query.is_empty());
-        assert_eq!(state.filtered.len(), 14);
+        assert_eq!(state.filtered.len(), 16);
         assert_eq!(state.selected_entry().unwrap().id, "midnight-dark");
     }
 
@@ -703,7 +703,7 @@ mod tests {
                 .unwrap();
             let rendered = buffer_to_string(&terminal);
             assert!(
-                rendered.contains("Theme Picker (15)"),
+                rendered.contains("Theme Picker (17)"),
                 "missing title at {w}x{h}"
             );
             assert!(
@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(layout.modal_area, Rect::new(17, 1, 66, 22));
         assert_eq!(layout.filter_area, Rect::new(18, 2, 64, 1));
         assert_eq!(layout.list_area, Rect::new(18, 3, 64, 18));
-        assert_eq!(layout.row_rects.len(), 14);
+        assert_eq!(layout.row_rects.len(), 16);
 
         // Modal & filter boundary checks
         assert!(layout.is_in_modal(17, 1));
@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(state.scroll, 2);
 
         // Out-of-bounds returns None without mutating selected.
-        assert!(state.select_filtered(14).is_none());
+        assert!(state.select_filtered(16).is_none());
         assert!(state.select_filtered(999).is_none());
         assert_eq!(state.selected, 2);
 
@@ -1019,5 +1019,41 @@ mod tests {
         state.push_filter_char('z');
         assert!(state.filtered.is_empty());
         assert!(state.select_filtered(0).is_none());
+    }
+
+    #[test]
+    fn renders_editorial_dark_and_light_presets_cleanly_in_picker() {
+        let catalog = builtin_catalog();
+        for (id, label, badge, tokens) in [
+            (
+                "editorial-dark",
+                "Editorial Dark",
+                "[Dark]",
+                builtin::editorial_dark(),
+            ),
+            (
+                "editorial-light",
+                "Editorial Light",
+                "[Light]",
+                builtin::editorial_light(),
+            ),
+        ] {
+            let mut state = ThemePickerState::new(catalog.clone(), id);
+            for ch in "editorial".chars() {
+                state.push_filter_char(ch);
+            }
+            assert_eq!(state.filtered.len(), 2);
+            assert_eq!(state.selected_entry().unwrap().id, id);
+
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|f| draw_theme_picker(f, f.area(), &state, &tokens))
+                .unwrap();
+            let rendered = buffer_to_string(&terminal);
+            assert!(rendered.contains(&format!("▶ {label}")));
+            assert!(rendered.contains(badge));
+            assert!(rendered.contains("░░"));
+            assert!(rendered.contains("██"));
+        }
     }
 }
