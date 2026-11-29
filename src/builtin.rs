@@ -1,7 +1,7 @@
 //! 16 curated built-in themes, terminal capability fallbacks (`ansi256`, `ansi16`, `no-color`),
 //! and canonical theme ID normalization & alias resolution.
 
-use ratatui::style::Color;
+use ratatui_core::style::Color;
 
 use crate::loader::{ThemeEntry, ThemeSource};
 use crate::tokens::ThemeTokens;

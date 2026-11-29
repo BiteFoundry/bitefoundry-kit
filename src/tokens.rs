@@ -1,8 +1,133 @@
-//! Semantic color token palette shared across all BiteFoundry TUI applications.
+//! Semantic color token palette and native app [`BrandAccent`] DNA overlay shared
+//! across all BiteFoundry TUI applications.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui_core::style::{Color, Modifier, Style};
 
+use crate::builtin::TerminalColorTier;
+use crate::color::{color_to_rgb, quantize_color};
+use crate::osc11::{classify_luminance, TerminalBrightness};
 use crate::styles::{SemanticStyles, StatusTone};
+
+/// First-class native application brand DNA overlay holding paired light and dark
+/// surface colors for primary, secondary, and tertiary brand accents, interactive
+/// pills (resting + hovered), and editorial row selection.
+///
+/// Designed to be defined as a `const` per BiteFoundry TUI application (for example
+/// Google Docs Blue `#1A73E8` / `#669DF6`, Teal `#007B83` / `#4FD1C5`, Indigo
+/// `#5E35B1` / `#B39DDB`) and overlaid onto neutral presets (`editorial-light`,
+/// `editorial-dark`, `default`) via [`ThemeTokens::with_brand_accent`] or
+/// [`SemanticStyles::with_brand_accent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrandAccent {
+    /// Primary brand accent for light surfaces (e.g. `#1A73E8`).
+    pub primary_light: Color,
+    /// Primary brand accent for dark surfaces (e.g. `#669DF6`).
+    pub primary_dark: Color,
+    /// Secondary brand accent for light surfaces (e.g. `#007B83`).
+    pub secondary_light: Color,
+    /// Secondary brand accent for dark surfaces (e.g. `#4FD1C5`).
+    pub secondary_dark: Color,
+    /// Tertiary brand accent for light surfaces (e.g. `#5E35B1`).
+    pub tertiary_light: Color,
+    /// Tertiary brand accent for dark surfaces (e.g. `#B39DDB`).
+    pub tertiary_dark: Color,
+    /// Resting brand pill foreground on light surfaces.
+    pub pill_fg_light: Color,
+    /// Resting brand pill background on light surfaces.
+    pub pill_bg_light: Color,
+    /// Resting brand pill foreground on dark surfaces.
+    pub pill_fg_dark: Color,
+    /// Resting brand pill background on dark surfaces.
+    pub pill_bg_dark: Color,
+    /// Hovered brand pill foreground on light surfaces.
+    pub pill_hover_fg_light: Color,
+    /// Hovered brand pill background on light surfaces.
+    pub pill_hover_bg_light: Color,
+    /// Hovered brand pill foreground on dark surfaces.
+    pub pill_hover_fg_dark: Color,
+    /// Hovered brand pill background on dark surfaces.
+    pub pill_hover_bg_dark: Color,
+    /// Brand-tinted selection foreground on light surfaces.
+    pub selected_fg_light: Color,
+    /// Brand-tinted selection background on light surfaces.
+    pub selected_bg_light: Color,
+    /// Brand-tinted selection foreground on dark surfaces.
+    pub selected_fg_dark: Color,
+    /// Brand-tinted selection background on dark surfaces.
+    pub selected_bg_dark: Color,
+}
+
+impl BrandAccent {
+    /// Returns the primary brand accent color for the requested surface polarity.
+    pub const fn primary(&self, is_light: bool) -> Color {
+        if is_light {
+            self.primary_light
+        } else {
+            self.primary_dark
+        }
+    }
+
+    /// Returns the secondary brand accent color for the requested surface polarity.
+    pub const fn secondary(&self, is_light: bool) -> Color {
+        if is_light {
+            self.secondary_light
+        } else {
+            self.secondary_dark
+        }
+    }
+
+    /// Returns the tertiary brand accent color for the requested surface polarity.
+    pub const fn tertiary(&self, is_light: bool) -> Color {
+        if is_light {
+            self.tertiary_light
+        } else {
+            self.tertiary_dark
+        }
+    }
+
+    /// Returns `(fg, bg)` for the brand pill in resting or hovered state.
+    pub const fn pill(&self, is_light: bool, hovered: bool) -> (Color, Color) {
+        match (is_light, hovered) {
+            (true, false) => (self.pill_fg_light, self.pill_bg_light),
+            (true, true) => (self.pill_hover_fg_light, self.pill_hover_bg_light),
+            (false, false) => (self.pill_fg_dark, self.pill_bg_dark),
+            (false, true) => (self.pill_hover_fg_dark, self.pill_hover_bg_dark),
+        }
+    }
+
+    /// Returns `(fg, bg)` for brand-tinted row selection.
+    pub const fn selected(&self, is_light: bool) -> (Color, Color) {
+        if is_light {
+            (self.selected_fg_light, self.selected_bg_light)
+        } else {
+            (self.selected_fg_dark, self.selected_bg_dark)
+        }
+    }
+
+    /// Quantizes every color slot in this [`BrandAccent`] for the given [`TerminalColorTier`].
+    pub fn adapt_to_tier(&self, tier: TerminalColorTier) -> Self {
+        Self {
+            primary_light: quantize_color(self.primary_light, tier),
+            primary_dark: quantize_color(self.primary_dark, tier),
+            secondary_light: quantize_color(self.secondary_light, tier),
+            secondary_dark: quantize_color(self.secondary_dark, tier),
+            tertiary_light: quantize_color(self.tertiary_light, tier),
+            tertiary_dark: quantize_color(self.tertiary_dark, tier),
+            pill_fg_light: quantize_color(self.pill_fg_light, tier),
+            pill_bg_light: quantize_color(self.pill_bg_light, tier),
+            pill_fg_dark: quantize_color(self.pill_fg_dark, tier),
+            pill_bg_dark: quantize_color(self.pill_bg_dark, tier),
+            pill_hover_fg_light: quantize_color(self.pill_hover_fg_light, tier),
+            pill_hover_bg_light: quantize_color(self.pill_hover_bg_light, tier),
+            pill_hover_fg_dark: quantize_color(self.pill_hover_fg_dark, tier),
+            pill_hover_bg_dark: quantize_color(self.pill_hover_bg_dark, tier),
+            selected_fg_light: quantize_color(self.selected_fg_light, tier),
+            selected_bg_light: quantize_color(self.selected_bg_light, tier),
+            selected_fg_dark: quantize_color(self.selected_fg_dark, tier),
+            selected_bg_dark: quantize_color(self.selected_bg_dark, tier),
+        }
+    }
+}
 
 /// Semantic multi-surface, foreground, accent, and status color tokens for a TUI theme.
 ///
@@ -555,6 +680,350 @@ impl ThemeTokens {
     pub fn diff_context_style(&self) -> Style {
         self.muted_style()
     }
+
+    // -------------------------------------------------------------------------
+    // v0.4 light-surface detection, dynamic tier quantization & BrandAccent DNA
+    // -------------------------------------------------------------------------
+
+    /// Accurate light-surface detector.
+    ///
+    /// Inspects the concrete background surface (`bg_canvas`, falling back to
+    /// `bg_elevated` then `bg_sidebar`) using CIE `L*` perceptual lightness
+    /// (`> 0.5`). When all surfaces inherit the terminal (`Color::Reset`), infers
+    /// polarity from `fg_primary` (dark text implies a light surface) and falls
+    /// back to the `is_light` flag.
+    pub fn is_light(&self) -> bool {
+        if self.no_color {
+            return self.is_light;
+        }
+        for surface in [self.bg_canvas, self.bg_elevated, self.bg_sidebar] {
+            if let Some((r, g, b)) = color_to_rgb(surface) {
+                return matches!(
+                    classify_luminance(u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257),
+                    TerminalBrightness::Light
+                );
+            }
+        }
+        if let Some((r, g, b)) = color_to_rgb(self.fg_primary) {
+            return matches!(
+                classify_luminance(u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257),
+                TerminalBrightness::Dark
+            );
+        }
+        self.is_light
+    }
+
+    /// Returns `true` when this theme is a neutral transparent-surface preset
+    /// (`editorial-light`, `editorial-dark`, `default`, or `ansi16`) rather than a
+    /// full colored palette (`tokyo-night`, `catppuccin`, `gruvbox`, etc.).
+    pub(crate) fn is_neutral_preset(&self) -> bool {
+        !self.no_color
+            && self.bg_canvas == Color::Reset
+            && self.bg_sidebar == Color::Reset
+            && self.bg_header == Color::Reset
+    }
+
+    /// Quantizes every color field in this palette to the target
+    /// [`TerminalColorTier`] and enforces a contrast collision guard so
+    /// `fg_primary`, `fg_secondary`, and `accent` never collapse onto the same
+    /// quantized slot as `bg_canvas` or any container surface (`bg_sidebar`,
+    /// `bg_header`, `bg_composer`, `bg_elevated`, `bg_card`), and `selection_fg`
+    /// never collapses onto `bg_selected` / `selection_bg`.
+    pub fn adapt_to_tier(&self, tier: TerminalColorTier) -> ThemeTokens {
+        match tier {
+            TerminalColorTier::TrueColor => self.clone(),
+            TerminalColorTier::NoColor => ThemeTokens {
+                is_light: self.is_light(),
+                no_color: true,
+                ansi16_only: true,
+                bg_canvas: Color::Reset,
+                bg_sidebar: Color::Reset,
+                bg_header: Color::Reset,
+                bg_composer: Color::Reset,
+                bg_elevated: Color::Reset,
+                bg_selected: Color::Reset,
+                bg_code: Color::Reset,
+                bg_card: Color::Reset,
+                fg_primary: Color::Reset,
+                fg_secondary: Color::Reset,
+                fg_muted: Color::Reset,
+                fg_subtle: Color::Reset,
+                accent: Color::Reset,
+                accent_deep: Color::Reset,
+                accent_soft: Color::Reset,
+                success: Color::Reset,
+                warning: Color::Reset,
+                error: Color::Reset,
+                info: Color::Reset,
+                code_fg: Color::Reset,
+                tag_fg: Color::Reset,
+                tag_bg: Color::Reset,
+                border: Color::Reset,
+                border_focus: Color::Reset,
+                selection_bg: Color::Reset,
+                selection_fg: Color::Reset,
+                divider: Color::Reset,
+                author_palette: [Color::Reset; 8],
+            },
+            TerminalColorTier::Ansi256 | TerminalColorTier::Ansi16 => {
+                if self.no_color {
+                    return self.clone();
+                }
+                let light = self.is_light();
+                let focus_matches_accent = self.border_focus == self.accent;
+                let mut author_palette = [Color::Reset; 8];
+                for (dst, &src) in author_palette.iter_mut().zip(self.author_palette.iter()) {
+                    *dst = quantize_color(src, tier);
+                }
+                let mut out = ThemeTokens {
+                    is_light: light,
+                    no_color: false,
+                    ansi16_only: self.ansi16_only || tier == TerminalColorTier::Ansi16,
+                    bg_canvas: quantize_color(self.bg_canvas, tier),
+                    bg_sidebar: quantize_color(self.bg_sidebar, tier),
+                    bg_header: quantize_color(self.bg_header, tier),
+                    bg_composer: quantize_color(self.bg_composer, tier),
+                    bg_elevated: quantize_color(self.bg_elevated, tier),
+                    bg_selected: quantize_color(self.bg_selected, tier),
+                    bg_code: quantize_color(self.bg_code, tier),
+                    bg_card: quantize_color(self.bg_card, tier),
+                    fg_primary: quantize_color(self.fg_primary, tier),
+                    fg_secondary: quantize_color(self.fg_secondary, tier),
+                    fg_muted: quantize_color(self.fg_muted, tier),
+                    fg_subtle: quantize_color(self.fg_subtle, tier),
+                    accent: quantize_color(self.accent, tier),
+                    accent_deep: quantize_color(self.accent_deep, tier),
+                    accent_soft: quantize_color(self.accent_soft, tier),
+                    success: quantize_color(self.success, tier),
+                    warning: quantize_color(self.warning, tier),
+                    error: quantize_color(self.error, tier),
+                    info: quantize_color(self.info, tier),
+                    code_fg: quantize_color(self.code_fg, tier),
+                    tag_fg: quantize_color(self.tag_fg, tier),
+                    tag_bg: quantize_color(self.tag_bg, tier),
+                    border: quantize_color(self.border, tier),
+                    border_focus: quantize_color(self.border_focus, tier),
+                    selection_bg: quantize_color(self.selection_bg, tier),
+                    selection_fg: quantize_color(self.selection_fg, tier),
+                    divider: quantize_color(self.divider, tier),
+                    author_palette,
+                };
+
+                let surfaces = [
+                    out.bg_canvas,
+                    out.bg_sidebar,
+                    out.bg_header,
+                    out.bg_composer,
+                    out.bg_elevated,
+                    out.bg_card,
+                ];
+                let selection_bgs = [out.bg_selected, out.selection_bg];
+                let code_bgs = [out.bg_code, out.bg_canvas];
+                let tag_bgs = [out.tag_bg];
+
+                let fallbacks = TierFallbacks::for_tier(tier, light);
+
+                out.fg_primary =
+                    pick_non_colliding(out.fg_primary, &surfaces, fallbacks.fg_primary);
+                out.fg_secondary =
+                    pick_non_colliding(out.fg_secondary, &surfaces, fallbacks.fg_secondary);
+                out.accent = pick_non_colliding(out.accent, &surfaces, fallbacks.accent);
+                if focus_matches_accent {
+                    out.border_focus = out.accent;
+                } else {
+                    out.border_focus =
+                        pick_non_colliding(out.border_focus, &surfaces, fallbacks.accent);
+                }
+                out.selection_fg =
+                    pick_non_colliding(out.selection_fg, &selection_bgs, fallbacks.selection_fg);
+                out.code_fg = pick_non_colliding(out.code_fg, &code_bgs, fallbacks.code_fg);
+                out.tag_fg = pick_non_colliding(out.tag_fg, &tag_bgs, fallbacks.tag_fg);
+
+                out
+            }
+        }
+    }
+
+    /// Overlays a native application [`BrandAccent`] onto these tokens.
+    ///
+    /// When `apply_to_neutral_only` is `true`, the brand primary accent, focus border,
+    /// secondary soft accent, selection pair, and tag pill pair are applied cleanly on
+    /// neutral transparent-canvas presets (`editorial-light`, `editorial-dark`, `default`),
+    /// while full colored palettes (`tokyo-night`, `catppuccin`, `gruvbox`, etc.) are
+    /// preserved verbatim. Always leaves `no_color` themes untouched.
+    pub fn with_brand_accent(
+        &self,
+        brand: &BrandAccent,
+        apply_to_neutral_only: bool,
+    ) -> ThemeTokens {
+        if self.no_color {
+            return self.clone();
+        }
+        if apply_to_neutral_only && !self.is_neutral_preset() {
+            return self.clone();
+        }
+        let light = self.is_light();
+        let tier = if self.ansi16_only {
+            TerminalColorTier::Ansi16
+        } else {
+            TerminalColorTier::TrueColor
+        };
+        let adapted_brand = brand.adapt_to_tier(tier);
+        let primary = adapted_brand.primary(light);
+        let secondary = adapted_brand.secondary(light);
+        let (sel_fg, sel_bg) = adapted_brand.selected(light);
+        let (pill_fg, pill_bg) = adapted_brand.pill(light, false);
+
+        let mut out = self.clone();
+        out.accent = primary;
+        out.border_focus = primary;
+        out.accent_soft = secondary;
+        out.bg_selected = sel_bg;
+        out.selection_bg = sel_bg;
+        out.selection_fg = sel_fg;
+        out.tag_fg = pill_fg;
+        out.tag_bg = pill_bg;
+        out
+    }
+}
+
+struct TierFallbacks {
+    fg_primary: &'static [Color],
+    fg_secondary: &'static [Color],
+    accent: &'static [Color],
+    selection_fg: &'static [Color],
+    code_fg: &'static [Color],
+    tag_fg: &'static [Color],
+}
+
+impl TierFallbacks {
+    const fn for_tier(tier: TerminalColorTier, light: bool) -> Self {
+        match (tier, light) {
+            (TerminalColorTier::Ansi16, true) => Self {
+                fg_primary: &[Color::Black, Color::DarkGray, Color::Blue, Color::White],
+                fg_secondary: &[Color::DarkGray, Color::Black, Color::Blue, Color::White],
+                accent: &[
+                    Color::Blue,
+                    Color::Magenta,
+                    Color::Cyan,
+                    Color::Red,
+                    Color::Black,
+                ],
+                selection_fg: &[Color::Black, Color::White, Color::Blue, Color::LightYellow],
+                code_fg: &[Color::Magenta, Color::Blue, Color::Black, Color::White],
+                tag_fg: &[Color::Blue, Color::Magenta, Color::Black, Color::White],
+            },
+            (TerminalColorTier::Ansi16, false) => Self {
+                fg_primary: &[Color::White, Color::Gray, Color::LightCyan, Color::Black],
+                fg_secondary: &[Color::Gray, Color::White, Color::Cyan, Color::Black],
+                accent: &[
+                    Color::LightCyan,
+                    Color::LightBlue,
+                    Color::Cyan,
+                    Color::LightYellow,
+                    Color::White,
+                ],
+                selection_fg: &[
+                    Color::White,
+                    Color::Black,
+                    Color::LightYellow,
+                    Color::LightCyan,
+                ],
+                code_fg: &[Color::Yellow, Color::LightYellow, Color::White, Color::Cyan],
+                tag_fg: &[
+                    Color::LightMagenta,
+                    Color::LightCyan,
+                    Color::White,
+                    Color::Black,
+                ],
+            },
+            (_, true) => Self {
+                fg_primary: &[
+                    Color::Indexed(16),
+                    Color::Indexed(233),
+                    Color::Indexed(235),
+                    Color::Indexed(237),
+                    Color::Indexed(231),
+                ],
+                fg_secondary: &[
+                    Color::Indexed(238),
+                    Color::Indexed(236),
+                    Color::Indexed(234),
+                    Color::Indexed(16),
+                    Color::Indexed(231),
+                ],
+                accent: &[
+                    Color::Indexed(26),
+                    Color::Indexed(25),
+                    Color::Indexed(31),
+                    Color::Indexed(55),
+                    Color::Indexed(16),
+                ],
+                selection_fg: &[
+                    Color::Indexed(16),
+                    Color::Indexed(232),
+                    Color::Indexed(231),
+                    Color::Indexed(255),
+                ],
+                code_fg: &[Color::Indexed(127), Color::Indexed(25), Color::Indexed(16)],
+                tag_fg: &[Color::Indexed(26), Color::Indexed(55), Color::Indexed(16)],
+            },
+            (_, false) => Self {
+                fg_primary: &[
+                    Color::Indexed(231),
+                    Color::Indexed(255),
+                    Color::Indexed(253),
+                    Color::Indexed(251),
+                    Color::Indexed(16),
+                ],
+                fg_secondary: &[
+                    Color::Indexed(250),
+                    Color::Indexed(252),
+                    Color::Indexed(254),
+                    Color::Indexed(231),
+                    Color::Indexed(16),
+                ],
+                accent: &[
+                    Color::Indexed(111),
+                    Color::Indexed(117),
+                    Color::Indexed(81),
+                    Color::Indexed(141),
+                    Color::Indexed(231),
+                ],
+                selection_fg: &[
+                    Color::Indexed(231),
+                    Color::Indexed(255),
+                    Color::Indexed(16),
+                    Color::Indexed(232),
+                ],
+                code_fg: &[
+                    Color::Indexed(180),
+                    Color::Indexed(222),
+                    Color::Indexed(231),
+                ],
+                tag_fg: &[
+                    Color::Indexed(141),
+                    Color::Indexed(183),
+                    Color::Indexed(231),
+                ],
+            },
+        }
+    }
+}
+
+fn collides_with_any(fg: Color, bgs: &[Color]) -> bool {
+    fg != Color::Reset && bgs.iter().any(|&bg| bg != Color::Reset && bg == fg)
+}
+
+fn pick_non_colliding(current: Color, bgs: &[Color], candidates: &[Color]) -> Color {
+    if !collides_with_any(current, bgs) {
+        return current;
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|&cand| !collides_with_any(cand, bgs))
+        .unwrap_or(current)
 }
 
 #[cfg(test)]
@@ -905,5 +1374,256 @@ mod tests {
             .diff_hunk_style()
             .add_modifier
             .contains(Modifier::ITALIC));
+    }
+
+    fn docs_brand() -> BrandAccent {
+        BrandAccent {
+            primary_light: Color::Rgb(26, 115, 232),
+            primary_dark: Color::Rgb(102, 157, 246),
+            secondary_light: Color::Rgb(0, 123, 131),
+            secondary_dark: Color::Rgb(79, 209, 197),
+            tertiary_light: Color::Rgb(94, 53, 177),
+            tertiary_dark: Color::Rgb(179, 157, 219),
+            pill_fg_light: Color::Rgb(26, 115, 232),
+            pill_bg_light: Color::Rgb(232, 240, 254),
+            pill_fg_dark: Color::Rgb(138, 180, 248),
+            pill_bg_dark: Color::Rgb(30, 44, 68),
+            pill_hover_fg_light: Color::Rgb(255, 255, 255),
+            pill_hover_bg_light: Color::Rgb(26, 115, 232),
+            pill_hover_fg_dark: Color::Rgb(18, 24, 38),
+            pill_hover_bg_dark: Color::Rgb(102, 157, 246),
+            selected_fg_light: Color::Rgb(23, 78, 166),
+            selected_bg_light: Color::Rgb(232, 240, 254),
+            selected_fg_dark: Color::Rgb(232, 240, 254),
+            selected_bg_dark: Color::Rgb(34, 51, 82),
+        }
+    }
+
+    #[test]
+    fn adapt_to_tier_quantizes_and_prevents_fg_bg_collisions_across_all_16_builtins() {
+        for entry in builtin::builtin_entries() {
+            let tokens = &entry.tokens;
+
+            // TrueColor is an exact passthrough.
+            assert_eq!(
+                tokens.adapt_to_tier(TerminalColorTier::TrueColor),
+                *tokens,
+                "{}: TrueColor must be passthrough",
+                entry.id
+            );
+
+            // NoColor resets every color field and sets no_color = true.
+            let mono = tokens.adapt_to_tier(TerminalColorTier::NoColor);
+            assert!(mono.no_color, "{}: NoColor must set no_color", entry.id);
+            assert!(
+                mono.ansi16_only,
+                "{}: NoColor must set ansi16_only",
+                entry.id
+            );
+            assert_eq!(mono.bg_canvas, Color::Reset);
+            assert_eq!(mono.fg_primary, Color::Reset);
+            assert_eq!(mono.accent, Color::Reset);
+            assert_eq!(mono.author_palette, [Color::Reset; 8]);
+
+            // Ansi256 and Ansi16 must never contain Color::Rgb and must have zero fg==bg collisions.
+            for tier in [TerminalColorTier::Ansi256, TerminalColorTier::Ansi16] {
+                let adapted = tokens.adapt_to_tier(tier);
+                if tier == TerminalColorTier::Ansi16 {
+                    assert!(adapted.ansi16_only);
+                }
+
+                let all_colors = [
+                    adapted.bg_canvas,
+                    adapted.bg_sidebar,
+                    adapted.bg_header,
+                    adapted.bg_composer,
+                    adapted.bg_elevated,
+                    adapted.bg_selected,
+                    adapted.bg_code,
+                    adapted.bg_card,
+                    adapted.fg_primary,
+                    adapted.fg_secondary,
+                    adapted.fg_muted,
+                    adapted.fg_subtle,
+                    adapted.accent,
+                    adapted.accent_deep,
+                    adapted.accent_soft,
+                    adapted.success,
+                    adapted.warning,
+                    adapted.error,
+                    adapted.info,
+                    adapted.code_fg,
+                    adapted.tag_fg,
+                    adapted.tag_bg,
+                    adapted.border,
+                    adapted.border_focus,
+                    adapted.selection_bg,
+                    adapted.selection_fg,
+                    adapted.divider,
+                ];
+                for color in all_colors.into_iter().chain(adapted.author_palette) {
+                    assert!(
+                        !matches!(color, Color::Rgb(_, _, _)),
+                        "{} ({tier:?}) leaked Color::Rgb({color:?})",
+                        entry.id
+                    );
+                    if tier == TerminalColorTier::Ansi16 {
+                        assert!(
+                            !matches!(color, Color::Indexed(_)),
+                            "{} (Ansi16) leaked Color::Indexed({color:?})",
+                            entry.id
+                        );
+                    }
+                }
+
+                let surfaces = [
+                    adapted.bg_canvas,
+                    adapted.bg_sidebar,
+                    adapted.bg_header,
+                    adapted.bg_composer,
+                    adapted.bg_elevated,
+                    adapted.bg_card,
+                ];
+                for &surface in &surfaces {
+                    if surface == Color::Reset {
+                        continue;
+                    }
+                    if adapted.fg_primary != Color::Reset {
+                        assert_ne!(
+                            adapted.fg_primary, surface,
+                            "{} ({tier:?}): fg_primary collided with surface {surface:?}",
+                            entry.id
+                        );
+                    }
+                    if adapted.fg_secondary != Color::Reset {
+                        assert_ne!(
+                            adapted.fg_secondary, surface,
+                            "{} ({tier:?}): fg_secondary collided with surface {surface:?}",
+                            entry.id
+                        );
+                    }
+                    if adapted.accent != Color::Reset {
+                        assert_ne!(
+                            adapted.accent, surface,
+                            "{} ({tier:?}): accent collided with surface {surface:?}",
+                            entry.id
+                        );
+                    }
+                }
+                if adapted.selection_fg != Color::Reset && adapted.bg_selected != Color::Reset {
+                    assert_ne!(
+                        adapted.selection_fg, adapted.bg_selected,
+                        "{} ({tier:?}): selection_fg collided with bg_selected",
+                        entry.id
+                    );
+                }
+                if adapted.selection_fg != Color::Reset && adapted.selection_bg != Color::Reset {
+                    assert_ne!(
+                        adapted.selection_fg, adapted.selection_bg,
+                        "{} ({tier:?}): selection_fg collided with selection_bg",
+                        entry.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adapt_to_tier_collision_guard_rescues_synthetic_colliding_palette() {
+        let mut synthetic = builtin::midnight_dark();
+        // Force RGBs that all quantize to the same slot in both Ansi256 and Ansi16.
+        synthetic.bg_canvas = Color::Rgb(18, 18, 18);
+        synthetic.fg_primary = Color::Rgb(19, 19, 19);
+        synthetic.fg_secondary = Color::Rgb(17, 17, 17);
+        synthetic.accent = Color::Rgb(18, 18, 18);
+        synthetic.bg_selected = Color::Rgb(85, 85, 85);
+        synthetic.selection_bg = Color::Rgb(85, 85, 85);
+        synthetic.selection_fg = Color::Rgb(86, 86, 86);
+
+        for tier in [TerminalColorTier::Ansi256, TerminalColorTier::Ansi16] {
+            let adapted = synthetic.adapt_to_tier(tier);
+            assert_ne!(adapted.fg_primary, adapted.bg_canvas);
+            assert_ne!(adapted.fg_secondary, adapted.bg_canvas);
+            assert_ne!(adapted.accent, adapted.bg_canvas);
+            assert_ne!(adapted.selection_fg, adapted.bg_selected);
+            assert_ne!(adapted.selection_fg, adapted.selection_bg);
+        }
+    }
+
+    #[test]
+    fn is_light_method_accurately_detects_surface_polarity() {
+        for entry in builtin::builtin_entries() {
+            assert_eq!(
+                entry.tokens.is_light(),
+                entry.is_light,
+                "is_light() mismatch for {}",
+                entry.id
+            );
+            assert_eq!(
+                entry.tokens.clone().with_transparent_canvas().is_light(),
+                entry.is_light,
+                "transparent is_light() mismatch for {}",
+                entry.id
+            );
+        }
+
+        // Custom light bg_canvas overrides even if `is_light` bool field was left false.
+        let mut custom = builtin::terminal_default();
+        custom.bg_canvas = Color::Rgb(250, 248, 244);
+        assert!(!custom.is_light);
+        assert!(custom.is_light());
+
+        // Quantized light and dark palettes retain accurate polarity.
+        assert!(builtin::daylight_light()
+            .adapt_to_tier(TerminalColorTier::Ansi16)
+            .is_light());
+        assert!(!builtin::midnight_dark()
+            .adapt_to_tier(TerminalColorTier::Ansi16)
+            .is_light());
+    }
+
+    #[test]
+    fn with_brand_accent_overlays_neutral_presets_and_preserves_colored_presets() {
+        let brand = docs_brand();
+
+        // Neutral presets receive brand primary/selected/border_focus when apply_to_neutral_only == true.
+        let ed_light = builtin::editorial_light().with_brand_accent(&brand, true);
+        assert_eq!(ed_light.accent, brand.primary_light);
+        assert_eq!(ed_light.border_focus, brand.primary_light);
+        assert_eq!(ed_light.selection_fg, brand.selected_fg_light);
+        assert_eq!(ed_light.bg_selected, brand.selected_bg_light);
+
+        let ed_dark = builtin::editorial_dark().with_brand_accent(&brand, true);
+        assert_eq!(ed_dark.accent, brand.primary_dark);
+        assert_eq!(ed_dark.border_focus, brand.primary_dark);
+        assert_eq!(ed_dark.selection_fg, brand.selected_fg_dark);
+        assert_eq!(ed_dark.bg_selected, brand.selected_bg_dark);
+
+        let term = builtin::terminal_default().with_brand_accent(&brand, true);
+        assert_eq!(term.accent, brand.primary_dark);
+        assert_eq!(term.border_focus, brand.primary_dark);
+        assert_eq!(term.bg_selected, brand.selected_bg_dark);
+
+        // Full colored presets are preserved untouched when apply_to_neutral_only == true.
+        for colored in [
+            builtin::tokyo_night(),
+            builtin::catppuccin_mocha(),
+            builtin::catppuccin_latte(),
+            builtin::gruvbox_dark(),
+            builtin::gruvbox_light(),
+            builtin::midnight_dark(),
+            builtin::dracula(),
+        ] {
+            assert_eq!(colored.with_brand_accent(&brand, true), colored);
+        }
+
+        // Force overlay works when apply_to_neutral_only == false.
+        let tokyo_forced = builtin::tokyo_night().with_brand_accent(&brand, false);
+        assert_eq!(tokyo_forced.accent, brand.primary_dark);
+        assert_eq!(tokyo_forced.border_focus, brand.primary_dark);
+
+        // NO_COLOR always stays untouched.
+        let mono = builtin::no_color();
+        assert_eq!(mono.with_brand_accent(&brand, false), mono);
     }
 }

@@ -1,9 +1,33 @@
 //! Color specification parser supporting `#rrggbb`, `#rgb`, `rgb(r,g,b)`,
-//! `indexed(n)` (ANSI 256), and standard ANSI 16 color names.
+//! `indexed(n)` (ANSI 256), and standard ANSI 16 color names, plus dynamic
+//! `TrueColor -> Ansi256 -> Ansi16 -> NoColor` quantization.
 
 use std::fmt;
 
-use ratatui::style::Color;
+use ratatui_core::style::Color;
+
+use crate::builtin::TerminalColorTier;
+
+const CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+const ANSI16_TABLE: [(Color, (u8, u8, u8)); 16] = [
+    (Color::Black, (0, 0, 0)),
+    (Color::Red, (170, 0, 0)),
+    (Color::Green, (0, 170, 0)),
+    (Color::Yellow, (170, 85, 0)),
+    (Color::Blue, (0, 0, 170)),
+    (Color::Magenta, (170, 0, 170)),
+    (Color::Cyan, (0, 170, 170)),
+    (Color::Gray, (170, 170, 170)),
+    (Color::DarkGray, (85, 85, 85)),
+    (Color::LightRed, (255, 85, 85)),
+    (Color::LightGreen, (85, 255, 85)),
+    (Color::LightYellow, (255, 255, 85)),
+    (Color::LightBlue, (85, 85, 255)),
+    (Color::LightMagenta, (255, 85, 255)),
+    (Color::LightCyan, (85, 255, 255)),
+    (Color::White, (255, 255, 255)),
+];
 
 /// Error returned when a color string in a theme definition cannot be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +175,130 @@ fn parse_u8(original: &str, part: &str) -> Result<u8, ColorParseError> {
     })
 }
 
+/// Quantizes a Ratatui [`Color`] down to the target [`TerminalColorTier`].
+///
+/// - [`TerminalColorTier::TrueColor`]: returns `color` unchanged.
+/// - [`TerminalColorTier::Ansi256`]: maps `Color::Rgb(r, g, b)` to the nearest
+///   xterm 6×6×6 color cube slot (`16..=231`) or 24-step grayscale ramp slot
+///   (`232..=255`); leaves `Color::Reset`, `Color::Indexed(_)`, and named ANSI
+///   colors untouched.
+/// - [`TerminalColorTier::Ansi16`]: maps `Color::Rgb` and `Color::Indexed` to
+///   the nearest standard ANSI 16 color (`Black`..`White`); preserves
+///   `Color::Reset` and already-named ANSI 16 colors.
+/// - [`TerminalColorTier::NoColor`]: always returns `Color::Reset`.
+pub fn quantize_color(color: Color, tier: TerminalColorTier) -> Color {
+    match tier {
+        TerminalColorTier::TrueColor => color,
+        TerminalColorTier::NoColor => Color::Reset,
+        TerminalColorTier::Ansi256 => match color {
+            Color::Rgb(r, g, b) => Color::Indexed(rgb_to_ansi256(r, g, b)),
+            other => other,
+        },
+        TerminalColorTier::Ansi16 => match color {
+            Color::Reset => Color::Reset,
+            Color::Rgb(r, g, b) => rgb_to_ansi16(r, g, b),
+            Color::Indexed(idx) if idx < 16 => ANSI16_TABLE[usize::from(idx)].0,
+            Color::Indexed(idx) => {
+                let (r, g, b) = indexed_to_rgb(idx);
+                rgb_to_ansi16(r, g, b)
+            }
+            other => other,
+        },
+    }
+}
+
+/// Converts any concrete Ratatui [`Color`] (except `Color::Reset`) to an approximate
+/// 8-bit `(r, g, b)` triple for luminance classification and quantization.
+pub(crate) fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Reset => None,
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(idx) => Some(indexed_to_rgb(idx)),
+        other => ANSI16_TABLE
+            .iter()
+            .find(|(c, _)| *c == other)
+            .map(|(_, rgb)| *rgb),
+    }
+}
+
+fn indexed_to_rgb(idx: u8) -> (u8, u8, u8) {
+    if idx < 16 {
+        return ANSI16_TABLE[usize::from(idx)].1;
+    }
+    if idx >= 232 {
+        let level = 8 + (idx - 232) * 10;
+        return (level, level, level);
+    }
+    let n = idx - 16;
+    let r = CUBE_LEVELS[usize::from(n / 36)];
+    let g = CUBE_LEVELS[usize::from((n % 36) / 6)];
+    let b = CUBE_LEVELS[usize::from(n % 6)];
+    (r, g, b)
+}
+
+fn nearest_cube_idx(v: u8) -> u8 {
+    let mut best_i = 0u8;
+    let mut best_d = u32::MAX;
+    for (i, &lvl) in CUBE_LEVELS.iter().enumerate() {
+        let d = (i32::from(v) - i32::from(lvl)).unsigned_abs();
+        if d < best_d {
+            best_d = d;
+            best_i = i as u8;
+        }
+    }
+    best_i
+}
+
+fn rgb_dist_sq(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
+    let dr = i32::from(a.0) - i32::from(b.0);
+    let dg = i32::from(a.1) - i32::from(b.1);
+    let db = i32::from(a.2) - i32::from(b.2);
+    (dr * dr + dg * dg + db * db) as u32
+}
+
+fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    let ri = nearest_cube_idx(r);
+    let gi = nearest_cube_idx(g);
+    let bi = nearest_cube_idx(b);
+    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
+    let cube_rgb = (
+        CUBE_LEVELS[usize::from(ri)],
+        CUBE_LEVELS[usize::from(gi)],
+        CUBE_LEVELS[usize::from(bi)],
+    );
+    let cube_dist = rgb_dist_sq((r, g, b), cube_rgb);
+
+    let mut best_gray_idx = 232u8;
+    let mut best_gray_dist = u32::MAX;
+    for step in 0..24u8 {
+        let lvl = 8 + step * 10;
+        let dist = rgb_dist_sq((r, g, b), (lvl, lvl, lvl));
+        if dist < best_gray_dist {
+            best_gray_dist = dist;
+            best_gray_idx = 232 + step;
+        }
+    }
+
+    if best_gray_dist < cube_dist {
+        best_gray_idx
+    } else {
+        cube_idx
+    }
+}
+
+fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> Color {
+    let mut best_color = Color::White;
+    let mut best_dist = u32::MAX;
+    for &(candidate, rgb) in &ANSI16_TABLE {
+        let dist = rgb_dist_sq((r, g, b), rgb);
+        if dist < best_dist {
+            best_dist = dist;
+            best_color = candidate;
+        }
+    }
+    best_color
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +342,101 @@ mod tests {
         assert!(parse_color("indexed(256)").is_err());
         assert!(parse_color("rgb(1, 2)").is_err());
         assert!(parse_color("chartreuse-sparkle").is_err());
+    }
+
+    #[test]
+    fn quantize_color_handles_all_four_terminal_tiers() {
+        let blue = Color::Rgb(26, 115, 232);
+        let neutral_dark = Color::Rgb(28, 30, 36);
+        let mid_gray = Color::Rgb(140, 140, 140);
+
+        // TrueColor: exact passthrough
+        assert_eq!(quantize_color(blue, TerminalColorTier::TrueColor), blue);
+        assert_eq!(
+            quantize_color(Color::Reset, TerminalColorTier::TrueColor),
+            Color::Reset
+        );
+
+        // Ansi256: RGB maps to xterm 6x6x6 cube (16..=231) or 24-step gray ramp (232..=255)
+        assert_eq!(
+            quantize_color(Color::Rgb(0, 0, 0), TerminalColorTier::Ansi256),
+            Color::Indexed(16)
+        );
+        assert_eq!(
+            quantize_color(Color::Rgb(255, 255, 255), TerminalColorTier::Ansi256),
+            Color::Indexed(231)
+        );
+        assert_eq!(
+            quantize_color(Color::Rgb(255, 0, 0), TerminalColorTier::Ansi256),
+            Color::Indexed(196)
+        );
+        assert_eq!(
+            quantize_color(blue, TerminalColorTier::Ansi256),
+            Color::Indexed(26)
+        );
+        assert_eq!(
+            quantize_color(neutral_dark, TerminalColorTier::Ansi256),
+            Color::Indexed(234)
+        );
+        assert_eq!(
+            quantize_color(mid_gray, TerminalColorTier::Ansi256),
+            Color::Indexed(245)
+        );
+        assert_eq!(
+            quantize_color(Color::Reset, TerminalColorTier::Ansi256),
+            Color::Reset
+        );
+        assert_eq!(
+            quantize_color(Color::Indexed(111), TerminalColorTier::Ansi256),
+            Color::Indexed(111)
+        );
+
+        // Ansi16: RGB & Indexed map to nearest standard ANSI 16 color
+        assert_eq!(
+            quantize_color(Color::Rgb(0, 0, 0), TerminalColorTier::Ansi16),
+            Color::Black
+        );
+        assert_eq!(
+            quantize_color(Color::Rgb(255, 255, 255), TerminalColorTier::Ansi16),
+            Color::White
+        );
+        assert_eq!(
+            quantize_color(Color::Rgb(250, 70, 70), TerminalColorTier::Ansi16),
+            Color::LightRed
+        );
+        assert_eq!(
+            quantize_color(blue, TerminalColorTier::Ansi16),
+            Color::LightBlue
+        );
+        assert_eq!(
+            quantize_color(Color::Indexed(234), TerminalColorTier::Ansi16),
+            Color::Black
+        );
+        assert_eq!(
+            quantize_color(Color::Indexed(12), TerminalColorTier::Ansi16),
+            Color::LightBlue
+        );
+        assert_eq!(
+            quantize_color(Color::Reset, TerminalColorTier::Ansi16),
+            Color::Reset
+        );
+        assert_eq!(
+            quantize_color(Color::Cyan, TerminalColorTier::Ansi16),
+            Color::Cyan
+        );
+
+        // NoColor: always Color::Reset
+        assert_eq!(
+            quantize_color(blue, TerminalColorTier::NoColor),
+            Color::Reset
+        );
+        assert_eq!(
+            quantize_color(Color::Indexed(111), TerminalColorTier::NoColor),
+            Color::Reset
+        );
+        assert_eq!(
+            quantize_color(Color::Cyan, TerminalColorTier::NoColor),
+            Color::Reset
+        );
     }
 }
