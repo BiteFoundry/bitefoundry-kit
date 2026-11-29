@@ -13,6 +13,88 @@
 
 use std::borrow::Cow;
 
+/// Composes decomposed Hangul Jamo (Unicode NFD) into precomposed Hangul Syllables (NFC)
+/// per Unicode Standard §3.12.
+///
+/// Handles Leading (`U+1100..=U+1112`) + Vowel (`U+1161..=U+1175`) + optional Trailing
+/// (`U+11A8..=U+11C2`) Jamo sequences, as well as already-composed LV Hangul syllables
+/// followed by a Trailing Jamo. Useful for normalizing macOS HFS+/APFS filenames and
+/// external Korean text without pulling in a Unicode normalization table crate.
+///
+/// Inputs without any characters in `U+1100..=U+11C2` return `Cow::Borrowed` without allocating.
+///
+/// ```
+/// use bitefoundry_runtime::safe_text::compose_hangul_nfd;
+///
+/// assert_eq!(compose_hangul_nfd("\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}"), "한글");
+/// ```
+pub fn compose_hangul_nfd(input: &str) -> Cow<'_, str> {
+    const S_BASE: u32 = 0xAC00;
+    const S_END: u32 = 0xD7A3;
+    const L_BASE: u32 = 0x1100;
+    const L_END: u32 = 0x1112;
+    const V_BASE: u32 = 0x1161;
+    const V_END: u32 = 0x1175;
+    const T_BASE: u32 = 0x11A7;
+    const T_START: u32 = 0x11A8;
+    const T_END: u32 = 0x11C2;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+
+    if !input
+        .chars()
+        .any(|c| ('\u{1100}'..='\u{11C2}').contains(&c))
+    {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        let cp = ch as u32;
+        if (L_BASE..=L_END).contains(&cp) {
+            if let Some(&next) = chars.peek() {
+                let next_cp = next as u32;
+                if (V_BASE..=V_END).contains(&next_cp) {
+                    chars.next();
+                    let l_index = cp - L_BASE;
+                    let v_index = next_cp - V_BASE;
+                    let mut syllable = S_BASE + (l_index * V_COUNT + v_index) * T_COUNT;
+                    if let Some(&trail) = chars.peek() {
+                        let trail_cp = trail as u32;
+                        if (T_START..=T_END).contains(&trail_cp) {
+                            chars.next();
+                            syllable += trail_cp - T_BASE;
+                        }
+                    }
+                    if let Some(composed) = char::from_u32(syllable) {
+                        out.push(composed);
+                    }
+                    continue;
+                }
+            }
+            out.push(ch);
+        } else if (S_BASE..=S_END).contains(&cp) && (cp - S_BASE).is_multiple_of(T_COUNT) {
+            if let Some(&trail) = chars.peek() {
+                let trail_cp = trail as u32;
+                if (T_START..=T_END).contains(&trail_cp) {
+                    chars.next();
+                    if let Some(composed) = char::from_u32(cp + (trail_cp - T_BASE)) {
+                        out.push(composed);
+                    }
+                    continue;
+                }
+            }
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    Cow::Owned(out)
+}
+
 /// Escapes `%`, `_`, and `\` for SQL `LIKE ... ESCAPE '\'`.
 pub fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
@@ -301,5 +383,78 @@ mod tests {
     fn escape_like_escapes_wildcards_and_backslash() {
         assert_eq!(escape_like(r"100%_done\now"), r"100\%\_done\\now");
         assert_eq!(escape_like("plain text"), "plain text");
+    }
+
+    #[test]
+    fn compose_hangul_nfd_borrows_ascii_and_nfc_korean_without_allocating() {
+        let empty = compose_hangul_nfd("");
+        assert!(matches!(empty, Cow::Borrowed("")));
+
+        let ascii = "report_2026-final.txt";
+        let out_ascii = compose_hangul_nfd(ascii);
+        assert!(matches!(out_ascii, Cow::Borrowed(_)));
+        assert_eq!(out_ascii.as_ref(), ascii);
+
+        let nfc = "신청서_입력내용.txt";
+        let out_nfc = compose_hangul_nfd(nfc);
+        assert!(matches!(out_nfc, Cow::Borrowed(_)));
+        assert_eq!(out_nfc.as_ref(), nfc);
+    }
+
+    #[test]
+    fn compose_hangul_nfd_composes_macos_nfd_filename() {
+        // NFD decomposition of "신청서_입력내용.txt" as produced by macOS HFS+/APFS
+        let nfd = concat!(
+            "\u{1109}\u{1175}\u{11AB}", // 신
+            "\u{110E}\u{1165}\u{11BC}", // 청
+            "\u{1109}\u{1165}",         // 서
+            "_",
+            "\u{110B}\u{1175}\u{11B8}", // 입
+            "\u{1105}\u{1167}\u{11A8}", // 력
+            "\u{1102}\u{1162}",         // 내
+            "\u{110B}\u{116D}\u{11BC}", // 용
+            ".txt"
+        );
+        let out = compose_hangul_nfd(nfd);
+        assert!(matches!(out, Cow::Owned(_)));
+        assert_eq!(out.as_ref(), "신청서_입력내용.txt");
+    }
+
+    #[test]
+    fn compose_hangul_nfd_handles_boundaries_and_lv_plus_trailing() {
+        // First and last Hangul syllables in U+AC00..=U+D7A3
+        assert_eq!(compose_hangul_nfd("\u{1100}\u{1161}"), "가");
+        assert_eq!(compose_hangul_nfd("\u{1100}\u{1161}\u{11A8}"), "각");
+        assert_eq!(compose_hangul_nfd("\u{1112}\u{1175}"), "히");
+        assert_eq!(compose_hangul_nfd("\u{1112}\u{1175}\u{11C2}"), "힣");
+
+        // Already-composed LV syllable + Trailing Jamo
+        assert_eq!(compose_hangul_nfd("가\u{11A8}"), "각");
+        assert_eq!(compose_hangul_nfd("히\u{11C2}"), "힣");
+        assert_eq!(compose_hangul_nfd("서\u{11BC}"), "성");
+
+        // Already-composed LVT syllable + Trailing Jamo must NOT compose further
+        assert_eq!(compose_hangul_nfd("각\u{11A8}"), "각\u{11A8}");
+    }
+
+    #[test]
+    fn compose_hangul_nfd_preserves_isolated_and_non_composable_jamo() {
+        // Isolated L, V, T Jamo
+        assert_eq!(compose_hangul_nfd("\u{1100}"), "\u{1100}");
+        assert_eq!(compose_hangul_nfd("\u{1161}"), "\u{1161}");
+        assert_eq!(compose_hangul_nfd("\u{11A8}"), "\u{11A8}");
+
+        // L followed by L+V preserves first L and composes second L+V
+        assert_eq!(compose_hangul_nfd("\u{1100}\u{1102}\u{1161}"), "\u{1100}나");
+
+        // L+V+T followed by extra T composes LVT and preserves trailing T
+        assert_eq!(
+            compose_hangul_nfd("\u{1100}\u{1161}\u{11A8}\u{11AB}"),
+            "각\u{11AB}"
+        );
+
+        // Non-adjacent Jamo and archaic Jamo outside modern L/V/T ranges
+        assert_eq!(compose_hangul_nfd("\u{1100}a\u{1161}"), "\u{1100}a\u{1161}");
+        assert_eq!(compose_hangul_nfd("\u{1113}\u{1161}"), "\u{1113}\u{1161}");
     }
 }
