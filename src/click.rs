@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::layout::Position;
+use ratatui_core::layout::Position;
 
 /// Default maximum interval between consecutive clicks in a multi-click sequence.
 pub const DEFAULT_CLICK_WINDOW: Duration = Duration::from_millis(450);

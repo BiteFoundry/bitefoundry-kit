@@ -17,7 +17,7 @@ cargo test --doc
 ## Repo hygiene rules
 
 - **Toolchain**: pinned via `rust-toolchain.toml`. Do not bypass `cargo fmt` or add crate-wide `#![allow(...)]`.
-- **Dependencies**: keep `Cargo.toml` lean (`ratatui` and `unicode-width` only); unused crates fail `cargo machete`, and advisories/licenses are checked by `cargo deny` (`deny.toml`).
+- **Dependencies**: keep `Cargo.toml` lean (`ratatui-core` and `unicode-width` only); unused crates fail `cargo machete`, and advisories/licenses are checked by `cargo deny` (`deny.toml`).
 - **Workflows**: pin all GitHub Actions to full 40-character commit SHAs with version comments and minimal `permissions`. Verified by `.github/workflows/workflow-security.yml`.
 - **Commits**: use Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `ci:`, `chore:`) so `git-cliff` (`cliff.toml`) generates accurate changelogs.
 - **Scope**: keep changes focused; avoid bundling unrelated refactors with bug fixes.

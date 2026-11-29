@@ -2,7 +2,7 @@
 
 use std::io;
 
-use ratatui::layout::{Position, Rect};
+use ratatui_core::layout::{Position, Rect};
 
 /// VT DECSET sequence enabling X10 clicks (`?1000h`), button-motion drag (`?1002h`),
 /// and SGR extended coordinates (`?1006h`).

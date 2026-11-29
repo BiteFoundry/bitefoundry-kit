@@ -1,6 +1,6 @@
 //! Pane divider drag resizing and generous grab-target geometry.
 
-use ratatui::layout::Rect;
+use ratatui_core::layout::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveDivider<Id> {
@@ -121,7 +121,7 @@ pub const fn divider_hit_rect(x: u16, y: u16, height: u16, pad: u16) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::layout::Position;
+    use ratatui_core::layout::Position;
 
     use super::*;
 
