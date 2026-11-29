@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-theme"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Shared semantic theme tokens, 14 curated palettes, drop-in TOML theme loader, and live-preview Ratatui Theme Picker for BiteFoundry TUI apps"
 license = "MIT"

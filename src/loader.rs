@@ -314,6 +314,86 @@ pub fn resolve_theme_by_name(name: &str, dirs: &[&Path]) -> Option<ThemeTokens> 
     resolve_from_catalog(&catalog, name)
 }
 
+/// Discovers built-in and user `.toml` themes from the default search directories for an app
+/// (`<shared_config>/bitefoundry/themes` followed by `<app_config_dir>/themes`).
+pub fn discover_app_themes(app_config_dir: &Path) -> ThemeCatalog {
+    let dirs = default_theme_dirs(app_config_dir);
+    let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    discover_themes(&dir_refs)
+}
+
+/// Outcome of resolving CLI/config theme overrides prior to legacy preset fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamedThemeResolution {
+    /// `NO_COLOR` environment variable is active (highest precedence).
+    NoColor,
+    /// Caller explicitly requested `"auto"` terminal capability detection.
+    Auto,
+    /// Resolved a built-in or user `.toml` theme into [`ThemeTokens`].
+    Resolved(ThemeTokens),
+    /// Neither `cli_override` nor `theme_name` resolved to a known theme; fall back to app preset.
+    Unresolved,
+}
+
+/// Resolves the active named theme with canonical BiteFoundry precedence:
+/// 1. `NO_COLOR` environment variable (non-empty) -> [`NamedThemeResolution::NoColor`]
+/// 2. `cli_override` (`--theme <name>`)
+/// 3. `theme_name` (persisted `config.toml` setting)
+/// 4. [`NamedThemeResolution::Unresolved`] (caller falls back to legacy preset)
+///
+/// Built-in themes, aliases, terminal capability fallbacks (`ansi256`/`ansi16`/`no-color`),
+/// `"auto"`, and drop-in `.toml` themes in `<shared>/bitefoundry/themes` and
+/// `<app_config_dir>/themes` are all supported without touching disk when neither override
+/// nor saved name is specified.
+pub fn resolve_named_theme(
+    cli_override: Option<&str>,
+    theme_name: Option<&str>,
+    app_config_dir: &Path,
+) -> NamedThemeResolution {
+    resolve_named_theme_with_no_color(
+        cli_override,
+        theme_name,
+        app_config_dir,
+        crate::builtin::is_no_color_env(),
+    )
+}
+
+/// Deterministic, environment-free variant of [`resolve_named_theme`] accepting `no_color_env`
+/// explicitly for race-free unit testing.
+pub fn resolve_named_theme_with_no_color(
+    cli_override: Option<&str>,
+    theme_name: Option<&str>,
+    app_config_dir: &Path,
+    no_color_env: bool,
+) -> NamedThemeResolution {
+    if no_color_env {
+        return NamedThemeResolution::NoColor;
+    }
+
+    let cli_clean = cli_override.map(str::trim).filter(|s| !s.is_empty());
+    let cfg_clean = theme_name.map(str::trim).filter(|s| !s.is_empty());
+    if cli_clean.is_none() && cfg_clean.is_none() {
+        return NamedThemeResolution::Unresolved;
+    }
+
+    let mut catalog: Option<ThemeCatalog> = None;
+    for candidate in [cli_clean, cfg_clean].into_iter().flatten() {
+        let norm = normalize_theme_id(candidate);
+        if norm.is_empty() {
+            continue;
+        }
+        if norm == "auto" {
+            return NamedThemeResolution::Auto;
+        }
+        let cat = catalog.get_or_insert_with(|| discover_app_themes(app_config_dir));
+        if let Some(tokens) = resolve_from_catalog(cat, candidate) {
+            return NamedThemeResolution::Resolved(tokens);
+        }
+    }
+
+    NamedThemeResolution::Unresolved
+}
+
 fn apply_role_table(
     table: &toml::Table,
     palette: &HashMap<String, Color>,
@@ -631,5 +711,64 @@ author-palette = ["#268bd2", "#2aa198"]
         let dirs = default_theme_dirs(&app_cfg);
         assert!(!dirs.is_empty());
         assert_eq!(dirs.last().unwrap(), &app_cfg.join("themes"));
+    }
+
+    #[test]
+    fn resolve_named_theme_honors_precedence_auto_custom_toml_and_no_color() {
+        let cfg = temp_dir("resolve-named");
+        let themes_dir = cfg.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        std::fs::write(
+            themes_dir.join("solar-flare.toml"),
+            "name = \"Solar Flare\"\nbase = \"dracula\"\naccent = \"#ff9900\"\n",
+        )
+        .unwrap();
+
+        // 1. NO_COLOR wins over everything.
+        assert_eq!(
+            resolve_named_theme_with_no_color(Some("nord"), Some("dracula"), &cfg, true),
+            NamedThemeResolution::NoColor
+        );
+
+        // 2. CLI override wins over config theme_name.
+        assert_eq!(
+            resolve_named_theme_with_no_color(Some("nord"), Some("solar-flare"), &cfg, false),
+            NamedThemeResolution::Resolved(builtin::nord())
+        );
+
+        // 3. Config theme_name resolves custom drop-in `.toml` theme.
+        let custom = resolve_named_theme_with_no_color(None, Some("solar-flare"), &cfg, false);
+        match custom {
+            NamedThemeResolution::Resolved(tokens) => {
+                assert_eq!(tokens.accent, Color::Rgb(255, 153, 0));
+                assert_eq!(tokens.error, builtin::dracula().error);
+            }
+            other => panic!("expected Resolved custom theme, got {other:?}"),
+        }
+
+        // 4. Explicit "auto" returns Auto.
+        assert_eq!(
+            resolve_named_theme_with_no_color(Some("auto"), Some("nord"), &cfg, false),
+            NamedThemeResolution::Auto
+        );
+
+        // 5. Unknown CLI override falls through to valid config theme_name.
+        assert_eq!(
+            resolve_named_theme_with_no_color(
+                Some("does-not-exist"),
+                Some("tokyo_night"),
+                &cfg,
+                false
+            ),
+            NamedThemeResolution::Resolved(builtin::tokyo_night())
+        );
+
+        // 6. Empty/missing names return Unresolved for legacy preset fallback.
+        assert_eq!(
+            resolve_named_theme_with_no_color(None, Some("   "), &cfg, false),
+            NamedThemeResolution::Unresolved
+        );
+
+        let _ = std::fs::remove_dir_all(&cfg);
     }
 }

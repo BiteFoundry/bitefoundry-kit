@@ -1,13 +1,17 @@
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitefoundry_theme::{
-    ansi16, ansi256, builtin_entries, builtin_theme, default_theme_dirs, discover_themes,
-    draw_theme_picker, no_color, parse_color, parse_theme_toml, resolve_from_catalog,
-    resolve_theme_by_name, terminal_default, ThemePickerState, ThemeSource,
+    ansi16, ansi256, builtin_entries, builtin_theme, default_theme_dirs, detect_terminal_tier_from,
+    discover_app_themes, discover_themes, display_label_for, draw_theme_picker, midnight_dark,
+    no_color, parse_color, parse_theme_toml, resolve_from_catalog,
+    resolve_named_theme_with_no_color, resolve_theme_by_name, terminal_default,
+    NamedThemeResolution, SemanticStyles, StatusTone, TerminalColorTier, ThemePickerState,
+    ThemeSource, ThemeTokens,
 };
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::Terminal;
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -184,4 +188,147 @@ fn default_dirs_always_ends_with_app_themes_dir() {
     let app_cfg = PathBuf::from("/example/config/teams");
     let dirs = default_theme_dirs(&app_cfg);
     assert_eq!(dirs.last().unwrap(), &app_cfg.join("themes"));
+}
+
+#[test]
+fn semantic_styles_embedding_via_deref_exposes_tokens_and_all_style_helpers() {
+    #[derive(Debug, Clone)]
+    struct SampleAppTheme {
+        styles: SemanticStyles,
+        bg_reaction_me: Color,
+    }
+
+    impl Deref for SampleAppTheme {
+        type Target = SemanticStyles;
+        fn deref(&self) -> &Self::Target {
+            &self.styles
+        }
+    }
+
+    impl SampleAppTheme {
+        fn from_tokens(t: &ThemeTokens) -> Self {
+            Self {
+                styles: SemanticStyles::from_tokens(t),
+                bg_reaction_me: t.tag_bg,
+            }
+        }
+
+        fn to_tokens(&self) -> ThemeTokens {
+            self.styles.tokens().clone()
+        }
+    }
+
+    for entry in builtin_entries() {
+        let app_theme = SampleAppTheme::from_tokens(&entry.tokens);
+        // Field access through Theme -> SemanticStyles -> ThemeTokens Deref chain
+        assert_eq!(app_theme.accent, entry.tokens.accent);
+        assert_eq!(app_theme.bg_sidebar, entry.tokens.bg_sidebar);
+        assert_eq!(app_theme.fg_primary, entry.tokens.fg_primary);
+        assert_eq!(app_theme.to_tokens(), entry.tokens);
+
+        // Shared style methods work directly on AppTheme
+        assert_eq!(
+            app_theme.border_style(true),
+            Style::default().fg(entry.tokens.border_focus)
+        );
+        assert_eq!(
+            app_theme.title(true),
+            Style::default()
+                .fg(entry.tokens.accent)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            app_theme.selection(),
+            Style::default().bg(entry.tokens.bg_selected)
+        );
+        assert_eq!(
+            app_theme.row_selection_style(),
+            Style::default().bg(entry.tokens.bg_selected)
+        );
+        assert_eq!(
+            app_theme.reaction_pill_style(true, app_theme.bg_reaction_me),
+            Style::default()
+                .fg(entry.tokens.accent)
+                .bg(entry.tokens.tag_bg)
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            app_theme.status_style(StatusTone::Success),
+            Style::default().fg(entry.tokens.success)
+        );
+        assert_eq!(
+            app_theme.diff_added_style(),
+            Style::default().fg(entry.tokens.success)
+        );
+        assert_eq!(
+            app_theme.diff_removed_style(),
+            Style::default().fg(entry.tokens.error)
+        );
+        assert_eq!(
+            app_theme.table_header_style(),
+            Style::default()
+                .fg(entry.tokens.accent_soft)
+                .bg(entry.tokens.bg_header)
+                .add_modifier(Modifier::BOLD)
+        );
+        let _ = app_theme.heading_style(1);
+        let _ = app_theme.link_style(true);
+        let _ = app_theme.prop_pill_style();
+        let _ = app_theme.tag_pill_style();
+        let _ = app_theme.mention_style();
+    }
+
+    // Transparent canvas helper preserves exact legacy dark baseline.
+    let legacy_dark = midnight_dark().with_transparent_canvas();
+    assert_eq!(legacy_dark.bg_canvas, Color::Reset);
+    assert_eq!(legacy_dark.bg_sidebar, Color::Rgb(27, 30, 43));
+}
+
+#[test]
+fn app_theme_resolution_capability_tier_and_display_labels_work_end_to_end() {
+    let app_cfg = scratch_dir("app-resolve");
+    let themes_dir = app_cfg.join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    std::fs::write(
+        themes_dir.join("ocean-breeze.toml"),
+        "name = \"Ocean Breeze\"\nbase = \"nord\"\naccent = \"#00bcd4\"\n",
+    )
+    .unwrap();
+
+    let catalog = discover_app_themes(&app_cfg);
+    assert!(catalog.get("ocean-breeze").is_some());
+
+    let resolved = resolve_named_theme_with_no_color(None, Some("ocean-breeze"), &app_cfg, false);
+    match resolved {
+        NamedThemeResolution::Resolved(tokens) => {
+            assert_eq!(tokens.accent, Color::Rgb(0, 188, 212));
+        }
+        other => panic!("expected Resolved, got {other:?}"),
+    }
+
+    assert_eq!(
+        resolve_named_theme_with_no_color(Some("dracula"), Some("ocean-breeze"), &app_cfg, true),
+        NamedThemeResolution::NoColor
+    );
+    assert_eq!(
+        resolve_named_theme_with_no_color(Some("auto"), None, &app_cfg, false),
+        NamedThemeResolution::Auto
+    );
+    assert_eq!(
+        resolve_named_theme_with_no_color(None, None, &app_cfg, false),
+        NamedThemeResolution::Unresolved
+    );
+
+    assert_eq!(
+        detect_terminal_tier_from(false, "truecolor", "xterm", false),
+        TerminalColorTier::TrueColor
+    );
+    assert_eq!(
+        detect_terminal_tier_from(true, "truecolor", "xterm-256color", true),
+        TerminalColorTier::NoColor
+    );
+    assert_eq!(display_label_for("catppuccin-mocha"), "Catppuccin Mocha");
+    assert_eq!(display_label_for("ocean-breeze"), "ocean-breeze");
+
+    let _ = std::fs::remove_dir_all(&app_cfg);
 }

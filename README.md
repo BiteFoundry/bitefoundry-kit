@@ -4,9 +4,9 @@ Shared semantic theme tokens, 14 curated built-in palettes, drop-in `.toml` them
 
 ## Features
 
-- **Semantic [`ThemeTokens`](src/tokens.rs)**: Unified surface, foreground, accent, status, border, selection, and 8-slot author color tokens plus 5-chip preview `swatches()`.
-- **14 Curated Built-in Themes** ([`src/builtin.rs`](src/builtin.rs)) plus terminal capability fallbacks (`ansi256`, `ansi16`, `no-color`) and forgiving alias resolution (`dark`, `light`, `catppuccin`, `clean_dark`, underscore/hyphen-insensitive).
-- **Drop-in `.toml` Theme Loader** ([`src/loader.rs`](src/loader.rs)): Basalt-inspired partial overrides with optional `[palette]` tables, top-level or `[roles]` overrides, `snake_case`/`kebab-case` keys, and layered directory precedence (`shared` -> `app`).
+- **Semantic [`ThemeTokens`](src/tokens.rs) & [`SemanticStyles`](src/styles.rs)**: Unified surface, foreground, accent, status, border, selection, badge/pill, markdown, table, diff, and 8-slot author color tokens plus `Deref`-friendly `SemanticStyles` composition and 5-chip preview `swatches()`.
+- **14 Curated Built-in Themes** ([`src/builtin.rs`](src/builtin.rs)) plus terminal capability tier detection (`TerminalColorTier`, `detect_terminal_tier`, `display_label_for`), fallbacks (`ansi256`, `ansi16`, `no-color`), and forgiving alias resolution (`dark`, `light`, `catppuccin`, `clean_dark`, underscore/hyphen-insensitive).
+- **Drop-in `.toml` Theme Loader** ([`src/loader.rs`](src/loader.rs)): Basalt-inspired partial overrides with optional `[palette]` tables, top-level or `[roles]` overrides, `snake_case`/`kebab-case` keys, `resolve_named_theme` precedence (`NO_COLOR` > CLI > config > fallback), and layered directory precedence (`shared` -> `app`).
 - **Live-Preview Theme Picker** ([`src/picker.rs`](src/picker.rs)): Centered Ratatui modal with instant live preview on `↑`/`↓`, live `/` filtering, 5-chip color swatches, `[Dark]`/`[Light]`/`[Term]`/`[User]` badges, and clean `Esc` revert.
 
 ## Built-in Themes
