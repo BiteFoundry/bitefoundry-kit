@@ -1,0 +1,187 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bitefoundry_theme::{
+    ansi16, ansi256, builtin_entries, builtin_theme, default_theme_dirs, discover_themes,
+    draw_theme_picker, no_color, parse_color, parse_theme_toml, resolve_from_catalog,
+    resolve_theme_by_name, terminal_default, ThemePickerState, ThemeSource,
+};
+use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use ratatui::Terminal;
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scratch_dir(tag: &str) -> PathBuf {
+    let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "bitefoundry-theme-it-{}-{}-{tag}",
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buf = terminal.backend().buffer();
+    let area = buf.area;
+    let mut s = String::new();
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            s.push_str(buf[(x, y)].symbol());
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[test]
+fn all_14_curated_themes_and_fallbacks_have_valid_swatches() {
+    let entries = builtin_entries();
+    assert_eq!(entries.len(), 14);
+    for entry in &entries {
+        let resolved = builtin_theme(&entry.id).expect("built-in should resolve by id");
+        assert_eq!(resolved, entry.tokens);
+        let swatches = entry.tokens.swatches();
+        assert_eq!(swatches.len(), 5);
+    }
+
+    let term = terminal_default();
+    assert_eq!(term.bg_canvas, Color::Reset);
+    assert_eq!(term.bg_sidebar, Color::Reset);
+    assert_eq!(term.bg_header, Color::Reset);
+    assert_eq!(term.bg_composer, Color::Reset);
+    assert_eq!(term.bg_card, Color::Reset);
+    assert_eq!(term.bg_code, Color::Reset);
+    assert_eq!(term.fg_primary, Color::Reset);
+
+    assert!(!ansi256().ansi16_only);
+    assert!(ansi16().ansi16_only);
+    assert!(no_color().no_color);
+}
+
+#[test]
+fn color_parser_handles_all_supported_syntaxes() {
+    assert_eq!(parse_color("#0f172a").unwrap(), Color::Rgb(15, 23, 42));
+    assert_eq!(parse_color("#abc").unwrap(), Color::Rgb(170, 187, 204));
+    assert_eq!(
+        parse_color("rgb(10, 20, 30)").unwrap(),
+        Color::Rgb(10, 20, 30)
+    );
+    assert_eq!(parse_color("indexed(240)").unwrap(), Color::Indexed(240));
+    assert_eq!(parse_color("bright_blue").unwrap(), Color::LightBlue);
+    assert_eq!(parse_color("darkgray").unwrap(), Color::DarkGray);
+    assert_eq!(parse_color("reset").unwrap(), Color::Reset);
+    assert!(parse_color("not-a-color").is_err());
+}
+
+#[test]
+fn end_to_end_user_toml_discovery_override_and_picker_render() {
+    let shared = scratch_dir("shared");
+    let app = scratch_dir("app");
+
+    // Shared custom theme using top-level role + `[palette]` + `[roles]` + kebab/snake mix.
+    std::fs::write(
+        shared.join("cyberpunk_neon.toml"),
+        r##"
+name = "Cyberpunk Neon"
+base = "tokyo-night"
+bg-canvas = "void"
+
+[palette]
+void = "#090a14"
+neon-pink = "#ff2a85"
+acid = "bright_green"
+
+[roles]
+accent = "neon-pink"
+success = "acid"
+heading = "#00f0ff"
+"##,
+    )
+    .unwrap();
+
+    // Shared overrides built-in `dracula`, then app dir overrides `dracula` again.
+    std::fs::write(
+        shared.join("dracula.toml"),
+        "name = \"Dracula Shared\"\nbase = \"dracula\"\naccent = \"#111111\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("dracula.toml"),
+        "name = \"Dracula App\"\nbase = \"dracula\"\naccent = \"#ff79c6\"\n",
+    )
+    .unwrap();
+
+    let dirs = [shared.as_path(), app.as_path()];
+    let catalog = discover_themes(&dirs);
+    assert_eq!(catalog.len(), 15);
+
+    // Directory override precedence: app overrides shared on `dracula`.
+    let dracula_entry = catalog.get("dracula").unwrap();
+    assert_eq!(dracula_entry.label, "Dracula App");
+    assert_eq!(dracula_entry.tokens.accent, Color::Rgb(255, 121, 198));
+    assert!(matches!(dracula_entry.source, ThemeSource::User(_)));
+
+    // Custom theme resolves by kebab or underscore name.
+    let cyber = resolve_theme_by_name("cyberpunk_neon", &dirs).unwrap();
+    assert_eq!(cyber.bg_canvas, Color::Rgb(9, 10, 20));
+    assert_eq!(cyber.accent, Color::Rgb(255, 42, 133));
+    assert_eq!(cyber.accent_soft, Color::Rgb(0, 240, 255));
+    assert_eq!(cyber.success, Color::LightGreen);
+
+    // Built-in aliases still pick up user overrides and terminal fallbacks.
+    assert_eq!(
+        resolve_from_catalog(&catalog, "clean_dark").unwrap(),
+        builtin_theme("midnight-dark").unwrap()
+    );
+
+    // Picker live preview, filtering, and deterministic TestBackend rendering.
+    let mut picker = ThemePickerState::new(catalog, "cyberpunk-neon");
+    assert_eq!(picker.original_id(), Some("cyberpunk-neon"));
+    assert_eq!(picker.selected_entry().unwrap().id, "cyberpunk-neon");
+
+    // Live filter for "cyber"
+    for ch in "cyber".chars() {
+        picker.push_filter_char(ch);
+    }
+    assert_eq!(picker.filtered.len(), 1);
+    assert_eq!(picker.selected_entry().unwrap().label, "Cyberpunk Neon");
+
+    for (w, h) in [(120u16, 36u16), (80u16, 24u16)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let preview_tokens = picker.selected_entry().unwrap().tokens.clone();
+        terminal
+            .draw(|frame| draw_theme_picker(frame, frame.area(), &picker, &preview_tokens))
+            .unwrap();
+        let out = buffer_text(&terminal);
+        assert!(out.contains("Theme Picker (1)"));
+        assert!(out.contains("/ cyber▏"));
+        assert!(out.contains("▶ Cyberpunk Neon"));
+        assert!(out.contains("[User]"));
+    }
+
+    // Clear filter and verify original revert ID is preserved.
+    picker.clear_filter();
+    assert_eq!(picker.filtered.len(), 15);
+    assert_eq!(picker.original_id(), Some("cyberpunk-neon"));
+
+    let _ = std::fs::remove_dir_all(&shared);
+    let _ = std::fs::remove_dir_all(&app);
+}
+
+#[test]
+fn partial_toml_with_unknown_base_returns_error() {
+    let err = parse_theme_toml("bad", "base = \"does-not-exist\"\n").unwrap_err();
+    assert!(err.to_string().contains("unknown base theme"));
+}
+
+#[test]
+fn default_dirs_always_ends_with_app_themes_dir() {
+    let app_cfg = PathBuf::from("/example/config/teams");
+    let dirs = default_theme_dirs(&app_cfg);
+    assert_eq!(dirs.last().unwrap(), &app_cfg.join("themes"));
+}
