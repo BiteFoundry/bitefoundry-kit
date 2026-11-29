@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitefoundry_theme::{
     ansi16, ansi256, builtin_entries, builtin_theme, default_theme_dirs, detect_terminal_tier_from,
-    discover_app_themes, discover_themes, display_label_for, draw_theme_picker, midnight_dark,
-    no_color, parse_color, parse_theme_toml, resolve_from_catalog,
-    resolve_named_theme_with_no_color, resolve_theme_by_name, terminal_default,
-    NamedThemeResolution, SemanticStyles, StatusTone, TerminalColorTier, ThemePickerState,
-    ThemeSource, ThemeTokens,
+    discover_app_themes, discover_themes, display_label_for, draw_theme_picker,
+    draw_theme_picker_layout, midnight_dark, no_color, parse_color, parse_theme_toml,
+    resolve_from_catalog, resolve_named_theme_with_no_color, resolve_theme_by_name,
+    terminal_default, NamedThemeResolution, SemanticStyles, StatusTone, TerminalColorTier,
+    ThemePickerLayout, ThemePickerState, ThemeSource, ThemeTokens,
 };
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier, Style};
@@ -331,4 +331,27 @@ fn app_theme_resolution_capability_tier_and_display_labels_work_end_to_end() {
     assert_eq!(display_label_for("ocean-breeze"), "ocean-breeze");
 
     let _ = std::fs::remove_dir_all(&app_cfg);
+}
+
+#[test]
+fn picker_layout_and_mouse_selection_flow_end_to_end() {
+    let catalog = discover_themes(&[]);
+    let mut picker = ThemePickerState::new(catalog, "midnight-dark");
+    let tokens = picker.selected_entry().unwrap().tokens.clone();
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    let mut layout = ThemePickerLayout::default();
+    terminal
+        .draw(|frame| {
+            layout = draw_theme_picker_layout(frame, frame.area(), &mut picker, &tokens, Some(5));
+        })
+        .unwrap();
+
+    assert!(layout.is_in_modal(layout.modal_area.x, layout.modal_area.y));
+    assert!(layout.is_in_filter(layout.filter_area.x, layout.filter_area.y));
+    let (_, row5) = layout.row_rects[5];
+    let hit = layout.row_at(row5.x + 3, row5.y).unwrap();
+    assert_eq!(hit, 5);
+    let preview = picker.select_filtered(hit).unwrap();
+    assert_eq!(preview.id, "catppuccin-mocha");
 }

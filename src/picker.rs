@@ -1,6 +1,6 @@
 //! Live-preview interactive Ratatui Theme Picker modal and state controller.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
@@ -9,6 +9,40 @@ use ratatui::Frame;
 use crate::builtin::{normalize_theme_id, resolve_builtin_alias};
 use crate::loader::{ThemeCatalog, ThemeEntry, ThemeSource};
 use crate::tokens::ThemeTokens;
+
+/// Exact rendered screen geometry of the Theme Picker modal for mouse hit-testing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemePickerLayout {
+    /// Outer bounding rectangle of the modal frame (including its border).
+    pub modal_area: Rect,
+    /// Bounding rectangle of the `/` filter input bar inside the modal.
+    pub filter_area: Rect,
+    /// Bounding rectangle of the scrollable theme list viewport.
+    pub list_area: Rect,
+    /// Pairs of `(filtered_idx, row_rect)` for every visible theme row rendered in `list_area`.
+    pub row_rects: Vec<(usize, Rect)>,
+}
+
+impl ThemePickerLayout {
+    /// Returns the `filtered` index of the theme row under `(col, row)`, if any.
+    pub fn row_at(&self, col: u16, row: u16) -> Option<usize> {
+        let pos = Position::new(col, row);
+        self.row_rects
+            .iter()
+            .find(|(_, rect)| rect.contains(pos))
+            .map(|(filtered_idx, _)| *filtered_idx)
+    }
+
+    /// Returns `true` if `(col, row)` falls inside the modal bounding box (including its border).
+    pub fn is_in_modal(&self, col: u16, row: u16) -> bool {
+        self.modal_area.contains(Position::new(col, row))
+    }
+
+    /// Returns `true` if `(col, row)` falls inside the filter input bar.
+    pub fn is_in_filter(&self, col: u16, row: u16) -> bool {
+        self.filter_area.contains(Position::new(col, row))
+    }
+}
 
 /// Interactive state for the live-preview Theme Picker modal.
 #[derive(Debug, Clone)]
@@ -113,6 +147,19 @@ impl ThemePickerState {
         }
         let last = self.filtered.len().saturating_sub(1);
         self.selected = (self.selected + n.max(1)).min(last);
+        self.selected_entry()
+    }
+
+    /// Selects the theme at `filtered_idx` (an index into [`Self::filtered`]) and returns
+    /// the newly highlighted entry for immediate live preview, or `None` if out of bounds.
+    pub fn select_filtered(&mut self, filtered_idx: usize) -> Option<&ThemeEntry> {
+        if filtered_idx >= self.filtered.len() {
+            return None;
+        }
+        self.selected = filtered_idx;
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        }
         self.selected_entry()
     }
 
@@ -231,6 +278,28 @@ fn mode_badge(entry: &ThemeEntry) -> &'static str {
     }
 }
 
+/// Renders the centered, live-preview Theme Picker modal into `frame` and returns its exact
+/// rendered geometry ([`ThemePickerLayout`]) for mouse hit-testing.
+///
+/// Responsive from compact `80x24` terminals up to wide `120x36+` screens, with deterministic
+/// output (no timestamps or filesystem paths) suitable for `insta` snapshot testing.
+///
+/// When `hovered_filtered` is `Some(idx)` and `idx != state.selected`, a subtle hover highlight
+/// is applied to that row. When `hovered_filtered` is `None`, the rendered frame is byte-for-byte
+/// identical to [`draw_theme_picker`].
+pub fn draw_theme_picker_layout(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut ThemePickerState,
+    tokens: &ThemeTokens,
+    hovered_filtered: Option<usize>,
+) -> ThemePickerLayout {
+    let (layout, effective_scroll) =
+        draw_theme_picker_inner(frame, area, state, tokens, hovered_filtered);
+    state.scroll = effective_scroll;
+    layout
+}
+
 /// Renders the centered, live-preview Theme Picker modal into `frame`.
 ///
 /// Responsive from compact `80x24` terminals up to wide `120x36+` screens, with deterministic
@@ -241,8 +310,18 @@ pub fn draw_theme_picker(
     state: &ThemePickerState,
     tokens: &ThemeTokens,
 ) {
+    let _ = draw_theme_picker_inner(frame, area, state, tokens, None);
+}
+
+fn draw_theme_picker_inner(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ThemePickerState,
+    tokens: &ThemeTokens,
+    hovered_filtered: Option<usize>,
+) -> (ThemePickerLayout, usize) {
     if area.width < 12 || area.height < 6 {
-        return;
+        return (ThemePickerLayout::default(), state.scroll);
     }
 
     let modal_w = area.width.saturating_sub(4).clamp(36.min(area.width), 66);
@@ -278,7 +357,13 @@ pub fn draw_theme_picker(
     frame.render_widget(block, modal);
 
     if inner.width == 0 || inner.height < 3 {
-        return;
+        return (
+            ThemePickerLayout {
+                modal_area: modal,
+                ..ThemePickerLayout::default()
+            },
+            state.scroll,
+        );
     }
 
     let chunks = Layout::default()
@@ -291,8 +376,42 @@ pub fn draw_theme_picker(
         .split(inner);
 
     render_filter_bar(frame, chunks[0], state, tokens, modal_style);
-    render_theme_list(frame, chunks[1], state, tokens, modal_style);
+    let (row_rects, effective_scroll) = render_theme_list(
+        frame,
+        chunks[1],
+        state,
+        tokens,
+        modal_style,
+        hovered_filtered,
+    );
     render_footer(frame, chunks[2], tokens, modal_style);
+
+    (
+        ThemePickerLayout {
+            modal_area: modal,
+            filter_area: chunks[0],
+            list_area: chunks[1],
+            row_rects,
+        },
+        effective_scroll,
+    )
+}
+
+fn hover_row_style(tokens: &ThemeTokens, base_style: Style) -> Style {
+    if tokens.no_color || tokens.ansi16_only {
+        return base_style.add_modifier(Modifier::UNDERLINED);
+    }
+    let hover_bg =
+        if tokens.bg_elevated != Color::Reset && base_style.bg != Some(tokens.bg_elevated) {
+            tokens.bg_elevated
+        } else if tokens.bg_selected != Color::Reset && base_style.bg != Some(tokens.bg_selected) {
+            tokens.bg_selected
+        } else if tokens.bg_card != Color::Reset && base_style.bg != Some(tokens.bg_card) {
+            tokens.bg_card
+        } else {
+            return base_style.add_modifier(Modifier::UNDERLINED);
+        };
+    base_style.bg(hover_bg)
 }
 
 fn render_filter_bar(
@@ -330,20 +449,21 @@ fn render_theme_list(
     state: &ThemePickerState,
     tokens: &ThemeTokens,
     base_style: Style,
-) {
+    hovered_filtered: Option<usize>,
+) -> (Vec<(usize, Rect)>, usize) {
     let visible_rows = area.height as usize;
     if visible_rows == 0 {
-        return;
+        return (Vec::new(), state.scroll);
     }
 
     if state.filtered.is_empty() {
         let msg = format!("  No themes matching {:?}", state.query);
         let line = Line::from(Span::styled(msg, tokens.muted_style()));
         frame.render_widget(Paragraph::new(line).style(base_style), area);
-        return;
+        return (Vec::new(), 0);
     }
 
-    let mut scroll = state.scroll;
+    let mut scroll = state.scroll.min(state.filtered.len().saturating_sub(1));
     if state.selected < scroll {
         scroll = state.selected;
     } else if state.selected >= scroll + visible_rows {
@@ -359,6 +479,7 @@ fn render_theme_list(
     let right_cols = 15 + 8 + if show_user_badge { 7 } else { 0 } + 2;
     let label_width = width.saturating_sub(2 + right_cols).clamp(12, 24);
 
+    let mut row_rects = Vec::with_capacity(visible_rows);
     let mut lines = Vec::with_capacity(visible_rows);
     for (row_offset, &entry_idx) in state
         .filtered
@@ -368,12 +489,23 @@ fn render_theme_list(
         .enumerate()
     {
         let filtered_pos = scroll + row_offset;
+        let row_rect = Rect::new(
+            area.x,
+            area.y.saturating_add(row_offset as u16),
+            area.width,
+            1,
+        );
+        row_rects.push((filtered_pos, row_rect));
+
         let is_selected = filtered_pos == state.selected;
+        let is_hovered = !is_selected && hovered_filtered == Some(filtered_pos);
         let entry = &state.entries[entry_idx];
         let is_active = entry.id == state.active_id;
 
         let row_style = if is_selected {
             tokens.nav_selection_style()
+        } else if is_hovered {
+            hover_row_style(tokens, base_style)
         } else {
             base_style
         };
@@ -397,9 +529,9 @@ fn render_theme_list(
         let label_style = if is_selected {
             row_style
         } else if is_active {
-            base_style.add_modifier(Modifier::BOLD)
+            row_style.add_modifier(Modifier::BOLD)
         } else {
-            base_style
+            row_style
         };
 
         let mut spans = Vec::with_capacity(14);
@@ -412,18 +544,10 @@ fn render_theme_list(
             if tokens.no_color {
                 spans.push(Span::styled("▪▪", row_style));
             } else if swatch == Color::Reset {
-                let inherit_style = if is_selected {
-                    row_style.fg(tokens.fg_muted)
-                } else {
-                    base_style.fg(tokens.fg_muted)
-                };
+                let inherit_style = row_style.fg(tokens.fg_muted);
                 spans.push(Span::styled("░░", inherit_style));
             } else {
-                let chip_style = if is_selected {
-                    row_style.fg(swatch)
-                } else {
-                    base_style.fg(swatch)
-                };
+                let chip_style = row_style.fg(swatch);
                 spans.push(Span::styled("██", chip_style));
             }
             spans.push(Span::styled(" ", row_style));
@@ -452,6 +576,7 @@ fn render_theme_list(
     }
 
     frame.render_widget(Paragraph::new(lines).style(base_style), area);
+    (row_rects, scroll)
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, tokens: &ThemeTokens, base_style: Style) {
@@ -641,5 +766,258 @@ mod tests {
                 .draw(|f| draw_theme_picker(f, f.area(), &state, &mono))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn draw_theme_picker_layout_records_exact_hit_rects_and_scrolled_indices() {
+        let catalog = builtin_catalog();
+        let mut state = ThemePickerState::new(catalog, "midnight-dark");
+        let tokens = builtin::midnight_dark();
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut layout = ThemePickerLayout::default();
+        terminal
+            .draw(|f| {
+                layout = draw_theme_picker_layout(f, f.area(), &mut state, &tokens, None);
+            })
+            .unwrap();
+
+        // Modal is centered inside 100x24: w=66, h=22, x=17, y=1
+        assert_eq!(layout.modal_area, Rect::new(17, 1, 66, 22));
+        assert_eq!(layout.filter_area, Rect::new(18, 2, 64, 1));
+        assert_eq!(layout.list_area, Rect::new(18, 3, 64, 18));
+        assert_eq!(layout.row_rects.len(), 14);
+
+        // Modal & filter boundary checks
+        assert!(layout.is_in_modal(17, 1));
+        assert!(layout.is_in_modal(82, 22));
+        assert!(!layout.is_in_modal(16, 1));
+        assert!(!layout.is_in_modal(83, 22));
+        assert!(!layout.is_in_modal(0, 0));
+
+        assert!(layout.is_in_filter(18, 2));
+        assert!(layout.is_in_filter(81, 2));
+        assert!(!layout.is_in_filter(18, 3));
+        assert!(!layout.is_in_filter(17, 2));
+
+        // Verify each row_rect matches the rendered label on that screen row
+        let buf = terminal.backend().buffer();
+        for (expected_idx, (filtered_idx, rect)) in layout.row_rects.iter().enumerate() {
+            assert_eq!(*filtered_idx, expected_idx);
+            assert_eq!(rect.x, layout.list_area.x);
+            assert_eq!(rect.width, layout.list_area.width);
+            assert_eq!(rect.height, 1);
+            assert_eq!(layout.row_at(rect.x, rect.y), Some(expected_idx));
+            assert_eq!(
+                layout.row_at(rect.x + rect.width - 1, rect.y),
+                Some(expected_idx)
+            );
+
+            let row_text: String = (rect.x..rect.x + rect.width)
+                .map(|x| buf[(x, rect.y)].symbol())
+                .collect();
+            let entry = &state.entries[state.filtered[expected_idx]];
+            assert!(
+                row_text.contains(&entry.label[..entry.label.len().min(10)]),
+                "row {expected_idx} at y={} expected {:?}, got {row_text:?}",
+                rect.y,
+                entry.label
+            );
+        }
+
+        // Points outside rows return None
+        assert_eq!(
+            layout.row_at(layout.filter_area.x, layout.filter_area.y),
+            None
+        );
+        assert_eq!(layout.row_at(0, 0), None);
+
+        // Compact height forces scrolling; verify scrolled filtered_idx mapping & state.scroll sync
+        state.page_down(20);
+        let compact_backend = TestBackend::new(80, 12);
+        let mut compact_term = Terminal::new(compact_backend).unwrap();
+        let mut compact_layout = ThemePickerLayout::default();
+        compact_term
+            .draw(|f| {
+                compact_layout = draw_theme_picker_layout(f, f.area(), &mut state, &tokens, None);
+            })
+            .unwrap();
+        assert!(state.scroll > 0);
+        assert_eq!(compact_layout.row_rects.first().unwrap().0, state.scroll);
+        assert_eq!(
+            compact_layout.row_rects.last().unwrap().0,
+            state.filtered.len() - 1
+        );
+        let last_rect = compact_layout.row_rects.last().unwrap().1;
+        assert_eq!(
+            compact_layout.row_at(last_rect.x + 2, last_rect.y),
+            Some(state.filtered.len() - 1)
+        );
+
+        // Tiny viewport returns empty default layout
+        let tiny_backend = TestBackend::new(10, 4);
+        let mut tiny_term = Terminal::new(tiny_backend).unwrap();
+        let mut tiny_layout = ThemePickerLayout::default();
+        tiny_term
+            .draw(|f| {
+                tiny_layout = draw_theme_picker_layout(f, f.area(), &mut state, &tokens, None);
+            })
+            .unwrap();
+        assert_eq!(tiny_layout, ThemePickerLayout::default());
+        assert!(!tiny_layout.is_in_modal(0, 0));
+        assert_eq!(tiny_layout.row_at(0, 0), None);
+    }
+
+    #[test]
+    fn draw_theme_picker_layout_without_hover_is_byte_identical_to_draw_theme_picker() {
+        let catalog = builtin_catalog();
+        let tokens_list = [
+            builtin::midnight_dark(),
+            builtin::daylight_light(),
+            builtin::terminal_default(),
+            builtin::no_color(),
+        ];
+
+        for tokens in &tokens_list {
+            for (w, h) in [(120u16, 36u16), (80u16, 24u16), (50u16, 14u16)] {
+                let state_legacy = ThemePickerState::new(catalog.clone(), "tokyo-night");
+                let mut state_layout = state_legacy.clone();
+
+                let mut term_a = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term_a
+                    .draw(|f| draw_theme_picker(f, f.area(), &state_legacy, tokens))
+                    .unwrap();
+
+                let mut term_b = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term_b
+                    .draw(|f| {
+                        let _ =
+                            draw_theme_picker_layout(f, f.area(), &mut state_layout, tokens, None);
+                    })
+                    .unwrap();
+
+                assert_eq!(
+                    term_a.backend().buffer(),
+                    term_b.backend().buffer(),
+                    "buffer mismatch at {w}x{h} (is_light={}, no_color={})",
+                    tokens.is_light,
+                    tokens.no_color
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_theme_picker_layout_applies_hover_only_to_unselected_hovered_row() {
+        let catalog = builtin_catalog();
+        let tokens = builtin::midnight_dark();
+        let mut state_base = ThemePickerState::new(catalog.clone(), "midnight-dark");
+        let mut state_hover = state_base.clone();
+        let mut state_hover_selected = state_base.clone();
+
+        let selected_idx = state_base.selected;
+        let hovered_idx = selected_idx + 2;
+
+        let mut term_base = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let mut layout_base = ThemePickerLayout::default();
+        term_base
+            .draw(|f| {
+                layout_base = draw_theme_picker_layout(f, f.area(), &mut state_base, &tokens, None);
+            })
+            .unwrap();
+
+        let mut term_hover = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term_hover
+            .draw(|f| {
+                let _ = draw_theme_picker_layout(
+                    f,
+                    f.area(),
+                    &mut state_hover,
+                    &tokens,
+                    Some(hovered_idx),
+                );
+            })
+            .unwrap();
+
+        // Hovering the already-selected row produces an identical frame to no hover.
+        let mut term_hover_sel = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term_hover_sel
+            .draw(|f| {
+                let _ = draw_theme_picker_layout(
+                    f,
+                    f.area(),
+                    &mut state_hover_selected,
+                    &tokens,
+                    Some(selected_idx),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            term_base.backend().buffer(),
+            term_hover_sel.backend().buffer()
+        );
+
+        // Hovering an unselected row changes that row's background without altering other rows.
+        let (_, hovered_rect) = layout_base
+            .row_rects
+            .iter()
+            .find(|(idx, _)| *idx == hovered_idx)
+            .copied()
+            .unwrap();
+        let (_, other_rect) = layout_base
+            .row_rects
+            .iter()
+            .find(|(idx, _)| *idx == selected_idx + 1)
+            .copied()
+            .unwrap();
+
+        let base_buf = term_base.backend().buffer();
+        let hover_buf = term_hover.backend().buffer();
+
+        assert_ne!(
+            hover_buf[(hovered_rect.x + 2, hovered_rect.y)].bg,
+            base_buf[(hovered_rect.x + 2, hovered_rect.y)].bg,
+            "hovered row should receive a distinct subtle hover background"
+        );
+        assert_eq!(
+            hover_buf[(other_rect.x + 2, other_rect.y)].bg,
+            base_buf[(other_rect.x + 2, other_rect.y)].bg,
+            "non-hovered rows must remain unchanged"
+        );
+    }
+
+    #[test]
+    fn select_filtered_updates_selection_scroll_and_validates_bounds() {
+        let catalog = builtin_catalog();
+        let mut state = ThemePickerState::new(catalog, "midnight-dark");
+        state.scroll = 5;
+
+        // Valid index below current scroll pulls scroll up and returns entry for live preview.
+        let entry = state.select_filtered(2).unwrap();
+        assert_eq!(entry.id, "obsidian-dark");
+        assert_eq!(state.selected, 2);
+        assert_eq!(state.scroll, 2);
+
+        // Out-of-bounds returns None without mutating selected.
+        assert!(state.select_filtered(14).is_none());
+        assert!(state.select_filtered(999).is_none());
+        assert_eq!(state.selected, 2);
+
+        // Filtered subset validates against filtered.len(), not entries.len().
+        for ch in "cat".chars() {
+            state.push_filter_char(ch);
+        }
+        assert_eq!(state.filtered.len(), 2);
+        let second = state.select_filtered(1).unwrap();
+        assert_eq!(second.id, "catppuccin-latte");
+        assert_eq!(state.selected, 1);
+        assert!(state.select_filtered(2).is_none());
+        assert_eq!(state.selected, 1);
+
+        // Empty filtered list always returns None.
+        state.push_filter_char('z');
+        assert!(state.filtered.is_empty());
+        assert!(state.select_filtered(0).is_none());
     }
 }
