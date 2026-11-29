@@ -1,0 +1,609 @@
+//! Panic-safe DEC Mode 2026 synchronized rendering, RAII terminal lifecycle guard,
+//! and Windows ConPTY paste-burst coalescing.
+
+#[cfg(windows)]
+mod win_console;
+
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use bitefoundry_tui_mouse::{write_disable_mouse, write_enable_mouse_any};
+use ratatui::backend::Backend;
+use ratatui::crossterm::cursor;
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode,
+    KeyEvent, KeyEventKind, KeyModifiers,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::layout::Rect;
+use ratatui::{Frame, Terminal};
+
+use crate::guard::is_safe_terminal_area;
+
+static SYNC_DEPTH: AtomicU8 = AtomicU8::new(0);
+static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn checked_inc_depth(counter: &AtomicU8) -> Option<u8> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.checked_add(1)?;
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(cur),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn saturating_dec_depth(counter: &AtomicU8) -> u8 {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(1);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return cur,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn begin_sync_with_counter<W: Write>(writer: &mut W, counter: &AtomicU8) -> io::Result<bool> {
+    let prev = checked_inc_depth(counter)
+        .ok_or_else(|| io::Error::other("synchronized update nesting depth overflow"))?;
+    if prev == 0 {
+        if let Err(err) = execute!(writer, BeginSynchronizedUpdate) {
+            let _ = saturating_dec_depth(counter);
+            return Err(err);
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn end_sync_with_counter<W: Write>(writer: &mut W, counter: &AtomicU8) -> io::Result<bool> {
+    let prev = saturating_dec_depth(counter);
+    if prev == 1 {
+        execute!(writer, EndSynchronizedUpdate)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Nesting-safe DEC Mode 2026 (`?2026h` / `?2026l`) synchronized update RAII guard.
+///
+/// Tracks global nesting depth with an [`AtomicU8`]: emits [`BeginSynchronizedUpdate`]
+/// only on the `0 -> 1` transition and [`EndSynchronizedUpdate`] only on the `1 -> 0`
+/// transition in [`SyncGuard::finish`] or [`Drop`].
+#[derive(Debug)]
+pub struct SyncGuard {
+    active: bool,
+}
+
+impl SyncGuard {
+    /// Begins a synchronized update frame (emitting `\x1b[?2026h` on the `0 -> 1` transition).
+    pub fn begin() -> io::Result<Self> {
+        let mut stdout = io::stdout();
+        let _ = begin_sync_with_counter(&mut stdout, &SYNC_DEPTH)?;
+        Ok(Self { active: true })
+    }
+
+    /// Returns the current global synchronized update nesting depth.
+    #[must_use]
+    pub fn depth() -> u8 {
+        SYNC_DEPTH.load(Ordering::Acquire)
+    }
+
+    /// Ends this synchronized update scope explicitly, propagating any I/O error on `1 -> 0`.
+    pub fn finish(mut self) -> io::Result<()> {
+        if self.active {
+            self.active = false;
+            let mut stdout = io::stdout();
+            let _ = end_sync_with_counter(&mut stdout, &SYNC_DEPTH)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut stdout = io::stdout();
+            let _ = end_sync_with_counter(&mut stdout, &SYNC_DEPTH);
+        }
+    }
+}
+
+/// Safely draws a Ratatui frame wrapped in a DEC Mode 2026 [`SyncGuard`].
+///
+/// Checks [`is_safe_terminal_area`] against `terminal.size()?` first: if the terminal is
+/// zero-sized or `width * height > u16::MAX` (which would panic inside Ratatui's buffer
+/// allocator), returns `Ok(false)` without invoking `f`. Returns `Ok(true)` when a frame
+/// was drawn.
+pub fn draw_synchronized<B: Backend>(
+    terminal: &mut Terminal<B>,
+    f: impl FnOnce(&mut Frame),
+) -> io::Result<bool> {
+    let size = terminal
+        .size()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let area = Rect::new(0, 0, size.width, size.height);
+    if !is_safe_terminal_area(area) {
+        return Ok(false);
+    }
+
+    let guard = SyncGuard::begin()?;
+    terminal
+        .draw(f)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    guard.finish()?;
+    Ok(true)
+}
+
+/// Best-effort terminal restoration safe to invoke inside `std::panic::set_hook` even
+/// under `panic = "abort"`.
+///
+/// Emits each teardown step independently so an unsupported or failing sequence never
+/// prevents subsequent cleanup:
+/// 1. Resets [`SyncGuard`] depth and writes `EndSynchronizedUpdate` (`\x1b[?2026l`).
+/// 2. Restores cursor visibility (`Show`).
+/// 3. Disables VT SGR/any-event mouse reporting (`write_disable_mouse`) and `DisableMouseCapture`.
+/// 4. Disables bracketed paste (`DisableBracketedPaste`).
+/// 5. Leaves the alternate screen (`LeaveAlternateScreen`) and flushes stdout.
+/// 6. Leaves raw mode (`disable_raw_mode()`).
+/// 7. Restores snapshotted Windows ConPTY console input mode flags (on `#[cfg(windows)]`).
+pub fn restore_terminal_best_effort() {
+    SYNC_DEPTH.store(0, Ordering::Release);
+
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, EndSynchronizedUpdate);
+    let _ = execute!(stdout, cursor::Show);
+    let _ = write_disable_mouse(&mut stdout);
+    let _ = execute!(stdout, DisableMouseCapture);
+    let _ = execute!(stdout, DisableBracketedPaste);
+    let _ = execute!(stdout, LeaveAlternateScreen);
+    let _ = stdout.flush();
+    let _ = disable_raw_mode();
+
+    #[cfg(windows)]
+    win_console::restore_saved_console_mode();
+}
+
+/// Installs an idempotent process panic hook that calls [`restore_terminal_best_effort`]
+/// before chaining to the previously registered panic hook.
+pub fn install_panic_hook() {
+    if PANIC_HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal_best_effort();
+        prev(info);
+    }));
+}
+
+fn enable_bracketed_paste_graceful<W: Write>(writer: &mut W) -> io::Result<bool> {
+    match execute!(writer, EnableBracketedPaste) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// RAII terminal session guard managing raw mode, alternate screen, hidden cursor,
+/// optional mouse capture (`?1003h` + Windows ConPTY QuickEdit suppression), and
+/// optional bracketed paste with graceful `ErrorKind::Unsupported` degradation.
+///
+/// Restores the terminal on [`Drop`].
+#[derive(Debug)]
+pub struct TerminalGuard {
+    mouse_enabled: AtomicBool,
+    bracketed_paste_enabled: bool,
+    #[cfg(windows)]
+    orig_conin_mode: Option<u32>,
+}
+
+impl TerminalGuard {
+    /// Enters an interactive TUI terminal session.
+    ///
+    /// On partial setup failure, rolls back via [`restore_terminal_best_effort`] before
+    /// returning the error so the user's shell is never left in raw mode.
+    pub fn enter(enable_mouse: bool, enable_bracketed_paste: bool) -> io::Result<Self> {
+        #[cfg(windows)]
+        let orig_conin_mode = win_console::snapshot_console_mode();
+
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
+            restore_terminal_best_effort();
+            return Err(err);
+        }
+
+        let bracketed_paste_enabled = if enable_bracketed_paste {
+            match enable_bracketed_paste_graceful(&mut stdout) {
+                Ok(enabled) => enabled,
+                Err(err) => {
+                    restore_terminal_best_effort();
+                    return Err(err);
+                }
+            }
+        } else {
+            false
+        };
+
+        if enable_mouse {
+            if let Err(err) = execute!(stdout, EnableMouseCapture) {
+                restore_terminal_best_effort();
+                return Err(err);
+            }
+            #[cfg(windows)]
+            win_console::enforce_windows_mouse_capture();
+            if let Err(err) = write_enable_mouse_any(&mut stdout) {
+                restore_terminal_best_effort();
+                return Err(err);
+            }
+        }
+
+        Ok(Self {
+            mouse_enabled: AtomicBool::new(enable_mouse),
+            bracketed_paste_enabled,
+            #[cfg(windows)]
+            orig_conin_mode,
+        })
+    }
+
+    /// Toggles mouse capture live (e.g. `Alt+M`), suppressing or restoring Windows ConPTY
+    /// QuickEdit mode alongside VT `?1003h` / `?1003l` sequences.
+    pub fn set_mouse_capture(&self, enabled: bool) -> io::Result<()> {
+        let mut stdout = io::stdout();
+        if enabled {
+            execute!(stdout, EnableMouseCapture)?;
+            #[cfg(windows)]
+            win_console::enforce_windows_mouse_capture();
+            write_enable_mouse_any(&mut stdout)?;
+        } else {
+            write_disable_mouse(&mut stdout)?;
+            execute!(stdout, DisableMouseCapture)?;
+            #[cfg(windows)]
+            win_console::release_windows_mouse_capture(self.orig_conin_mode);
+        }
+        self.mouse_enabled.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
+    /// Returns whether mouse capture is currently enabled on this guard.
+    #[must_use]
+    pub fn mouse_capture_enabled(&self) -> bool {
+        self.mouse_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns whether bracketed paste was successfully enabled when entering the session.
+    #[must_use]
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.bracketed_paste_enabled
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_best_effort();
+        #[cfg(windows)]
+        win_console::restore_console_mode(self.orig_conin_mode);
+    }
+}
+
+/// Coalesces rapid multi-line keystroke bursts emitted by Windows ConPTY when bracketed
+/// paste is unavailable or disabled.
+///
+/// A burst containing at least two candidate keys, at least one plain `Enter`, and at
+/// least one printable character is coalesced into `Ok(String)` with `\n` line breaks.
+/// Plain typing, lone `Enter`, or enter-only sequences are returned unchanged as
+/// `Err(Vec<KeyEvent>)`.
+#[derive(Debug, Default, Clone)]
+pub struct PasteBurstDetector {
+    keys: Vec<KeyEvent>,
+}
+
+impl PasteBurstDetector {
+    /// Creates an empty paste-burst detector.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { keys: Vec::new() }
+    }
+
+    /// Returns `true` when `key` is a candidate for Windows ConPTY paste-burst coalescing
+    /// (a `Press` event for plain `Enter` or a non-control `Char` without `CONTROL`/`ALT`).
+    #[must_use]
+    pub fn is_candidate_key(key: &KeyEvent) -> bool {
+        if key.kind != KeyEventKind::Press {
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter => key.modifiers == KeyModifiers::NONE,
+            KeyCode::Char(ch) => {
+                !ch.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends a candidate key event to the current burst buffer.
+    pub fn push(&mut self, key: KeyEvent) {
+        self.keys.push(key);
+    }
+
+    /// Returns the number of buffered key events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns `true` when no key events are buffered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Returns `true` when the buffered burst contains at least one plain `Enter` key.
+    #[must_use]
+    pub fn has_enter(&self) -> bool {
+        self.keys
+            .iter()
+            .any(|k| k.code == KeyCode::Enter && k.modifiers == KeyModifiers::NONE)
+    }
+
+    /// Clears all buffered keys while retaining capacity.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
+    /// Finalizes the burst into either a coalesced multi-line paste string (`Ok`) or the
+    /// original individual [`KeyEvent`] sequence (`Err`).
+    pub fn into_paste_or_keys(mut self) -> Result<String, Vec<KeyEvent>> {
+        let has_enter = self.has_enter();
+        let has_char = self.keys.iter().any(|k| matches!(k.code, KeyCode::Char(_)));
+        if self.keys.len() >= 2 && has_enter && has_char {
+            let mut out = String::with_capacity(self.keys.len());
+            for k in self.keys.drain(..) {
+                match k.code {
+                    KeyCode::Char(ch) => out.push(ch),
+                    KeyCode::Enter => out.push('\n'),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        } else {
+            Err(self.keys)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+
+    use super::*;
+
+    static SYNC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn sync_counter_emits_dec_2026_only_on_zero_to_one_and_one_to_zero() {
+        let counter = AtomicU8::new(0);
+        let mut wire = Vec::new();
+
+        // 0 -> 1 emits BeginSynchronizedUpdate (?2026h)
+        assert!(begin_sync_with_counter(&mut wire, &counter).unwrap());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert_eq!(String::from_utf8(wire.clone()).unwrap(), "\x1b[?2026h");
+
+        // 1 -> 2 emits nothing
+        wire.clear();
+        assert!(!begin_sync_with_counter(&mut wire, &counter).unwrap());
+        assert_eq!(counter.load(Ordering::Acquire), 2);
+        assert!(wire.is_empty());
+
+        // 2 -> 1 emits nothing
+        assert!(!end_sync_with_counter(&mut wire, &counter).unwrap());
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert!(wire.is_empty());
+
+        // 1 -> 0 emits EndSynchronizedUpdate (?2026l)
+        assert!(end_sync_with_counter(&mut wire, &counter).unwrap());
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert_eq!(String::from_utf8(wire).unwrap(), "\x1b[?2026l");
+    }
+
+    #[test]
+    fn sync_guard_nesting_finish_and_drop_restore_depth_to_zero() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap();
+        let baseline = SyncGuard::depth();
+        {
+            let outer = SyncGuard::begin().unwrap();
+            assert_eq!(SyncGuard::depth(), baseline + 1);
+            {
+                let inner = SyncGuard::begin().unwrap();
+                assert_eq!(SyncGuard::depth(), baseline + 2);
+                inner.finish().unwrap();
+                assert_eq!(SyncGuard::depth(), baseline + 1);
+            }
+            // Drop outer cleanly restores baseline.
+            drop(outer);
+        }
+        assert_eq!(SyncGuard::depth(), baseline);
+    }
+
+    #[test]
+    fn draw_synchronized_draws_safe_area_and_skips_overflow_area() {
+        let _lock = SYNC_TEST_LOCK.lock().unwrap();
+        let mut safe_term = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let drew = draw_synchronized(&mut safe_term, |f| {
+            f.render_widget(Paragraph::new("hello chrome"), f.area());
+        })
+        .unwrap();
+        assert!(drew);
+        let row0: String = (0..12)
+            .map(|x| safe_term.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert_eq!(row0, "hello chrome");
+
+        // Oversized terminal (400 * 200 = 80_000 > u16::MAX) and zero-sized terminal safely
+        // skip drawing without panicking inside Ratatui's buffer allocator.
+        struct ResizableMockBackend {
+            width: u16,
+            height: u16,
+        }
+        impl Backend for ResizableMockBackend {
+            type Error = io::Error;
+            fn draw<'a, I>(&mut self, _content: I) -> io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                Ok(())
+            }
+            fn hide_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+                Ok(ratatui::layout::Position::ORIGIN)
+            }
+            fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+                &mut self,
+                _position: P,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear_region(&mut self, _clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+                Ok(())
+            }
+            fn size(&self) -> io::Result<ratatui::layout::Size> {
+                Ok(ratatui::layout::Size::new(self.width, self.height))
+            }
+            fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+                Ok(ratatui::backend::WindowSize {
+                    columns_rows: ratatui::layout::Size::new(self.width, self.height),
+                    pixels: ratatui::layout::Size::ZERO,
+                })
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut mock_term = Terminal::new(ResizableMockBackend {
+            width: 10,
+            height: 10,
+        })
+        .unwrap();
+        mock_term.backend_mut().width = 400;
+        mock_term.backend_mut().height = 200;
+        let mut called = false;
+        let drew_overflow = draw_synchronized(&mut mock_term, |_| {
+            called = true;
+        })
+        .unwrap();
+        assert!(!drew_overflow);
+        assert!(!called);
+
+        mock_term.backend_mut().width = 0;
+        mock_term.backend_mut().height = 24;
+        assert!(!draw_synchronized(&mut mock_term, |_| {
+            called = true;
+        })
+        .unwrap());
+        assert!(!called);
+    }
+
+    #[test]
+    fn enable_bracketed_paste_graceful_handles_unsupported_error() {
+        struct UnsupportedWriter;
+        impl Write for UnsupportedWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "bracketed paste unsupported",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut unsupported = UnsupportedWriter;
+        assert!(!enable_bracketed_paste_graceful(&mut unsupported).unwrap());
+
+        let mut ok_buf = Vec::new();
+        assert!(enable_bracketed_paste_graceful(&mut ok_buf).unwrap());
+        assert_eq!(String::from_utf8(ok_buf).unwrap(), "\x1b[?2004h");
+    }
+
+    #[test]
+    fn paste_burst_detector_coalesces_multiline_burst_and_preserves_typing() {
+        let mut burst = PasteBurstDetector::new();
+        assert!(burst.is_empty());
+        for ch in ['h', 'i'] {
+            let k = press(KeyCode::Char(ch), KeyModifiers::NONE);
+            assert!(PasteBurstDetector::is_candidate_key(&k));
+            burst.push(k);
+        }
+        assert!(!burst.has_enter());
+        burst.push(press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(burst.has_enter());
+        burst.push(press(KeyCode::Char('B'), KeyModifiers::SHIFT));
+        assert_eq!(burst.len(), 4);
+        assert_eq!(burst.into_paste_or_keys(), Ok("hi\nB".to_string()));
+
+        // Lone Enter stays a key event.
+        let mut single_enter = PasteBurstDetector::default();
+        single_enter.push(press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(single_enter.into_paste_or_keys().is_err());
+
+        // Plain typing without Enter stays key events.
+        let mut plain = PasteBurstDetector::default();
+        plain.push(press(KeyCode::Char('a'), KeyModifiers::NONE));
+        plain.push(press(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(plain.into_paste_or_keys().unwrap_err().len(), 2);
+
+        // Multiple Enters without printable chars stay key events.
+        let mut enters_only = PasteBurstDetector::default();
+        enters_only.push(press(KeyCode::Enter, KeyModifiers::NONE));
+        enters_only.push(press(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(enters_only.into_paste_or_keys().is_err());
+
+        // Non-candidates rejected.
+        assert!(!PasteBurstDetector::is_candidate_key(&press(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(!PasteBurstDetector::is_candidate_key(&press(
+            KeyCode::Enter,
+            KeyModifiers::ALT,
+        )));
+        assert!(!PasteBurstDetector::is_candidate_key(
+            &KeyEvent::new_with_kind(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )
+        ));
+    }
+}
