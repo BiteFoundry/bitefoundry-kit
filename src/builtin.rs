@@ -172,36 +172,93 @@ pub fn builtin_theme(name: &str) -> Option<ThemeTokens> {
         .map(|spec| (spec.builder)())
 }
 
+/// Detected terminal color capability tier used by `Auto` theme selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TerminalColorTier {
+    /// 24-bit RGB truecolor (`COLORTERM=truecolor|24bit`, Windows Terminal, or Windows console).
+    TrueColor,
+    /// 256-color indexed palette (`TERM=*256color*` or unset `TERM`).
+    Ansi256,
+    /// Basic 16-color ANSI terminal.
+    Ansi16,
+    /// Monochrome mode (`NO_COLOR` non-empty or `TERM=dumb`).
+    NoColor,
+}
+
+/// Returns `true` when the `NO_COLOR` environment variable is set to a non-empty value.
+pub fn is_no_color_env() -> bool {
+    std::env::var("NO_COLOR").is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// Pure, environment-free terminal color tier detection.
+///
+/// Mirrors [`detect_terminal_tier`] while accepting explicit inputs for deterministic unit tests.
+pub fn detect_terminal_tier_from(
+    no_color_env: bool,
+    colorterm: &str,
+    term: &str,
+    wt_session: bool,
+) -> TerminalColorTier {
+    if no_color_env {
+        return TerminalColorTier::NoColor;
+    }
+    let ct = colorterm.to_ascii_lowercase();
+    if ct.contains("truecolor") || ct.contains("24bit") {
+        return TerminalColorTier::TrueColor;
+    }
+    let t = term.to_ascii_lowercase();
+    if t == "dumb" {
+        return TerminalColorTier::NoColor;
+    }
+    if t.contains("256color") {
+        return TerminalColorTier::Ansi256;
+    }
+    if cfg!(windows) || wt_session {
+        return TerminalColorTier::TrueColor;
+    }
+    if t.is_empty() {
+        TerminalColorTier::Ansi256
+    } else {
+        TerminalColorTier::Ansi16
+    }
+}
+
+/// Detects the active terminal's color capability tier from `NO_COLOR`, `COLORTERM`, `TERM`,
+/// and `WT_SESSION`.
+pub fn detect_terminal_tier() -> TerminalColorTier {
+    let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+    let term = std::env::var("TERM").unwrap_or_default();
+    let wt_session = std::env::var("WT_SESSION").is_ok();
+    detect_terminal_tier_from(is_no_color_env(), &colorterm, &term, wt_session)
+}
+
+/// Returns a human-readable display label for a built-in theme ID, alias, or terminal mode
+/// (`"auto"`, `"ansi256"`, `"ansi16"`, `"no-color"`), falling back to `name` verbatim for
+/// custom user theme IDs.
+pub fn display_label_for(name: &str) -> String {
+    let canonical = resolve_builtin_alias(name);
+    if let Some(spec) = BUILTIN_THEMES.iter().find(|s| s.id == canonical) {
+        return spec.label.to_string();
+    }
+    match canonical.as_str() {
+        "auto" => "Auto".to_string(),
+        "ansi256" => "ANSI 256".to_string(),
+        "ansi16" => "ANSI 16".to_string(),
+        "no-color" => "No Color".to_string(),
+        _ => name.to_string(),
+    }
+}
+
 /// Detects terminal color capability for `"auto"` mode, using `preferred_truecolor` when
 /// truecolor is available (falls back to `midnight-dark` if `preferred_truecolor` is unknown).
 pub fn detect_terminal_theme(preferred_truecolor: &str) -> ThemeTokens {
-    if std::env::var("NO_COLOR").is_ok_and(|v| !v.trim().is_empty()) {
-        return no_color();
-    }
-    let truecolor_tokens = || builtin_theme(preferred_truecolor).unwrap_or_else(midnight_dark);
-
-    let colorterm = std::env::var("COLORTERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if colorterm.contains("truecolor") || colorterm.contains("24bit") {
-        return truecolor_tokens();
-    }
-    let term = std::env::var("TERM")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if term == "dumb" {
-        return no_color();
-    }
-    if term.contains("256color") {
-        return ansi256();
-    }
-    if cfg!(windows) || std::env::var("WT_SESSION").is_ok() {
-        return truecolor_tokens();
-    }
-    if term.is_empty() {
-        ansi256()
-    } else {
-        ansi16()
+    match detect_terminal_tier() {
+        TerminalColorTier::TrueColor => {
+            builtin_theme(preferred_truecolor).unwrap_or_else(midnight_dark)
+        }
+        TerminalColorTier::Ansi256 => ansi256(),
+        TerminalColorTier::Ansi16 => ansi16(),
+        TerminalColorTier::NoColor => no_color(),
     }
 }
 
@@ -1140,5 +1197,55 @@ mod tests {
         assert_eq!(builtin_theme("ansi16"), Some(ansi16()));
         assert_eq!(builtin_theme("nocolor"), Some(no_color()));
         assert_eq!(builtin_theme("nonexistent-theme"), None);
+    }
+
+    #[test]
+    fn detects_terminal_color_tiers_deterministically() {
+        assert_eq!(
+            detect_terminal_tier_from(true, "truecolor", "xterm-256color", true),
+            TerminalColorTier::NoColor
+        );
+        assert_eq!(
+            detect_terminal_tier_from(false, "truecolor", "xterm", false),
+            TerminalColorTier::TrueColor
+        );
+        assert_eq!(
+            detect_terminal_tier_from(false, "24bit", "dumb", false),
+            TerminalColorTier::TrueColor
+        );
+        assert_eq!(
+            detect_terminal_tier_from(false, "", "dumb", false),
+            TerminalColorTier::NoColor
+        );
+        assert_eq!(
+            detect_terminal_tier_from(false, "", "xterm-256color", false),
+            TerminalColorTier::Ansi256
+        );
+        assert_eq!(
+            detect_terminal_tier_from(false, "", "xterm", true),
+            TerminalColorTier::TrueColor
+        );
+        if !cfg!(windows) {
+            assert_eq!(
+                detect_terminal_tier_from(false, "", "", false),
+                TerminalColorTier::Ansi256
+            );
+            assert_eq!(
+                detect_terminal_tier_from(false, "", "xterm", false),
+                TerminalColorTier::Ansi16
+            );
+        }
+    }
+
+    #[test]
+    fn formats_display_labels_for_builtins_fallbacks_and_custom_ids() {
+        assert_eq!(display_label_for("default"), "Default (Terminal)");
+        assert_eq!(display_label_for("catppuccin"), "Catppuccin Mocha");
+        assert_eq!(display_label_for("TOKYO_NIGHT"), "Tokyo Night");
+        assert_eq!(display_label_for("auto"), "Auto");
+        assert_eq!(display_label_for("ansi256"), "ANSI 256");
+        assert_eq!(display_label_for("ansi16"), "ANSI 16");
+        assert_eq!(display_label_for("nocolor"), "No Color");
+        assert_eq!(display_label_for("custom-sunset"), "custom-sunset");
     }
 }
