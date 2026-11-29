@@ -47,7 +47,7 @@ pub use builtin::{
     obsidian_dark, resolve_builtin_alias, rose_pine, terminal_default, tokyo_night, warm_paper,
     BuiltinThemeSpec, TerminalColorTier, BUILTIN_THEMES,
 };
-pub use color::{parse_color, ColorParseError};
+pub use color::{parse_color, quantize_color, ColorParseError};
 pub use loader::{
     default_theme_dirs, discover_app_themes, discover_themes, load_theme_file, parse_theme_toml,
     resolve_from_catalog, resolve_named_theme, resolve_named_theme_with_no_color,
@@ -59,7 +59,8 @@ pub use osc11::{
     TerminalBrightness, DEFAULT_OSC11_TIMEOUT,
 };
 pub use picker::{
-    draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout, ThemePickerState,
+    clear_cjk_safe_area, draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout,
+    ThemePickerState,
 };
 pub use styles::{SemanticStyles, StatusTone};
-pub use tokens::ThemeTokens;
+pub use tokens::{BrandAccent, ThemeTokens};

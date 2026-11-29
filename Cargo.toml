@@ -1,8 +1,8 @@
 [package]
 name = "bitefoundry-theme"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Shared semantic theme tokens, 16 curated palettes, OSC 11 auto dark/light detection, drop-in TOML theme loader, and live-preview Ratatui Theme Picker for BiteFoundry TUI apps"
+description = "Shared semantic theme tokens, 16 curated palettes, OSC 11 auto dark/light detection, TrueColor->256->16 quantizer, BrandAccent DNA overlays, drop-in TOML theme loader, and CJK-safe live-preview Ratatui Theme Picker for BiteFoundry TUI apps"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-theme"
 
@@ -12,10 +12,12 @@ osc11 = ["dep:terminal-colorsaurus"]
 
 [dependencies]
 dirs = "6"
-ratatui = "0.29"
+ratatui-core = "0.1"
+ratatui-widgets = "0.3"
 serde = { version = "1", features = ["derive"] }
 terminal-colorsaurus = { version = "1.0", optional = true }
 toml = "0.8"
+unicode-width = "0.2"
 
 [profile.ci]
 inherits = "dev"

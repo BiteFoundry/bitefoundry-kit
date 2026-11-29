@@ -3,18 +3,21 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bitefoundry_theme::{
-    ansi16, ansi256, builtin_entries, builtin_theme, classify_luminance, default_theme_dirs,
-    detect_terminal_tier_from, discover_app_themes, discover_themes, display_label_for,
-    draw_theme_picker, draw_theme_picker_layout, editorial_dark, editorial_light, midnight_dark,
-    no_color, parse_color, parse_theme_toml, probe_terminal_brightness, resolve_auto_theme,
-    resolve_auto_theme_id, resolve_from_catalog, resolve_named_theme_with_no_color,
-    resolve_theme_by_name, terminal_default, NamedThemeResolution, SemanticStyles, StatusTone,
+    ansi16, ansi256, builtin_entries, builtin_theme, classify_luminance, clear_cjk_safe_area,
+    default_theme_dirs, detect_terminal_tier_from, discover_app_themes, discover_themes,
+    display_label_for, draw_theme_picker, draw_theme_picker_layout, editorial_dark,
+    editorial_light, midnight_dark, no_color, parse_color, parse_theme_toml,
+    probe_terminal_brightness, quantize_color, resolve_auto_theme, resolve_auto_theme_id,
+    resolve_from_catalog, resolve_named_theme_with_no_color, resolve_theme_by_name,
+    terminal_default, tokyo_night, BrandAccent, NamedThemeResolution, SemanticStyles, StatusTone,
     TerminalBrightness, TerminalColorTier, ThemePickerLayout, ThemePickerState, ThemeSource,
     ThemeTokens, DEFAULT_OSC11_TIMEOUT,
 };
-use ratatui::backend::TestBackend;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::Terminal;
+use ratatui_core::backend::TestBackend;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::Terminal;
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -429,4 +432,83 @@ fn osc11_auto_detection_and_editorial_presets_work_end_to_end() {
     }
 
     let _ = std::fs::remove_dir_all(&app_cfg);
+}
+
+#[test]
+fn v0_4_quantizer_brand_accent_editorial_helpers_and_cjk_clear_work_end_to_end() {
+    let brand = BrandAccent {
+        primary_light: Color::Rgb(26, 115, 232),
+        primary_dark: Color::Rgb(102, 157, 246),
+        secondary_light: Color::Rgb(0, 123, 131),
+        secondary_dark: Color::Rgb(79, 209, 197),
+        tertiary_light: Color::Rgb(94, 53, 177),
+        tertiary_dark: Color::Rgb(179, 157, 219),
+        pill_fg_light: Color::Rgb(26, 115, 232),
+        pill_bg_light: Color::Rgb(232, 240, 254),
+        pill_fg_dark: Color::Rgb(138, 180, 248),
+        pill_bg_dark: Color::Rgb(30, 44, 68),
+        pill_hover_fg_light: Color::Rgb(255, 255, 255),
+        pill_hover_bg_light: Color::Rgb(26, 115, 232),
+        pill_hover_fg_dark: Color::Rgb(18, 24, 38),
+        pill_hover_bg_dark: Color::Rgb(102, 157, 246),
+        selected_fg_light: Color::Rgb(23, 78, 166),
+        selected_bg_light: Color::Rgb(232, 240, 254),
+        selected_fg_dark: Color::Rgb(232, 240, 254),
+        selected_bg_dark: Color::Rgb(34, 51, 82),
+    };
+
+    // Quantizer downshifts RGB -> 256 -> 16 -> Reset
+    assert_eq!(
+        quantize_color(brand.primary_light, TerminalColorTier::TrueColor),
+        brand.primary_light
+    );
+    assert!(matches!(
+        quantize_color(brand.primary_light, TerminalColorTier::Ansi256),
+        Color::Indexed(16..=231)
+    ));
+    assert_eq!(
+        quantize_color(brand.primary_light, TerminalColorTier::Ansi16),
+        Color::LightBlue
+    );
+    assert_eq!(
+        quantize_color(brand.primary_light, TerminalColorTier::NoColor),
+        Color::Reset
+    );
+
+    // BrandAccent applies to neutral editorial/default presets and preserves colored presets
+    let ed_light = SemanticStyles::with_brand_accent(editorial_light(), brand);
+    assert!(ed_light.tokens().is_light());
+    assert_eq!(ed_light.accent, brand.primary_light);
+    assert_eq!(
+        ed_light.brand_pill_style(true),
+        Style::default()
+            .fg(brand.pill_hover_fg_light)
+            .bg(brand.pill_hover_bg_light)
+            .add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        ed_light.editorial_selected_style(),
+        Style::default()
+            .fg(brand.selected_fg_light)
+            .bg(brand.selected_bg_light)
+            .add_modifier(Modifier::BOLD)
+    );
+
+    let tokyo = SemanticStyles::with_brand_accent(tokyo_night(), brand);
+    assert_eq!(tokyo.accent, tokyo_night().accent);
+    assert!(!tokyo.tokens().is_light());
+
+    // Dynamic tier quantization on SemanticStyles produces collision-free 256/16 palettes
+    let ed_16 = ed_light.adapt_to_tier(TerminalColorTier::Ansi16);
+    assert!(ed_16.ansi16_only);
+    assert!(!ed_16.rule_style(false).add_modifier.contains(Modifier::DIM));
+
+    // Public clear_cjk_safe_area helper scrubs wide glyphs straddling rect edges
+    let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+    buf.set_string(0, 0, "가나다라마바", Style::default());
+    clear_cjk_safe_area(&mut buf, Rect::new(3, 0, 6, 1));
+    assert_eq!(buf[(0, 0)].symbol(), "가");
+    assert_eq!(buf[(2, 0)].symbol(), " ");
+    assert_eq!(buf[(9, 0)].symbol(), " ");
+    assert_eq!(buf[(10, 0)].symbol(), "바");
 }

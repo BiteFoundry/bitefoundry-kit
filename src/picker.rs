@@ -1,14 +1,61 @@
 //! Live-preview interactive Ratatui Theme Picker modal and state controller.
 
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use ratatui::Frame;
+use ratatui_core::buffer::{Buffer, CellDiffOption};
+use ratatui_core::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::Frame;
+use ratatui_core::text::{Line, Span};
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::{BorderType, Borders};
+use ratatui_widgets::paragraph::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use crate::builtin::{normalize_theme_id, resolve_builtin_alias};
 use crate::loader::{ThemeCatalog, ThemeEntry, ThemeSource};
 use crate::tokens::ThemeTokens;
+
+/// Clears `rect` inside `buf` without leaving wide (2-column) CJK or emoji
+/// glyphs straddling the left (`rect.x - 1`) or right (`rect.right()`) edges.
+///
+/// Use this in place of raw `Clear` before rendering modals or popovers over
+/// backgrounds that may contain CJK or other double-width Unicode text.
+pub fn clear_cjk_safe_area(buf: &mut Buffer, rect: Rect) {
+    let area = rect.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
+
+    let buf_left = buf.area.x;
+    let buf_right = buf.area.right();
+
+    for y in area.y..area.bottom() {
+        if area.x > buf_left {
+            let left_x = area.x - 1;
+            let left_width = UnicodeWidthStr::width(buf[(left_x, y)].symbol());
+            if left_width > 1 {
+                let cell = &mut buf[(left_x, y)];
+                cell.set_symbol(" ");
+                cell.set_diff_option(CellDiffOption::None);
+            }
+        }
+
+        let right_x = area.right();
+        if right_x < buf_right {
+            let last_inside_width = UnicodeWidthStr::width(buf[(right_x - 1, y)].symbol());
+            let right_is_continuation = buf[(right_x, y)].diff_option == CellDiffOption::Skip
+                || buf[(right_x, y)].symbol().is_empty();
+            if last_inside_width > 1 || right_is_continuation {
+                let cell = &mut buf[(right_x, y)];
+                cell.set_symbol(" ");
+                cell.set_diff_option(CellDiffOption::None);
+            }
+        }
+
+        for x in area.x..right_x {
+            buf[(x, y)].reset();
+        }
+    }
+}
 
 /// Exact rendered screen geometry of the Theme Picker modal for mouse hit-testing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -330,7 +377,7 @@ fn draw_theme_picker_inner(
     let modal_y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
-    frame.render_widget(Clear, modal);
+    clear_cjk_safe_area(frame.buffer_mut(), modal);
 
     let bg = if tokens.no_color {
         Color::Reset
@@ -604,8 +651,8 @@ fn fit_label(label: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
+    use ratatui_core::backend::TestBackend;
+    use ratatui_core::terminal::Terminal;
 
     use crate::builtin;
     use crate::loader::{discover_themes, parse_theme_toml};
@@ -1055,5 +1102,85 @@ mod tests {
             assert!(rendered.contains("░░"));
             assert!(rendered.contains("██"));
         }
+    }
+
+    #[test]
+    fn clear_cjk_safe_area_scrubs_straddling_wide_glyphs_and_continuations() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        // 10 Hangul characters = 20 columns:
+        // cols 0-1:한, 2-3:글, 4-5:테, 6-7:스, 8-9:트, 10-11:데, 12-13:이, 14-15:터, 16-17:모, 18-19:달
+        buf.set_string(0, 1, "한글테스트데이터모달", Style::default());
+
+        // Clear odd-aligned rect covering cols 3..13:
+        // - left edge slices "글" at col 2 (straddling col 3)
+        // - right edge slices "이" at col 12 (continuation at col 13)
+        clear_cjk_safe_area(&mut buf, Rect::new(3, 1, 10, 1));
+
+        // Col 0-1 ("한") stays intact
+        assert_eq!(buf[(0, 1)].symbol(), "한");
+        // Col 2 (straddling "글") was scrubbed to a single space
+        assert_eq!(buf[(2, 1)].symbol(), " ");
+        assert_ne!(buf[(2, 1)].diff_option, CellDiffOption::Skip);
+        // Cols 3..13 inside cleared rect are cleanly reset spaces
+        for x in 3..13 {
+            assert_eq!(buf[(x, 1)].symbol(), " ");
+            assert_ne!(buf[(x, 1)].diff_option, CellDiffOption::Skip);
+        }
+        // Col 13 (orphaned continuation of "이") was scrubbed to a clean space
+        assert_eq!(buf[(13, 1)].symbol(), " ");
+        assert_ne!(buf[(13, 1)].diff_option, CellDiffOption::Skip);
+        // Col 14-19 ("터모달") stay intact
+        assert_eq!(buf[(14, 1)].symbol(), "터");
+        assert_eq!(buf[(16, 1)].symbol(), "모");
+        assert_eq!(buf[(18, 1)].symbol(), "달");
+    }
+
+    #[test]
+    fn picker_modal_renders_cleanly_over_cjk_background_without_straddling_glyphs() {
+        let catalog = builtin_catalog();
+        let mut state = ThemePickerState::new(catalog, "editorial-dark");
+        let tokens = builtin::editorial_dark();
+
+        // Width 81 -> modal_w = 66 -> modal_x = (81 - 66) / 2 = 7 (odd!),
+        // modal_right = 73 (odd!), so even-aligned CJK background straddles BOTH edges.
+        let mut terminal = Terminal::new(TestBackend::new(81, 24)).unwrap();
+        let mut layout = ThemePickerLayout::default();
+        terminal
+            .draw(|f| {
+                let bg_line = "한글문서제목미리보기".repeat(4);
+                let bg_lines: Vec<Line<'_>> =
+                    (0..24).map(|_| Line::from(bg_line.clone())).collect();
+                f.render_widget(Paragraph::new(bg_lines), f.area());
+                layout = draw_theme_picker_layout(f, f.area(), &mut state, &tokens, None);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let modal = layout.modal_area;
+        assert_eq!(modal.x % 2, 1, "expected odd modal.x to test left straddle");
+        assert_eq!(
+            modal.right() % 2,
+            1,
+            "expected odd modal.right() to test right straddle"
+        );
+
+        for y in modal.y..modal.bottom() {
+            // Cell immediately left of modal must never hold a 2-column wide glyph
+            let left_sym = buf[(modal.x - 1, y)].symbol();
+            assert!(
+                UnicodeWidthStr::width(left_sym) <= 1,
+                "straddling wide glyph {left_sym:?} left at ({}, {y})",
+                modal.x - 1
+            );
+            // Cell immediately right of modal must not be an orphaned continuation
+            let right_cell = &buf[(modal.right(), y)];
+            assert!(
+                right_cell.diff_option != CellDiffOption::Skip && !right_cell.symbol().is_empty(),
+                "orphaned continuation cell left at ({}, {y})",
+                modal.right()
+            );
+        }
+        assert_eq!(buf[(modal.x, modal.y)].symbol(), "╭");
+        assert_eq!(buf[(modal.right() - 1, modal.y)].symbol(), "╮");
     }
 }
