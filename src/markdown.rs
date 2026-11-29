@@ -5,8 +5,8 @@ use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, MetadataBlockKind, Options,
     Parser, Tag, TagEnd, TextMergeStream,
 };
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use scraper::{Html, Node};
 use unicode_width::UnicodeWidthStr;
 
@@ -802,11 +802,7 @@ fn push_or_merge_span(spans: &mut Vec<Span<'static>>, text: String, style: Style
 
 fn format_link_suffix(label: &str, url: &str, show_link_urls: bool) -> Option<String> {
     let trimmed_url = url.trim();
-    if trimmed_url.is_empty()
-        || trimmed_url
-            .to_ascii_lowercase()
-            .starts_with("javascript:")
-    {
+    if trimmed_url.is_empty() || trimmed_url.to_ascii_lowercase().starts_with("javascript:") {
         return None;
     }
     let trimmed_label = label.trim();
@@ -1454,20 +1450,21 @@ fn render_markdown_into(raw: &str, out: &mut MdSink<'_>) {
                 }
             }
             Event::InlineHtml(html) => {
-                let mut flush_cb = |buf: &mut Vec<Span<'static>>,
-                                    links: &mut Vec<PendingLinkSpan>,
-                                    sink: &mut MdSink<'_>,
-                                    marker: &mut Option<(usize, String, Option<bool>)>| {
-                    flush_inline(
-                        buf,
-                        links,
-                        sink,
-                        quote_depth,
-                        marker,
-                        list_stack.len(),
-                        active_heading,
-                    );
-                };
+                let mut flush_cb =
+                    |buf: &mut Vec<Span<'static>>,
+                     links: &mut Vec<PendingLinkSpan>,
+                     sink: &mut MdSink<'_>,
+                     marker: &mut Option<(usize, String, Option<bool>)>| {
+                        flush_inline(
+                            buf,
+                            links,
+                            sink,
+                            quote_depth,
+                            marker,
+                            list_stack.len(),
+                            active_heading,
+                        );
+                    };
                 handle_inline_html(
                     &html,
                     &mut style_stack,
@@ -1571,14 +1568,19 @@ fn finalize_link(
 
     if let Some(ref mut cell) = cur_cell {
         if link.label_buf.trim().is_empty() && !link.url.trim().is_empty() {
-            cell.spans.push(Span::styled(link.url.clone(), out.link_style()));
-        } else if let Some(suffix) = format_link_suffix(&link.label_buf, &link.url, out.show_link_urls) {
+            cell.spans
+                .push(Span::styled(link.url.clone(), out.link_style()));
+        } else if let Some(suffix) =
+            format_link_suffix(&link.label_buf, &link.url, out.show_link_urls)
+        {
             cell.spans.push(Span::styled(suffix, out.muted_style()));
         }
     } else {
         if link.label_buf.trim().is_empty() && !link.url.trim().is_empty() {
             inline_buf.push(Span::styled(link.url.clone(), out.link_style()));
-        } else if let Some(suffix) = format_link_suffix(&link.label_buf, &link.url, out.show_link_urls) {
+        } else if let Some(suffix) =
+            format_link_suffix(&link.label_buf, &link.url, out.show_link_urls)
+        {
             inline_buf.push(Span::styled(suffix, out.muted_style()));
         }
         if !link.url.trim().is_empty() {
@@ -1625,10 +1627,7 @@ fn handle_inline_html<F>(
             .trim_end_matches('>')
             .trim()
             .to_ascii_lowercase();
-        if let Some(pos) = inline_html_stack
-            .iter()
-            .rposition(|(t, _)| *t == close_tag)
-        {
+        if let Some(pos) = inline_html_stack.iter().rposition(|(t, _)| *t == close_tag) {
             let (_, frame) = inline_html_stack.remove(pos);
             match frame {
                 InlineHtmlFrame::Style => {
@@ -1833,11 +1832,17 @@ mod tests {
         let r = render_markdown_document(md, 80, &HtmlTheme::dark(), false);
         let text = rendered_text(&r);
         assert_eq!(r.title.as_deref(), Some("Spec"));
-        assert!(text.contains("title: Spec"), "missing metadata strip:\n{text}");
+        assert!(
+            text.contains("title: Spec"),
+            "missing metadata strip:\n{text}"
+        );
         assert!(text.contains("tags: [a, b]"));
         assert!(text.contains("H1"));
         assert!(!text.contains("---"), "raw frontmatter --- leaked:\n{text}");
-        assert!(!text.contains("────"), "frontmatter misparsed as HR:\n{text}");
+        assert!(
+            !text.contains("────"),
+            "frontmatter misparsed as HR:\n{text}"
+        );
     }
 
     #[test]
@@ -1850,9 +1855,20 @@ mod tests {
         assert!(text.contains("note body here"));
         assert!(!text.contains('$'), "raw $ leaked:\n{text}");
 
-        let a_line = r.lines.iter().position(|l| l.to_string().contains("a + b")).unwrap();
-        let c_line = r.lines.iter().position(|l| l.to_string().contains("= c")).unwrap();
-        assert!(c_line > a_line, "DisplayMath must span multiple lines:\n{text}");
+        let a_line = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("a + b"))
+            .unwrap();
+        let c_line = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("= c"))
+            .unwrap();
+        assert!(
+            c_line > a_line,
+            "DisplayMath must span multiple lines:\n{text}"
+        );
     }
 
     #[test]
@@ -1890,15 +1906,25 @@ mod tests {
             })
         });
         assert!(has_bold_span, "table cell lost BOLD modifier");
-        let bold_line = r.lines.iter().position(|l| l.to_string().contains("Bold")).unwrap();
-        let line2_line = r.lines.iter().position(|l| l.to_string().contains("Line2")).unwrap();
+        let bold_line = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("Bold"))
+            .unwrap();
+        let line2_line = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("Line2"))
+            .unwrap();
         assert!(line2_line > bold_line, "table cell <br> must split lines");
 
         // Link registered as interactive control with valid coordinates
         let link_ctrl = r
             .controls
             .iter()
-            .find(|c| matches!(&c.kind, ControlKind::Link { href } if href == "https://example.com"))
+            .find(
+                |c| matches!(&c.kind, ControlKind::Link { href } if href == "https://example.com"),
+            )
             .expect("inline HTML <a href> should register InteractiveControl");
         assert!(link_ctrl.col_end > link_ctrl.col_start);
         assert!(link_ctrl.col_end <= 80);

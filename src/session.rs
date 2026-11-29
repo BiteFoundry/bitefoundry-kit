@@ -14,10 +14,10 @@ use crate::js::JsSession;
 use crate::markdown::{
     markdown_to_html_document, render_markdown_document_with_focus, render_raw_markdown,
 };
-#[cfg(feature = "graphics")]
-use crate::render::render_dom_with_graphics;
 #[cfg(not(feature = "graphics"))]
 use crate::render::render_dom;
+#[cfg(feature = "graphics")]
+use crate::render::render_dom_with_graphics;
 use crate::render::{render_raw_html, ControlKind, HtmlTheme, RenderedHtml};
 use crate::sniff::ContentKind;
 
@@ -244,12 +244,7 @@ impl HtmlViewSession {
     }
 
     /// Renders (or returns cached render of) the document for the given width and theme.
-    pub fn render(
-        &mut self,
-        width: u16,
-        theme: &HtmlTheme,
-        show_link_urls: bool,
-    ) -> &RenderedHtml {
+    pub fn render(&mut self, width: u16, theme: &HtmlTheme, show_link_urls: bool) -> &RenderedHtml {
         let key = RenderCacheKey {
             width,
             raw_mode: self.raw_mode,

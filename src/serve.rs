@@ -180,10 +180,7 @@ async fn handle_view(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             );
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
@@ -202,7 +199,11 @@ fn generate_token() -> String {
 }
 
 fn wrap_if_fragment(title: &str, html: &str) -> String {
-    let lower_head: String = html.chars().take(256).collect::<String>().to_ascii_lowercase();
+    let lower_head: String = html
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
     if lower_head.contains("<!doctype") || lower_head.contains("<html") {
         html.to_string()
     } else {

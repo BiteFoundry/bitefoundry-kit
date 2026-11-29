@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-html"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Shared native interactive HTML renderer, on-demand sandboxed QuickJS runtime, content sniffer, and lazy localhost Axum server for BiteFoundry terminal apps"
 license = "MIT"
@@ -18,7 +18,7 @@ axum = { version = "0.8", optional = true }
 base64 = { version = "0.22", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rand = { version = "0.8", optional = true }
-ratatui = "0.29"
+ratatui-core = "0.1"
 resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "svgz"], optional = true }
 rquickjs = { version = "0.14", features = ["classes", "array-buffer"], optional = true }
 scraper = "0.20"

@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 #[cfg(feature = "graphics")]
@@ -21,7 +21,7 @@ use crate::layout::{
     TableSpec, WrapPrefix,
 };
 
-/// Plain `ratatui::style::Color` theme for HTML rendering so any BiteFoundry app can pass its palette.
+/// Plain `ratatui_core::style::Color` theme for HTML rendering so any BiteFoundry app can pass its palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlTheme {
     pub text: Color,
@@ -406,7 +406,11 @@ impl<'a> RenderCtx<'a> {
         let style = Style::default()
             .fg(self.theme.accent)
             .add_modifier(Modifier::ITALIC);
-        let wrapped = wrap_styled_spans(&[Span::styled(banner, style)], self.width, WrapPrefix::empty());
+        let wrapped = wrap_styled_spans(
+            &[Span::styled(banner, style)],
+            self.width,
+            WrapPrefix::empty(),
+        );
         self.lines.extend(wrapped);
         self.lines.push(Line::default());
     }
@@ -513,7 +517,8 @@ impl<'a> RenderCtx<'a> {
             if self.cur_col + tok_w <= self.width {
                 self.cur_spans.push(Span::styled(token, style));
                 self.cur_col += tok_w;
-            } else if self.prefix_width() + tok_w <= self.width && self.cur_col > self.prefix_width()
+            } else if self.prefix_width() + tok_w <= self.width
+                && self.cur_col > self.prefix_width()
             {
                 self.flush_line(false);
                 self.ensure_prefix();
@@ -833,7 +838,11 @@ impl<'a> RenderCtx<'a> {
             }
             "ul" => {
                 self.ensure_block_break(false);
-                let children = self.doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+                let children = self
+                    .doc
+                    .node(id)
+                    .map(|n| n.children.clone())
+                    .unwrap_or_default();
                 for child in children {
                     if self.doc.element(child).is_some_and(|e| e.tag == "li") {
                         self.render_list_item(child, "• ".to_string(), style);
@@ -845,7 +854,11 @@ impl<'a> RenderCtx<'a> {
             }
             "ol" => {
                 self.ensure_block_break(false);
-                let children = self.doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+                let children = self
+                    .doc
+                    .node(id)
+                    .map(|n| n.children.clone())
+                    .unwrap_or_default();
                 let mut num = 1usize;
                 for child in children {
                     if self.doc.element(child).is_some_and(|e| e.tag == "li") {
@@ -931,7 +944,11 @@ impl<'a> RenderCtx<'a> {
             "details" => {
                 self.ensure_block_break(false);
                 let open = el.open;
-                let children = self.doc.node(id).map(|n| n.children.clone()).unwrap_or_default();
+                let children = self
+                    .doc
+                    .node(id)
+                    .map(|n| n.children.clone())
+                    .unwrap_or_default();
                 let summary_id = children
                     .iter()
                     .copied()
@@ -1240,7 +1257,11 @@ impl<'a> RenderCtx<'a> {
         let wrapped = if raw_text.is_empty() {
             vec![Line::default()]
         } else {
-            wrap_styled_spans(&[Span::styled(raw_text, style)], inner_max, WrapPrefix::empty())
+            wrap_styled_spans(
+                &[Span::styled(raw_text, style)],
+                inner_max,
+                WrapPrefix::empty(),
+            )
         };
         let box_inner_w = wrapped
             .iter()
@@ -1358,10 +1379,8 @@ impl<'a> RenderCtx<'a> {
         self.ensure_block_break(false);
         self.ensure_prefix();
         let bullet_w = UnicodeWidthStr::width(bullet.as_str());
-        self.cur_spans.push(Span::styled(
-            bullet,
-            Style::default().fg(self.theme.accent),
-        ));
+        self.cur_spans
+            .push(Span::styled(bullet, Style::default().fg(self.theme.accent)));
         self.cur_col += bullet_w;
         self.prefix_stack.push((" ".repeat(bullet_w), style));
         self.render_children(li_id, style);
@@ -1470,12 +1489,7 @@ impl<'a> RenderCtx<'a> {
         cols
     }
 
-    fn inspect_row_cells(
-        &self,
-        row_id: DomNodeId,
-        has_th: &mut bool,
-        has_block_td: &mut bool,
-    ) {
+    fn inspect_row_cells(&self, row_id: DomNodeId, has_th: &mut bool, has_block_td: &mut bool) {
         let Some(row_node) = self.doc.node(row_id) else {
             return;
         };
@@ -1810,9 +1824,21 @@ line3</textarea>
         assert!(txt.contains("line1"));
         assert!(txt.contains("line2"));
         assert!(txt.contains("line3"));
-        let l1 = r.lines.iter().position(|l| l.to_string().contains("line1")).unwrap();
-        let l2 = r.lines.iter().position(|l| l.to_string().contains("line2")).unwrap();
-        let l3 = r.lines.iter().position(|l| l.to_string().contains("line3")).unwrap();
+        let l1 = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("line1"))
+            .unwrap();
+        let l2 = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("line2"))
+            .unwrap();
+        let l3 = r
+            .lines
+            .iter()
+            .position(|l| l.to_string().contains("line3"))
+            .unwrap();
         assert!(l1 < l2 && l2 < l3);
         let pre_no_ws: String = txt
             .chars()

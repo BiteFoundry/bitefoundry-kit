@@ -107,8 +107,8 @@ pub fn rasterize_svg_to_png(
         ..usvg::Options::default()
     };
 
-    let tree = usvg::Tree::from_data(&normalized, &opts)
-        .map_err(|e| anyhow!("SVG parse failed: {e}"))?;
+    let tree =
+        usvg::Tree::from_data(&normalized, &opts).map_err(|e| anyhow!("SVG parse failed: {e}"))?;
 
     let src_size = tree.size();
     let src_w = src_size.width();
@@ -124,8 +124,8 @@ pub fn rasterize_svg_to_png(
     let out_w = (src_w * scale).round().clamp(1.0, MAX_RASTER_DIM_PX as f32) as u32;
     let out_h = (src_h * scale).round().clamp(1.0, MAX_RASTER_DIM_PX as f32) as u32;
 
-    let mut pixmap =
-        Pixmap::new(out_w, out_h).ok_or_else(|| anyhow!("failed to allocate {out_w}x{out_h} pixmap"))?;
+    let mut pixmap = Pixmap::new(out_w, out_h)
+        .ok_or_else(|| anyhow!("failed to allocate {out_w}x{out_h} pixmap"))?;
 
     if let Some([r, g, b, a]) = bg_rgba {
         pixmap.fill(Color::from_rgba8(r, g, b, a));
@@ -164,11 +164,7 @@ pub fn decode_data_image_uri(uri: &str) -> Result<DecodedDataUri> {
     };
 
     let mut parts = meta.split(';');
-    let mime = parts
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
     let is_svg = mime == "image/svg+xml";
     let supported_mime = matches!(
         mime.as_str(),
@@ -188,7 +184,10 @@ pub fn decode_data_image_uri(uri: &str) -> Result<DecodedDataUri> {
     let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
 
     let bytes = if is_base64 {
-        let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         if compact.len() > (MAX_DATA_URI_BYTES * 4) / 3 + 16 {
             bail!("base64 data URI payload exceeds 8 MiB limit");
         }
@@ -351,7 +350,8 @@ mod tests {
         assert_eq!(img.width_px, 100);
         assert_eq!(img.height_px, 50);
 
-        let viewbox_only = br#"<svg viewBox="0 0 80 40"><circle cx="40" cy="20" r="15" fill="blue"/></svg>"#;
+        let viewbox_only =
+            br#"<svg viewBox="0 0 80 40"><circle cx="40" cy="20" r="15" fill="blue"/></svg>"#;
         let vb_img = rasterize_svg_to_png(viewbox_only, 400, 400, None).expect("viewBox svg");
         assert!(vb_img.png_bytes.starts_with(b"\x89PNG"));
         assert_eq!(vb_img.width_px, 80);

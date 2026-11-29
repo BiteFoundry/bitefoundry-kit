@@ -679,10 +679,7 @@ impl JsSession {
             .ok()
             .map(|s| {
                 (
-                    s.doc
-                        .get_attr(node_id, "oninput")
-                        .unwrap_or("")
-                        .to_string(),
+                    s.doc.get_attr(node_id, "oninput").unwrap_or("").to_string(),
                     s.doc
                         .get_attr(node_id, "onchange")
                         .unwrap_or("")
@@ -788,7 +785,8 @@ impl JsSession {
                             let nodes = if root_id < 0 {
                                 s.doc.query_selector_all(&sel)
                             } else {
-                                s.doc.query_selector_all_from(DomNodeId(root_id as usize), &sel)
+                                s.doc
+                                    .query_selector_all_from(DomNodeId(root_id as usize), &sel)
                             };
                             nodes.into_iter().map(|n| n.0 as i64).collect()
                         })
@@ -797,25 +795,32 @@ impl JsSession {
             }
             {
                 let st = Arc::clone(&state);
-                bind_fn!("__bf_get_attr", move |id: i64, name: String| -> Option<String> {
+                bind_fn!("__bf_get_attr", move |id: i64,
+                                                name: String|
+                      -> Option<String> {
                     if id < 0 {
                         return None;
                     }
-                    st.lock()
-                        .ok()
-                        .and_then(|s| s.doc.get_attr(DomNodeId(id as usize), &name).map(ToString::to_string))
+                    st.lock().ok().and_then(|s| {
+                        s.doc
+                            .get_attr(DomNodeId(id as usize), &name)
+                            .map(ToString::to_string)
+                    })
                 });
             }
             {
                 let st = Arc::clone(&state);
-                bind_fn!("__bf_set_attr", move |id: i64, name: String, val: String| {
-                    if id >= 0 {
-                        if let Ok(mut s) = st.lock() {
-                            s.doc.set_attr(DomNodeId(id as usize), &name, &val);
-                            s.dirty = true;
+                bind_fn!(
+                    "__bf_set_attr",
+                    move |id: i64, name: String, val: String| {
+                        if id >= 0 {
+                            if let Ok(mut s) = st.lock() {
+                                s.doc.set_attr(DomNodeId(id as usize), &name, &val);
+                                s.dirty = true;
+                            }
                         }
                     }
-                });
+                );
             }
             {
                 let st = Arc::clone(&state);
@@ -901,82 +906,85 @@ impl JsSession {
             }
             {
                 let st = Arc::clone(&state);
-                bind_fn!("__bf_set_prop", move |id: i64, prop: String, val: String| {
-                    if id < 0 {
-                        return;
-                    }
-                    let nid = DomNodeId(id as usize);
-                    let Ok(mut s) = st.lock() else {
-                        return;
-                    };
-                    match prop.as_str() {
-                        "id" => s.doc.set_attr(nid, "id", &val),
-                        "className" => s.doc.set_attr(nid, "class", &val),
-                        "value" => s.doc.set_input_value(nid, &val),
-                        "checked" => {
-                            if val == "true" {
-                                s.doc.set_attr(nid, "checked", "");
-                            } else {
-                                s.doc.remove_attr(nid, "checked");
-                            }
-                        }
-                        "open" => {
-                            if val == "true" {
-                                s.doc.set_attr(nid, "open", "");
-                            } else {
-                                s.doc.remove_attr(nid, "open");
-                            }
-                        }
-                        "hidden" => {
-                            if val == "true" {
-                                s.doc.set_attr(nid, "hidden", "");
-                            } else {
-                                s.doc.remove_attr(nid, "hidden");
-                            }
-                        }
-                        "selectedIndex" => {
-                            if let Ok(idx) = val.parse::<usize>() {
-                                s.doc.set_select_index(nid, idx);
-                            }
-                        }
-                        _ => s.doc.set_attr(nid, &prop, &val),
-                    }
-                    s.dirty = true;
-                });
-            }
-            {
-                let st = Arc::clone(&state);
                 bind_fn!(
-                    "__bf_class_op",
-                    move |id: i64, op: String, cls: String| -> bool {
+                    "__bf_set_prop",
+                    move |id: i64, prop: String, val: String| {
                         if id < 0 {
-                            return false;
+                            return;
                         }
                         let nid = DomNodeId(id as usize);
                         let Ok(mut s) = st.lock() else {
-                            return false;
+                            return;
                         };
-                        match op.as_str() {
-                            "add" => {
-                                s.doc.add_class(nid, &cls);
-                                s.dirty = true;
-                                true
+                        match prop.as_str() {
+                            "id" => s.doc.set_attr(nid, "id", &val),
+                            "className" => s.doc.set_attr(nid, "class", &val),
+                            "value" => s.doc.set_input_value(nid, &val),
+                            "checked" => {
+                                if val == "true" {
+                                    s.doc.set_attr(nid, "checked", "");
+                                } else {
+                                    s.doc.remove_attr(nid, "checked");
+                                }
                             }
-                            "remove" => {
-                                s.doc.remove_class(nid, &cls);
-                                s.dirty = true;
-                                false
+                            "open" => {
+                                if val == "true" {
+                                    s.doc.set_attr(nid, "open", "");
+                                } else {
+                                    s.doc.remove_attr(nid, "open");
+                                }
                             }
-                            "toggle" => {
-                                let res = s.doc.toggle_class(nid, &cls);
-                                s.dirty = true;
-                                res
+                            "hidden" => {
+                                if val == "true" {
+                                    s.doc.set_attr(nid, "hidden", "");
+                                } else {
+                                    s.doc.remove_attr(nid, "hidden");
+                                }
                             }
-                            "contains" => s.doc.has_class(nid, &cls),
-                            _ => false,
+                            "selectedIndex" => {
+                                if let Ok(idx) = val.parse::<usize>() {
+                                    s.doc.set_select_index(nid, idx);
+                                }
+                            }
+                            _ => s.doc.set_attr(nid, &prop, &val),
                         }
+                        s.dirty = true;
                     }
                 );
+            }
+            {
+                let st = Arc::clone(&state);
+                bind_fn!("__bf_class_op", move |id: i64,
+                                                op: String,
+                                                cls: String|
+                      -> bool {
+                    if id < 0 {
+                        return false;
+                    }
+                    let nid = DomNodeId(id as usize);
+                    let Ok(mut s) = st.lock() else {
+                        return false;
+                    };
+                    match op.as_str() {
+                        "add" => {
+                            s.doc.add_class(nid, &cls);
+                            s.dirty = true;
+                            true
+                        }
+                        "remove" => {
+                            s.doc.remove_class(nid, &cls);
+                            s.dirty = true;
+                            false
+                        }
+                        "toggle" => {
+                            let res = s.doc.toggle_class(nid, &cls);
+                            s.dirty = true;
+                            res
+                        }
+                        "contains" => s.doc.has_class(nid, &cls),
+                        _ => false,
+                    }
+                });
             }
             {
                 let st = Arc::clone(&state);
@@ -1031,7 +1039,9 @@ impl JsSession {
             }
             {
                 let st = Arc::clone(&state);
-                bind_fn!("__bf_append_child", move |parent: i64, child: i64| -> bool {
+                bind_fn!("__bf_append_child", move |parent: i64,
+                                                    child: i64|
+                      -> bool {
                     if parent < 0 || child < 0 {
                         return false;
                     }
@@ -1202,34 +1212,33 @@ impl JsSession {
             {
                 #[cfg(feature = "graphics")]
                 let st = Arc::clone(&state);
-                bind_fn!(
-                    "__bf_canvas_get_str",
-                    move |id: i64, prop: String| -> String {
-                        #[cfg(feature = "graphics")]
-                        {
-                            if id < 0 {
-                                return String::new();
-                            }
-                            let Ok(s) = st.lock() else {
-                                return String::new();
-                            };
-                            let Some(surface) = s.canvases.get(&DomNodeId(id as usize)) else {
-                                return String::new();
-                            };
-                            match prop.as_str() {
-                                "fillStyle" => surface.fill_style().to_string(),
-                                "strokeStyle" => surface.stroke_style().to_string(),
-                                "font" => surface.font().to_string(),
-                                _ => String::new(),
-                            }
+                bind_fn!("__bf_canvas_get_str", move |id: i64,
+                                                      prop: String|
+                      -> String {
+                    #[cfg(feature = "graphics")]
+                    {
+                        if id < 0 {
+                            return String::new();
                         }
-                        #[cfg(not(feature = "graphics"))]
-                        {
-                            let _ = (id, prop);
-                            String::new()
+                        let Ok(s) = st.lock() else {
+                            return String::new();
+                        };
+                        let Some(surface) = s.canvases.get(&DomNodeId(id as usize)) else {
+                            return String::new();
+                        };
+                        match prop.as_str() {
+                            "fillStyle" => surface.fill_style().to_string(),
+                            "strokeStyle" => surface.stroke_style().to_string(),
+                            "font" => surface.font().to_string(),
+                            _ => String::new(),
                         }
                     }
-                );
+                    #[cfg(not(feature = "graphics"))]
+                    {
+                        let _ = (id, prop);
+                        String::new()
+                    }
+                });
             }
             {
                 #[cfg(feature = "graphics")]
@@ -1454,20 +1463,27 @@ impl JsSession {
                                 if let Some(surface) = s.canvases.get_mut(&DomNodeId(id as usize)) {
                                     match op.as_str() {
                                         "fillRect" => {
-                                            surface.fill_rect(a as f32, b as f32, c as f32, d as f32);
+                                            surface
+                                                .fill_rect(a as f32, b as f32, c as f32, d as f32);
                                             drew = true;
                                         }
                                         "strokeRect" => {
-                                            surface.stroke_rect(a as f32, b as f32, c as f32, d as f32);
+                                            surface.stroke_rect(
+                                                a as f32, b as f32, c as f32, d as f32,
+                                            );
                                             drew = true;
                                         }
                                         "clearRect" => {
-                                            surface.clear_rect(a as f32, b as f32, c as f32, d as f32);
+                                            surface
+                                                .clear_rect(a as f32, b as f32, c as f32, d as f32);
                                             drew = true;
                                         }
-                                        "rect" => surface.rect(a as f32, b as f32, c as f32, d as f32),
-                                        "quadraticCurveTo" => surface
-                                            .quadratic_curve_to(a as f32, b as f32, c as f32, d as f32),
+                                        "rect" => {
+                                            surface.rect(a as f32, b as f32, c as f32, d as f32)
+                                        }
+                                        "quadraticCurveTo" => surface.quadratic_curve_to(
+                                            a as f32, b as f32, c as f32, d as f32,
+                                        ),
                                         _ => {}
                                     }
                                 }
@@ -1599,29 +1615,28 @@ impl JsSession {
             {
                 #[cfg(feature = "graphics")]
                 let st = Arc::clone(&state);
-                bind_fn!(
-                    "__bf_canvas_measure_text",
-                    move |id: i64, text: String| -> f64 {
-                        #[cfg(feature = "graphics")]
-                        {
-                            if id < 0 {
-                                return 0.0;
-                            }
-                            let Ok(s) = st.lock() else {
-                                return 0.0;
-                            };
-                            s.canvases
-                                .get(&DomNodeId(id as usize))
-                                .map(|c| c.measure_text(&text) as f64)
-                                .unwrap_or(0.0)
+                bind_fn!("__bf_canvas_measure_text", move |id: i64,
+                                                           text: String|
+                      -> f64 {
+                    #[cfg(feature = "graphics")]
+                    {
+                        if id < 0 {
+                            return 0.0;
                         }
-                        #[cfg(not(feature = "graphics"))]
-                        {
-                            let _ = (id, text);
-                            0.0
-                        }
+                        let Ok(s) = st.lock() else {
+                            return 0.0;
+                        };
+                        s.canvases
+                            .get(&DomNodeId(id as usize))
+                            .map(|c| c.measure_text(&text) as f64)
+                            .unwrap_or(0.0)
                     }
-                );
+                    #[cfg(not(feature = "graphics"))]
+                    {
+                        let _ = (id, text);
+                        0.0
+                    }
+                });
             }
             {
                 #[cfg(feature = "graphics")]

@@ -263,9 +263,9 @@ pub fn sniff_content_kind(
                 return ContentKind::Svg;
             }
             if looks_like_html_bytes(b) {
-                let explicit_markdown =
-                    mime_hint.and_then(classify_mime) == Some(ContentKind::Markdown)
-                        || file_name.and_then(classify_extension) == Some(ContentKind::Markdown);
+                let explicit_markdown = mime_hint.and_then(classify_mime)
+                    == Some(ContentKind::Markdown)
+                    || file_name.and_then(classify_extension) == Some(ContentKind::Markdown);
                 let slice = strip_bom_and_ws(b);
                 let is_full_html_doc = starts_with_tag_ci(slice, b"<!doctype html")
                     || starts_with_tag_ci(slice, b"<html");

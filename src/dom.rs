@@ -94,11 +94,7 @@ impl ElementData {
                 continue;
             };
             let prop = prop.trim().to_ascii_lowercase();
-            let val = val
-                .trim()
-                .trim_end_matches("!important")
-                .trim()
-                .to_string();
+            let val = val.trim().trim_end_matches("!important").trim().to_string();
             if prop == "display" {
                 let lower = val.to_ascii_lowercase();
                 self.display_none = lower == "none";
@@ -253,7 +249,8 @@ impl DomDocument {
                     let is_module = matches!(type_opt.as_deref(), Some("module"));
                     let is_js_type = matches!(
                         type_opt.as_deref(),
-                        None | Some("") | Some("text/javascript" | "application/javascript" | "module")
+                        None | Some("")
+                            | Some("text/javascript" | "application/javascript" | "module")
                     );
                     if is_js_type {
                         let body = self.text_content(id);
@@ -363,11 +360,7 @@ impl DomDocument {
                             continue;
                         };
                         let prop = prop.trim().to_ascii_lowercase();
-                        let val = val
-                            .trim()
-                            .trim_end_matches("!important")
-                            .trim()
-                            .to_string();
+                        let val = val.trim().trim_end_matches("!important").trim().to_string();
                         if prop == "display" {
                             display_none = Some(val.eq_ignore_ascii_case("none"));
                         } else if prop == "color" && !val.is_empty() {
@@ -565,9 +558,9 @@ impl DomDocument {
         if parts.is_empty() {
             return None;
         }
-        self.descendants_preorder(root)
-            .into_iter()
-            .find(|&id| self.element(id).is_some() && parts.iter().any(|s| self.matches_selector(id, s)))
+        self.descendants_preorder(root).into_iter().find(|&id| {
+            self.element(id).is_some() && parts.iter().any(|s| self.matches_selector(id, s))
+        })
     }
 
     pub fn query_selector_all_from(&self, root: DomNodeId, selector: &str) -> Vec<DomNodeId> {
@@ -685,10 +678,7 @@ impl DomDocument {
                     }
                     if let Some((attr, raw_val)) = inner.split_once('=') {
                         let attr = attr.trim();
-                        let val = raw_val
-                            .trim()
-                            .trim_matches('"')
-                            .trim_matches('\'');
+                        let val = raw_val.trim().trim_matches('"').trim_matches('\'');
                         if el.get_attr(attr) != Some(val) {
                             return false;
                         }
@@ -801,9 +791,7 @@ impl DomDocument {
         let Some(node) = self.nodes.get(id.0) else {
             return String::new();
         };
-        let in_svg = self
-            .element(id)
-            .is_some_and(|e| e.tag == "svg")
+        let in_svg = self.element(id).is_some_and(|e| e.tag == "svg")
             || self.ancestor_tag(id, "svg").is_some();
         let mut out = String::new();
         for &child in &node.children {
@@ -815,9 +803,7 @@ impl DomDocument {
     /// Serializes `id` itself and its entire subtree as XML/HTML-safe outer markup,
     /// preserving canonical SVG tag and attribute casing when serializing `<svg>` trees.
     pub fn serialize_outer_html(&self, id: DomNodeId) -> String {
-        let in_svg = self
-            .element(id)
-            .is_some_and(|e| e.tag == "svg")
+        let in_svg = self.element(id).is_some_and(|e| e.tag == "svg")
             || self.ancestor_tag(id, "svg").is_some();
         let mut out = String::new();
         self.serialize_node(id, in_svg, &mut out);
@@ -1074,7 +1060,11 @@ impl DomDocument {
                 if kind == "checkbox" {
                     (false, None, el.checked)
                 } else if kind == "radio" {
-                    (true, el.get_attr("name").map(ToString::to_string), el.checked)
+                    (
+                        true,
+                        el.get_attr("name").map(ToString::to_string),
+                        el.checked,
+                    )
                 } else {
                     return false;
                 }
@@ -1215,7 +1205,10 @@ impl DomDocument {
     }
 
     /// Collects `(action, fields)` for the `<form>` enclosing `control_id` (or `control_id` itself if it's a `<form>`).
-    pub fn collect_form_data(&self, control_id: DomNodeId) -> Option<(String, Vec<(String, String)>)> {
+    pub fn collect_form_data(
+        &self,
+        control_id: DomNodeId,
+    ) -> Option<(String, Vec<(String, String)>)> {
         let form_id = if self.element(control_id).is_some_and(|e| e.tag == "form") {
             control_id
         } else {
@@ -1539,7 +1532,9 @@ mod tests {
         assert_eq!(doc.query_selector("#main"), Some(main_id));
         assert_eq!(doc.query_selector("div.primary"), Some(main_id));
 
-        let lead = doc.query_selector("div#main p[data-role=\"lead\"]").unwrap();
+        let lead = doc
+            .query_selector("div#main p[data-role=\"lead\"]")
+            .unwrap();
         assert_eq!(doc.text_content(lead), "Hello");
 
         let both = doc.query_selector_all("p.intro, button[data-action]");
@@ -1598,7 +1593,10 @@ mod tests {
     fn set_inner_html_re_parses_children() {
         let mut doc = DomDocument::parse("<div id=\"box\">Old</div>");
         let box_id = doc.get_element_by_id("box").unwrap();
-        doc.set_inner_html(box_id, "<span class=\"hi\">New</span><button id=\"b2\">OK</button>");
+        doc.set_inner_html(
+            box_id,
+            "<span class=\"hi\">New</span><button id=\"b2\">OK</button>",
+        );
         assert_eq!(doc.text_content(box_id), "NewOK");
         let b2 = doc.get_element_by_id("b2").unwrap();
         assert_eq!(doc.text_content(b2), "OK");

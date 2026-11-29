@@ -7,7 +7,7 @@ use bitefoundry_html::{
     sniff_content_kind, ContentKind, ControlKind, HtmlTheme, HtmlViewSession,
 };
 
-fn rendered_text(lines: &[ratatui::text::Line<'_>]) -> String {
+fn rendered_text(lines: &[ratatui_core::text::Line<'_>]) -> String {
     lines
         .iter()
         .map(|l| {
@@ -183,7 +183,8 @@ fn integration_js_sandbox_dom_mutations_and_limits() {
     assert!(effects.contains(&HtmlEffect::OpenUrl("https://example.org/docs".into())));
 
     // Verify 8MB memory cap catches OOM allocations cleanly without panicking
-    let oom_html = r#"<script>let a = []; while(true) { a.push(new Array(50000).fill('x')); }</script>"#;
+    let oom_html =
+        r#"<script>let a = []; while(true) { a.push(new Array(50000).fill('x')); }</script>"#;
     let oom_session = HtmlViewSession::new(None, oom_html.into());
     assert!(oom_session.last_js_error().is_some());
 }
@@ -247,7 +248,10 @@ fn integration_inline_svg_rasterizes_red_pixels_without_xmlns() {
 
     // Verify decoded PNG actually contains red pixels (`r > 200`).
     let pixmap = resvg::tiny_skia::Pixmap::decode_png(&g.image_bytes).expect("decode SVG PNG");
-    let has_red = pixmap.pixels().iter().any(|p| p.red() > 200 && p.alpha() > 200);
+    let has_red = pixmap
+        .pixels()
+        .iter()
+        .any(|p| p.red() > 200 && p.alpha() > 200);
     assert!(has_red, "expected red pixels in rasterized SVG");
 }
 
@@ -278,7 +282,10 @@ fn integration_dynamic_js_svg_and_canvas_2d_and_timers() {
     let pm_svg = resvg::tiny_skia::Pixmap::decode_png(&r_svg.graphics[0].image_bytes)
         .expect("decode dynamic SVG PNG");
     assert!(
-        pm_svg.pixels().iter().any(|p| p.green() > 150 && p.alpha() > 200),
+        pm_svg
+            .pixels()
+            .iter()
+            .any(|p| p.green() > 150 && p.alpha() > 200),
         "dynamic JS SVG circle should render green pixels"
     );
 
@@ -302,7 +309,11 @@ fn integration_dynamic_js_svg_and_canvas_2d_and_timers() {
         </script>
     "#;
     let mut canvas_session = HtmlViewSession::new(None, canvas_html.into());
-    assert!(canvas_session.last_js_error().is_none(), "JS error: {:?}", canvas_session.last_js_error());
+    assert!(
+        canvas_session.last_js_error().is_none(),
+        "JS error: {:?}",
+        canvas_session.last_js_error()
+    );
     let r_canvas = canvas_session.render(80, &HtmlTheme::dark(), false);
     assert_eq!(r_canvas.graphics.len(), 1);
     assert_eq!(r_canvas.graphics[0].kind, GraphicKind::Canvas2d);
@@ -310,11 +321,17 @@ fn integration_dynamic_js_svg_and_canvas_2d_and_timers() {
     let pm_canvas = resvg::tiny_skia::Pixmap::decode_png(&r_canvas.graphics[0].image_bytes)
         .expect("decode canvas PNG");
     assert!(
-        pm_canvas.pixels().iter().any(|p| p.red() > 200 && p.alpha() > 200),
+        pm_canvas
+            .pixels()
+            .iter()
+            .any(|p| p.red() > 200 && p.alpha() > 200),
         "canvas fillRect should render red pixels"
     );
     assert!(
-        pm_canvas.pixels().iter().any(|p| p.blue() > 200 && p.alpha() > 200),
+        pm_canvas
+            .pixels()
+            .iter()
+            .any(|p| p.blue() > 200 && p.alpha() > 200),
         "canvas arc stroke should render blue pixels"
     );
 }
@@ -329,7 +346,10 @@ fn integration_external_script_banner_and_undrawn_canvas() {
     let mut session = HtmlViewSession::new(None, html.into());
     assert!(!session.js_active, "external script must not spawn QuickJS");
     let r = session.render(80, &HtmlTheme::dark(), false);
-    assert_eq!(r.external_scripts, vec!["https://cdn.example.com/chart.min.js"]);
+    assert_eq!(
+        r.external_scripts,
+        vec!["https://cdn.example.com/chart.min.js"]
+    );
     assert!(r.graphics.is_empty());
     let text = rendered_text(&r.lines);
     assert!(text.contains("chart.min.js"));
@@ -357,7 +377,11 @@ fn integration_data_image_uris_and_spoof_rejection() {
     );
     let doc = DomDocument::parse(&html);
     let r = render_dom(&doc, 80, &HtmlTheme::dark(), None, None, false);
-    assert_eq!(r.graphics.len(), 2, "valid PNG and SVG data URIs must emit 2 graphics, spoofed rejected");
+    assert_eq!(
+        r.graphics.len(),
+        2,
+        "valid PNG and SVG data URIs must emit 2 graphics, spoofed rejected"
+    );
     assert_eq!(r.graphics[0].kind, GraphicKind::DataImage);
     assert_eq!(r.graphics[1].kind, GraphicKind::DataImage);
     assert!(r.graphics[0].image_bytes.starts_with(b"\x89PNG"));
@@ -373,7 +397,10 @@ fn markdown_html_session_raw_toggle_and_serve_html() {
     let md = "---\ntitle: Guide\n---\n# Guide\n\nRead [Docs](https://bitefoundry.dev) now.";
     let mut session = HtmlViewSession::from_content(None, ContentKind::Markdown, md.into());
     assert_eq!(session.source_kind(), SourceKind::Markdown);
-    assert!(!session.js_active, "Markdown session must never allocate QuickJS");
+    assert!(
+        !session.js_active,
+        "Markdown session must never allocate QuickJS"
+    );
 
     let theme = HtmlTheme::dark();
     let r0 = session.render(80, &theme, false);
