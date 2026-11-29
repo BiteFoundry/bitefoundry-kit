@@ -1,6 +1,17 @@
-//! Scrollbar geometry, track click classification, and thumb drag offset mapping.
+//! Scrollbar geometry, track click classification, thumb drag offset mapping, and rendering.
 
-use ratatui::layout::Rect;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::Style;
+
+/// Visual rendering mode for [`render_scrollbar`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarStyle {
+    /// Paints only the thumb using a hairline bar (`│`) and leaves the remaining track transparent.
+    BareHairline,
+    /// Paints the full track using a hairline bar (`│`) and the thumb using a bold bar (`┃`).
+    TrackAndThumb,
+}
 
 /// Semantic result of clicking a scrollbar track or thumb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,8 +244,54 @@ impl<Id: Copy + Eq> ScrollbarDrag<Id> {
     }
 }
 
+/// Renders a vertical scrollbar described by `geom` directly into `buf`.
+///
+/// - Hides completely (leaving `buf` untouched) when `!geom.is_scrollable()`.
+/// - Safely clips rendering to `geom.track.intersection(buf.area)`.
+/// - In [`ScrollbarStyle::BareHairline`], paints `"│"` with `thumb_style` on thumb cells only.
+/// - In [`ScrollbarStyle::TrackAndThumb`], paints `"│"` with `track_style` on non-thumb track
+///   cells and `"┃"` with `thumb_style` on thumb cells.
+pub fn render_scrollbar(
+    buf: &mut Buffer,
+    geom: ScrollbarGeom,
+    thumb_style: Style,
+    track_style: Style,
+    mode: ScrollbarStyle,
+) {
+    if !geom.is_scrollable() {
+        return;
+    }
+    let clipped = geom.track.intersection(buf.area);
+    if clipped.width == 0 || clipped.height == 0 {
+        return;
+    }
+
+    let thumb_bottom = geom.thumb_top.saturating_add(geom.thumb_len);
+    for row in clipped.y..clipped.bottom() {
+        let is_thumb = row >= geom.thumb_top && row < thumb_bottom;
+        for col in clipped.x..clipped.right() {
+            match mode {
+                ScrollbarStyle::BareHairline => {
+                    if is_thumb {
+                        buf[(col, row)].set_symbol("│").set_style(thumb_style);
+                    }
+                }
+                ScrollbarStyle::TrackAndThumb => {
+                    if is_thumb {
+                        buf[(col, row)].set_symbol("┃").set_style(thumb_style);
+                    } else {
+                        buf[(col, row)].set_symbol("│").set_style(track_style);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use ratatui_core::style::Color;
+
     use super::*;
 
     #[test]
@@ -290,5 +347,121 @@ mod tests {
         let empty = ScrollbarGeom::new(Rect::new(10, 0, 1, 0), 100, 10, 5);
         assert!(!empty.is_scrollable());
         assert_eq!(empty.thumb_len, 0);
+    }
+
+    #[test]
+    fn render_scrollbar_hides_when_not_scrollable() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 4, 6));
+        for row in 0..6 {
+            buf[(3, row)].set_symbol("x");
+        }
+        let geom = ScrollbarGeom::new(Rect::new(3, 0, 1, 6), 4, 6, 0);
+        assert!(!geom.is_scrollable());
+
+        let thumb = Style::default().fg(Color::Cyan);
+        let track = Style::default().fg(Color::DarkGray);
+        render_scrollbar(&mut buf, geom, thumb, track, ScrollbarStyle::BareHairline);
+        render_scrollbar(&mut buf, geom, thumb, track, ScrollbarStyle::TrackAndThumb);
+
+        for row in 0..6 {
+            assert_eq!(buf[(3, row)].symbol(), "x");
+            assert_eq!(buf[(3, row)].fg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn render_scrollbar_bare_hairline_vs_track_and_thumb() {
+        let thumb_style = Style::default().fg(Color::Cyan);
+        let track_style = Style::default().fg(Color::DarkGray);
+        // Track rows 1..11 (height 10), 50 items, viewport 10 -> thumb_len = 2, scroll = 20 (half) -> thumb_top = 5 (rows 5..7).
+        let geom = ScrollbarGeom::new(Rect::new(4, 1, 1, 10), 50, 10, 20);
+        assert_eq!(geom.thumb_top, 5);
+        assert_eq!(geom.thumb_len, 2);
+
+        // BareHairline: only thumb rows 5..7 are painted with "│" + thumb_style; track rows untouched.
+        let mut bare = Buffer::empty(Rect::new(0, 0, 6, 12));
+        for row in 0..12 {
+            bare[(4, row)].set_symbol(".");
+        }
+        render_scrollbar(
+            &mut bare,
+            geom,
+            thumb_style,
+            track_style,
+            ScrollbarStyle::BareHairline,
+        );
+        for row in 1..11 {
+            if (5..7).contains(&row) {
+                assert_eq!(bare[(4, row)].symbol(), "│");
+                assert_eq!(bare[(4, row)].fg, Color::Cyan);
+            } else {
+                assert_eq!(bare[(4, row)].symbol(), ".");
+                assert_eq!(bare[(4, row)].fg, Color::Reset);
+            }
+        }
+
+        // TrackAndThumb: thumb rows 5..7 get "┃" + thumb_style; other track rows get "│" + track_style.
+        let mut full = Buffer::empty(Rect::new(0, 0, 6, 12));
+        render_scrollbar(
+            &mut full,
+            geom,
+            thumb_style,
+            track_style,
+            ScrollbarStyle::TrackAndThumb,
+        );
+        for row in 1..11 {
+            if (5..7).contains(&row) {
+                assert_eq!(full[(4, row)].symbol(), "┃");
+                assert_eq!(full[(4, row)].fg, Color::Cyan);
+            } else {
+                assert_eq!(full[(4, row)].symbol(), "│");
+                assert_eq!(full[(4, row)].fg, Color::DarkGray);
+            }
+        }
+        // Outside track rows (0 and 11) stay untouched.
+        assert_eq!(full[(4, 0)].symbol(), " ");
+        assert_eq!(full[(4, 11)].symbol(), " ");
+    }
+
+    #[test]
+    fn render_scrollbar_bounds_safety() {
+        let thumb_style = Style::default().fg(Color::Yellow);
+        let track_style = Style::default().fg(Color::Gray);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 5));
+
+        // Completely outside buffer never panics.
+        let outside = ScrollbarGeom::new(Rect::new(10, 10, 1, 10), 100, 10, 0);
+        render_scrollbar(
+            &mut buf,
+            outside,
+            thumb_style,
+            track_style,
+            ScrollbarStyle::TrackAndThumb,
+        );
+
+        // Zero-width track never panics.
+        let zero_w = ScrollbarGeom::new(Rect::new(2, 0, 0, 5), 100, 10, 0);
+        render_scrollbar(
+            &mut buf,
+            zero_w,
+            thumb_style,
+            track_style,
+            ScrollbarStyle::TrackAndThumb,
+        );
+
+        // Partially overlapping track clips cleanly to buf.area (rows 2..5 at col 4).
+        let partial = ScrollbarGeom::new(Rect::new(4, 2, 2, 10), 100, 20, 0);
+        // thumb_len = 2 -> thumb rows 2..4; row 4 is track; rows 5..12 & col 5 are clipped out.
+        render_scrollbar(
+            &mut buf,
+            partial,
+            thumb_style,
+            track_style,
+            ScrollbarStyle::TrackAndThumb,
+        );
+        assert_eq!(buf[(4, 1)].symbol(), " ");
+        assert_eq!(buf[(4, 2)].symbol(), "┃");
+        assert_eq!(buf[(4, 3)].symbol(), "┃");
+        assert_eq!(buf[(4, 4)].symbol(), "│");
     }
 }

@@ -1,7 +1,7 @@
 //! Shared Ratatui mouse interaction engine for BiteFoundry TUI applications.
 //!
-//! Provides seven zero-bloat, `#![forbid(unsafe_code)]` building blocks with only
-//! `ratatui` and `unicode-width` as dependencies:
+//! Provides eight zero-bloat, `#![forbid(unsafe_code)]` building blocks with only
+//! `ratatui-core` and `unicode-width` as dependencies:
 //!
 //! - [`click`]: 450ms / `±1` col multi-click detection ([`ClickTracker`], [`ClickKind`]).
 //! - [`selection`]: Buffer-based universal drag text selection, highlight overlay, and
@@ -9,8 +9,10 @@
 //!   [`extract_selection_text`], [`render_selection_highlight`], [`encode_osc52`]).
 //! - [`divider`]: Pane divider drag resizing and generous grab rects ([`PaneDividerDrag`],
 //!   [`divider_hit_rect`]).
-//! - [`scrollbar`]: Scrollbar thumb geometry, track click classification, and thumb dragging
-//!   ([`ScrollbarGeom`], [`ScrollbarAction`], [`ScrollbarDrag`]).
+//! - [`scrollbar`]: Scrollbar thumb geometry, track click classification, thumb dragging, and
+//!   minimal buffer rendering ([`ScrollbarGeom`], [`ScrollbarAction`], [`ScrollbarDrag`],
+//!   [`ScrollbarStyle`], [`render_scrollbar`]).
+//! - [`hitmap`]: Generic per-frame screen rectangle hit map with z-order precedence ([`HitMap`]).
 //! - [`hover`]: Frame-coalesced pointer hover tracking and VT mouse capture sequences
 //!   ([`HoverState`], [`VT_ENABLE_MOUSE_SGR`], [`VT_ENABLE_MOUSE_ANY`], [`VT_DISABLE_MOUSE`]).
 //! - [`links`]: Per-frame clickable URL / mention hit-testing ([`LinkHitMap`]).
@@ -21,12 +23,13 @@
 //!
 //! ```rust
 //! use std::time::{Duration, Instant};
-//! use ratatui::buffer::Buffer;
-//! use ratatui::layout::{Position, Rect};
-//! use ratatui::style::Style;
+//! use ratatui_core::buffer::Buffer;
+//! use ratatui_core::layout::{Position, Rect};
+//! use ratatui_core::style::Style;
 //! use bitefoundry_tui_mouse::{
-//!     ClickKind, ClickTracker, DragSelectionState, HoverState, LinkHitMap,
-//!     extract_selection_text, wrapped_click_to_byte_offset,
+//!     ClickKind, ClickTracker, DragSelectionState, HitMap, HoverState, LinkHitMap,
+//!     ScrollbarGeom, ScrollbarStyle, extract_selection_text, render_scrollbar,
+//!     wrapped_click_to_byte_offset,
 //! };
 //!
 //! // 1. Multi-click detection with injectable Instant.
@@ -48,7 +51,10 @@
 //! let (p, a, c) = sel.on_up(Position::new(8, 0)).unwrap();
 //! assert_eq!(extract_selection_text(&buf, p, a, c), "안녕 TUI!");
 //!
-//! // 3. Hover coalescing and inline link lookup.
+//! // 3. Generic z-order hit map, hover coalescing, and inline link lookup.
+//! let mut hits = HitMap::new();
+//! hits.add_line(0, 0, 20, "row-0");
+//! assert_eq!(hits.hit(5, 0), Some("row-0"));
 //! let mut hover = HoverState::new();
 //! assert!(hover.set_coords(3, 1));
 //! assert!(!hover.set_coords(3, 1));
@@ -56,7 +62,9 @@
 //! links.add_span(2, 1, 10, "https://bitefoundry.dev");
 //! assert_eq!(links.hovered_url(hover.pos), Some("https://bitefoundry.dev"));
 //!
-//! // 4. CJK click-to-cursor placement.
+//! // 4. Minimal scrollbar rendering and CJK click-to-cursor placement.
+//! let geom = ScrollbarGeom::new(Rect::new(19, 0, 1, 2), 10, 2, 0);
+//! render_scrollbar(&mut buf, geom, Style::default(), Style::default(), ScrollbarStyle::BareHairline);
 //! assert_eq!(wrapped_click_to_byte_offset("한글a", 3, 0, 1, 0), 3);
 //! ```
 
@@ -66,6 +74,7 @@
 pub mod click;
 pub mod cursor;
 pub mod divider;
+pub mod hitmap;
 pub mod hover;
 pub mod links;
 pub mod scrollbar;
@@ -76,12 +85,15 @@ pub use click::{
 };
 pub use cursor::{visual_col_to_byte_offset, visual_row_count, wrapped_click_to_byte_offset};
 pub use divider::{divider_hit_rect, PaneDividerDrag};
+pub use hitmap::HitMap;
 pub use hover::{
     write_disable_mouse, write_enable_mouse_any, write_enable_mouse_sgr, HoverState,
     VT_DISABLE_MOUSE, VT_ENABLE_MOUSE_ANY, VT_ENABLE_MOUSE_SGR,
 };
 pub use links::LinkHitMap;
-pub use scrollbar::{ScrollbarAction, ScrollbarDrag, ScrollbarGeom};
+pub use scrollbar::{
+    render_scrollbar, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
+};
 pub use selection::{
     encode_osc52, encode_osc52_tmux, extract_selection_text, normalize_range,
     render_selection_highlight, DragSelectionState, DRAG_ACTIVATION_THRESHOLD,

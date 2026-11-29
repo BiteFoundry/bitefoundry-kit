@@ -1,6 +1,6 @@
 //! Per-frame hit map for clickable inline URLs, wiki links, and `@mentions`.
 
-use ratatui::layout::{Position, Rect};
+use ratatui_core::layout::{Position, Rect};
 
 /// Per-frame registry mapping rendered screen rectangles to link targets (URLs, URIs, mentions).
 ///

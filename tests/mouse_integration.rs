@@ -2,14 +2,14 @@ use std::time::{Duration, Instant};
 
 use bitefoundry_tui_mouse::{
     divider_hit_rect, encode_osc52, encode_osc52_tmux, extract_selection_text, normalize_range,
-    render_selection_highlight, visual_col_to_byte_offset, visual_row_count,
-    wrapped_click_to_byte_offset, ClickKind, ClickTracker, DragSelectionState, HoverState,
-    LinkHitMap, PaneDividerDrag, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, VT_DISABLE_MOUSE,
-    VT_ENABLE_MOUSE_ANY, VT_ENABLE_MOUSE_SGR,
+    render_scrollbar, render_selection_highlight, visual_col_to_byte_offset, visual_row_count,
+    wrapped_click_to_byte_offset, ClickKind, ClickTracker, DragSelectionState, HitMap, HoverState,
+    LinkHitMap, PaneDividerDrag, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
+    VT_DISABLE_MOUSE, VT_ENABLE_MOUSE_ANY, VT_ENABLE_MOUSE_SGR,
 };
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::{Position, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
 
 #[test]
 fn end_to_end_drag_selection_highlight_and_osc52_with_cjk() {
@@ -212,4 +212,32 @@ fn edge_cases_across_all_modules() {
     let vs = "❤\u{fe0f}x";
     let off = visual_col_to_byte_offset(vs, 1);
     assert!(vs.is_char_boundary(off));
+
+    // 7. Generic HitMap and render_scrollbar end-to-end.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Widget {
+        ListRow(usize),
+        Scrollbar,
+    }
+    let mut hitmap = HitMap::<Widget>::default();
+    hitmap.add_line(0, 0, 10, Widget::ListRow(0));
+    hitmap.push(Rect::new(9, 0, 1, 5), Widget::Scrollbar);
+    assert_eq!(hitmap.hit(9, 0), Some(Widget::Scrollbar));
+    assert_eq!(hitmap.hit(4, 0), Some(Widget::ListRow(0)));
+    assert_eq!(
+        hitmap.find_rect(|w| *w == Widget::Scrollbar),
+        Some(Rect::new(9, 0, 1, 5))
+    );
+
+    let mut sb_buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+    let sb_geom = ScrollbarGeom::new(Rect::new(9, 0, 1, 5), 25, 5, 0);
+    render_scrollbar(
+        &mut sb_buf,
+        sb_geom,
+        Style::default().fg(Color::White),
+        Style::default().fg(Color::DarkGray),
+        ScrollbarStyle::TrackAndThumb,
+    );
+    assert_eq!(sb_buf[(9, 0)].symbol(), "┃");
+    assert_eq!(sb_buf[(9, 4)].symbol(), "│");
 }

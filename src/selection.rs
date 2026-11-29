@@ -1,8 +1,8 @@
 //! Buffer-based universal drag text selection, highlight overlay, and OSC 52 clipboard encoding.
 
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::{Position, Rect};
+use ratatui_core::style::{Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 /// Minimum Manhattan drag distance (in cells) before a mouse press transitions into
@@ -316,7 +316,7 @@ fn encode_base64(input: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::Color;
+    use ratatui_core::style::Color;
 
     use super::*;
 
