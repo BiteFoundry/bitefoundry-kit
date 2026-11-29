@@ -52,6 +52,8 @@ pub use loader::{
     resolve_theme_by_name, shared_themes_dir, NamedThemeResolution, ThemeCatalog, ThemeEntry,
     ThemeLoadError, ThemeSource,
 };
-pub use picker::{draw_theme_picker, ThemePickerState};
+pub use picker::{
+    draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout, ThemePickerState,
+};
 pub use styles::{SemanticStyles, StatusTone};
 pub use tokens::ThemeTokens;
