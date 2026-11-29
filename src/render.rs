@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use image::{imageops::FilterType, DynamicImage, ImageFormat};
-use ratatui::text::{Line, Span};
+use ratatui_core::text::{Line, Span};
 
 use crate::halfblock::{
     blend_over_bg_inplace, compute_halfblock_dims, compute_pixel_fit_for_protocol,

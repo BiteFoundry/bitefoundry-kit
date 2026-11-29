@@ -4,7 +4,7 @@ use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use std::time::Duration;
 
-use ratatui::{layout::Rect, style::Color};
+use ratatui_core::{layout::Rect, style::Color};
 
 /// Environment variables checked in precedence order for terminal image protocol overrides.
 ///
@@ -412,7 +412,7 @@ pub fn preview_cache_key(
     )
 }
 
-/// Converts a `ratatui::style::Color` into an `(r, g, b)` tuple for alpha compositing,
+/// Converts a `ratatui_core::style::Color` (re-exported as `ratatui::style::Color`) into an `(r, g, b)` tuple for alpha compositing,
 /// falling back to `fallback` for `Color::Reset`.
 pub fn color_to_rgb(color: Color, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
     match color {
