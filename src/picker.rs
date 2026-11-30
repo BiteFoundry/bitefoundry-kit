@@ -1,5 +1,6 @@
 //! Live-preview interactive Ratatui Theme Picker modal and state controller.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui_core::buffer::{Buffer, CellDiffOption};
 use ratatui_core::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui_core::style::{Color, Modifier, Style};
@@ -89,6 +90,29 @@ impl ThemePickerLayout {
     pub fn is_in_filter(&self, col: u16, row: u16) -> bool {
         self.filter_area.contains(Position::new(col, row))
     }
+}
+
+/// Outcome returned by [`ThemePickerState::handle_key`] and [`ThemePickerState::handle_paste`]
+/// describing how the host application should react to Theme Picker input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemePickerOutcome {
+    /// No state change or ignored event (e.g. `KeyEventKind::Release`, unbound key,
+    /// or navigation already clamped at a list boundary).
+    None,
+    /// Highlighted theme changed — caller should live-preview the given theme ID.
+    PreviewChanged(String),
+    /// User pressed `Enter` on a highlighted theme — caller should commit, persist,
+    /// and close the Theme Picker modal.
+    Confirmed(String),
+    /// User pressed `Esc` to cancel — caller should revert any live preview to `revert_to`
+    /// and close the Theme Picker modal.
+    Cancelled {
+        /// Original theme ID active when the picker was opened.
+        revert_to: String,
+    },
+    /// Filter query or filter activation state changed without changing the highlighted
+    /// theme ID — caller should redraw the picker modal.
+    FilterChanged,
 }
 
 /// Interactive state for the live-preview Theme Picker modal.
@@ -243,9 +267,21 @@ impl ThemePickerState {
             .and_then(|&idx| self.entries.get(idx))
     }
 
+    /// Overrides the original theme ID recorded for `Esc` cancel/revert.
+    #[must_use]
+    pub fn with_original(mut self, original_id: impl Into<String>) -> Self {
+        self.original_id = Some(original_id.into());
+        self
+    }
+
     /// Returns the theme ID that was active before opening the picker (for `Esc` revert).
     pub fn original_id(&self) -> Option<&str> {
         self.original_id.as_deref()
+    }
+
+    /// Returns the original theme ID recorded for `Esc` revert, falling back to [`Self::active_id`].
+    pub fn original_theme_id(&self) -> &str {
+        self.original_id.as_deref().unwrap_or(&self.active_id)
     }
 
     /// Returns the original [`ThemeEntry`] matching `original_id`, if still present in the catalog.
@@ -254,11 +290,184 @@ impl ThemePickerState {
         self.entries.iter().find(|e| e.id == orig)
     }
 
+    /// Looks up a theme entry in [`Self::entries`] by its canonical ID.
+    pub fn entry_by_id(&self, id: &str) -> Option<&ThemeEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
     /// Commits the currently selected entry as `active_id` and returns it.
     pub fn confirm(&mut self) -> Option<&ThemeEntry> {
         let id = self.selected_entry()?.id.clone();
         self.active_id = id;
         self.selected_entry()
+    }
+
+    /// Processes a single terminal [`KeyEvent`] for the live-preview Theme Picker modal.
+    ///
+    /// Handles:
+    /// - Ignoring `KeyEventKind::Release` duplicate events (Windows crossterm)
+    /// - List navigation: `Up`/`Down`, `PageUp`/`PageDown` (8 rows), `Home`/`End`,
+    ///   `Tab`/`BackTab`, `Ctrl+N`/`Ctrl+P` (including Korean 2-beolsik `Ctrl+ㅜ`/`Ctrl+ㅔ`),
+    ///   and `j`/`k` (including Korean 2-beolsik `ㅓ`/`ㅏ`) when the filter is empty and inactive
+    /// - Live filter activation (`/`), printable typing (including Windows AltGr symbols),
+    ///   and `Backspace`
+    /// - `Enter` to confirm the highlighted theme (returns [`ThemePickerOutcome::Confirmed`],
+    ///   or [`ThemePickerOutcome::None`] if no themes match the current filter)
+    /// - `Esc` to clear an active/non-empty filter first, or cancel and revert to
+    ///   [`Self::original_theme_id`] when the filter is already empty
+    #[must_use]
+    pub fn handle_key(&mut self, key: KeyEvent) -> ThemePickerOutcome {
+        if matches!(key.kind, KeyEventKind::Release) {
+            return ThemePickerOutcome::None;
+        }
+
+        let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+        let has_meta = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
+
+        if has_meta {
+            return ThemePickerOutcome::None;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                if self.filter_active || !self.query.is_empty() {
+                    let prev_id = self.selected_theme_id();
+                    let next_id = self.clear_filter().map(|e| e.id.clone());
+                    filter_edit_outcome(prev_id, next_id)
+                } else {
+                    ThemePickerOutcome::Cancelled {
+                        revert_to: self.original_theme_id().to_string(),
+                    }
+                }
+            }
+            KeyCode::Enter => match self.confirm() {
+                Some(entry) => ThemePickerOutcome::Confirmed(entry.id.clone()),
+                None => ThemePickerOutcome::None,
+            },
+            KeyCode::Up | KeyCode::BackTab => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self.move_up().map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self.move_down().map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::PageUp => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self.page_up(8).map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::PageDown => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self.page_down(8).map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::Home => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self.select_filtered(0).map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::End => {
+                let prev_id = self.selected_theme_id();
+                let next_id = self
+                    .filtered
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|last| self.select_filtered(last))
+                    .map(|e| e.id.clone());
+                navigation_outcome(prev_id, next_id)
+            }
+            KeyCode::Backspace => {
+                if !self.query.is_empty() {
+                    let prev_id = self.selected_theme_id();
+                    let next_id = self.pop_filter_char().map(|e| e.id.clone());
+                    filter_edit_outcome(prev_id, next_id)
+                } else if self.filter_active {
+                    self.filter_active = false;
+                    ThemePickerOutcome::FilterChanged
+                } else {
+                    ThemePickerOutcome::None
+                }
+            }
+            KeyCode::Char(ch) if has_ctrl && !has_alt => match normalize_nav_jamo(ch) {
+                'n' | 'N' => {
+                    let prev_id = self.selected_theme_id();
+                    let next_id = self.move_down().map(|e| e.id.clone());
+                    navigation_outcome(prev_id, next_id)
+                }
+                'p' | 'P' => {
+                    let prev_id = self.selected_theme_id();
+                    let next_id = self.move_up().map(|e| e.id.clone());
+                    navigation_outcome(prev_id, next_id)
+                }
+                _ => ThemePickerOutcome::None,
+            },
+            KeyCode::Char(ch) => {
+                if ch.is_control() {
+                    return ThemePickerOutcome::None;
+                }
+                let is_printable = match (has_ctrl, has_alt) {
+                    (false, false) => true,
+                    (true, true) => !ch.is_alphanumeric() && !ch.is_whitespace(),
+                    _ => false,
+                };
+                if !is_printable {
+                    return ThemePickerOutcome::None;
+                }
+
+                // When the filter is empty & inactive, support `/` to focus the filter
+                // bar and `j`/`k` (plus Korean 2-beolsik `ㅓ`/`ㅏ`) for list navigation.
+                if !self.filter_active && self.query.is_empty() && !has_ctrl && !has_alt {
+                    match ch {
+                        '/' => {
+                            self.filter_active = true;
+                            return ThemePickerOutcome::FilterChanged;
+                        }
+                        'j' | 'ㅓ' => {
+                            let prev_id = self.selected_theme_id();
+                            let next_id = self.move_down().map(|e| e.id.clone());
+                            return navigation_outcome(prev_id, next_id);
+                        }
+                        'k' | 'ㅏ' => {
+                            let prev_id = self.selected_theme_id();
+                            let next_id = self.move_up().map(|e| e.id.clone());
+                            return navigation_outcome(prev_id, next_id);
+                        }
+                        _ => {}
+                    }
+                }
+
+                let prev_id = self.selected_theme_id();
+                let next_id = self.push_filter_char(ch).map(|e| e.id.clone());
+                filter_edit_outcome(prev_id, next_id)
+            }
+            _ => ThemePickerOutcome::None,
+        }
+    }
+
+    /// Appends pasted text (excluding control characters) into the live filter query.
+    #[must_use]
+    pub fn handle_paste(&mut self, text: &str) -> ThemePickerOutcome {
+        let prev_id = self.selected_theme_id();
+        let mut pushed = false;
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            self.push_filter_char(ch);
+            pushed = true;
+        }
+        if !pushed {
+            return ThemePickerOutcome::None;
+        }
+        let next_id = self.selected_theme_id();
+        filter_edit_outcome(prev_id, next_id)
+    }
+
+    fn selected_theme_id(&self) -> Option<String> {
+        self.selected_entry().map(|e| e.id.clone())
     }
 
     fn recompute_filter(&mut self, prefer_active: bool) {
@@ -296,6 +505,35 @@ impl ThemePickerState {
                     .position(|&entry_idx| self.entries[entry_idx].id == id)
             })
             .unwrap_or(0);
+    }
+}
+
+fn navigation_outcome(prev_id: Option<String>, next_id: Option<String>) -> ThemePickerOutcome {
+    match next_id {
+        Some(id) if prev_id.as_deref() != Some(id.as_str()) => {
+            ThemePickerOutcome::PreviewChanged(id)
+        }
+        _ => ThemePickerOutcome::None,
+    }
+}
+
+fn filter_edit_outcome(prev_id: Option<String>, next_id: Option<String>) -> ThemePickerOutcome {
+    match next_id {
+        Some(id) if prev_id.as_deref() != Some(id.as_str()) => {
+            ThemePickerOutcome::PreviewChanged(id)
+        }
+        _ => ThemePickerOutcome::FilterChanged,
+    }
+}
+
+const fn normalize_nav_jamo(ch: char) -> char {
+    match ch {
+        'ㅓ' => 'j',
+        'ㅏ' => 'k',
+        'ㅜ' => 'n',
+        'ㅔ' => 'p',
+        'ㅖ' => 'P',
+        other => other,
     }
 }
 
@@ -1182,5 +1420,381 @@ mod tests {
         }
         assert_eq!(buf[(modal.x, modal.y)].symbol(), "╭");
         assert_eq!(buf[(modal.right() - 1, modal.y)].symbol(), "╮");
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn handle_key_ignores_release_events_and_accepts_repeat() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+
+        for release_code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('d'),
+            KeyCode::Backspace,
+        ] {
+            let ev =
+                KeyEvent::new_with_kind(release_code, KeyModifiers::NONE, KeyEventKind::Release);
+            assert_eq!(state.handle_key(ev), ThemePickerOutcome::None);
+        }
+        assert_eq!(state.selected_entry().unwrap().id, "midnight-dark");
+        assert!(state.query.is_empty());
+        assert!(!state.filter_active);
+
+        let repeat_down =
+            KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert_eq!(
+            state.handle_key(repeat_down),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+    }
+
+    #[test]
+    fn handle_key_navigation_emits_live_preview_and_clamps_at_bounds() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+        let last_id = state.entries.last().unwrap().id.clone();
+
+        // Down / Up
+        assert_eq!(
+            state.handle_key(key(KeyCode::Down)),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Up)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Ctrl+N / Ctrl+P
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('n'), KeyModifiers::CONTROL)),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Tab / BackTab
+        assert_eq!(
+            state.handle_key(key(KeyCode::Tab)),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::BackTab)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Home clamps at index 0; repeating Home/Up/PageUp at index 0 yields None
+        assert_eq!(
+            state.handle_key(key(KeyCode::Home)),
+            ThemePickerOutcome::PreviewChanged("default".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Home)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(state.handle_key(key(KeyCode::Up)), ThemePickerOutcome::None);
+        assert_eq!(
+            state.handle_key(key(KeyCode::PageUp)),
+            ThemePickerOutcome::None
+        );
+
+        // PageDown jumps 8 rows; PageUp jumps back to 0
+        assert_eq!(
+            state.handle_key(key(KeyCode::PageDown)),
+            ThemePickerOutcome::PreviewChanged(state.entries[8].id.clone())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::PageUp)),
+            ThemePickerOutcome::PreviewChanged("default".to_string())
+        );
+
+        // End jumps to last theme; repeating End/Down/PageDown yields None
+        assert_eq!(
+            state.handle_key(key(KeyCode::End)),
+            ThemePickerOutcome::PreviewChanged(last_id)
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::End)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Down)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::PageDown)),
+            ThemePickerOutcome::None
+        );
+    }
+
+    #[test]
+    fn handle_key_supports_vim_and_korean_2beolsik_navigation_when_filter_empty() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+
+        // ASCII j / k when filter is empty
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('j'))),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('k'))),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Korean 2-beolsik ㅓ (j) / ㅏ (k) when filter is empty
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('ㅓ'))),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('ㅏ'))),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Korean 2-beolsik Ctrl+ㅜ (Ctrl+n) / Ctrl+ㅔ (Ctrl+p)
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('ㅜ'), KeyModifiers::CONTROL)),
+            ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('ㅔ'), KeyModifiers::CONTROL)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+
+        // Once typing a filter ("dark"), 'k' is appended to query rather than moving up!
+        for ch in ['d', 'a', 'r', 'k'] {
+            let _ = state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.query, "dark");
+        assert!(state.filter_active);
+
+        // Even while filter is active, Ctrl+N / Ctrl+P / Ctrl+ㅜ / Ctrl+ㅔ still navigate!
+        let before = state.selected_entry().unwrap().id.clone();
+        let next = state.handle_key(key_mod(KeyCode::Char('ㅜ'), KeyModifiers::CONTROL));
+        assert!(matches!(next, ThemePickerOutcome::PreviewChanged(ref id) if id != &before));
+        let back = state.handle_key(key_mod(KeyCode::Char('ㅔ'), KeyModifiers::CONTROL));
+        assert_eq!(back, ThemePickerOutcome::PreviewChanged(before));
+
+        // Pressing `/` activates filter so immediate `k` filters instead of navigating
+        let mut state2 = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+        assert_eq!(
+            state2.handle_key(key(KeyCode::Char('/'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(state2.filter_active);
+        let outcome = state2.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(state2.query, "k");
+        assert_eq!(outcome, ThemePickerOutcome::FilterChanged);
+    }
+
+    #[test]
+    fn handle_key_filter_typing_backspace_paste_and_modifier_filtering() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+
+        // Backspace on empty inactive filter is a no-op
+        assert_eq!(
+            state.handle_key(key(KeyCode::Backspace)),
+            ThemePickerOutcome::None
+        );
+
+        // `/` activates filter bar, immediate Backspace deactivates it
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('/'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(state.filter_active);
+        assert_eq!(
+            state.handle_key(key(KeyCode::Backspace)),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(!state.filter_active);
+
+        // Typing 'm' keeps "midnight-dark" selected -> FilterChanged
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('m'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert_eq!(state.query, "m");
+        assert_eq!(state.selected_entry().unwrap().id, "midnight-dark");
+
+        // Backspace clears 'm' while keeping "midnight-dark" selected -> FilterChanged
+        assert_eq!(
+            state.handle_key(key(KeyCode::Backspace)),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(state.query.is_empty());
+        assert!(!state.filter_active);
+
+        // Typing "cat" switches highlighted theme to "catppuccin-mocha" -> PreviewChanged
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('c'))),
+            ThemePickerOutcome::PreviewChanged("catppuccin-mocha".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('a'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('t'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert_eq!(state.filtered.len(), 2);
+
+        // Control / Alt / Super shortcuts are ignored (except Ctrl+N / Ctrl+P)
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('x'), KeyModifiers::ALT)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('k'), KeyModifiers::SUPER)),
+            ThemePickerOutcome::None
+        );
+        assert_eq!(state.query, "cat");
+
+        // Windows European AltGr (CONTROL | ALT + symbol) is accepted into filter
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('-'), altgr)),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert_eq!(state.query, "cat-");
+        // Ctrl+Alt+alphanumeric is still rejected
+        assert_eq!(
+            state.handle_key(key_mod(KeyCode::Char('a'), altgr)),
+            ThemePickerOutcome::None
+        );
+
+        // Paste strips control characters and updates preview
+        let mut paste_state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+        assert_eq!(paste_state.handle_paste("\n\r\t"), ThemePickerOutcome::None);
+        assert_eq!(
+            paste_state.handle_paste("drac\n"),
+            ThemePickerOutcome::PreviewChanged("dracula".to_string())
+        );
+        assert_eq!(paste_state.query, "drac");
+    }
+
+    #[test]
+    fn handle_key_enter_confirms_and_esc_clears_filter_then_reverts() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark")
+            .with_original("editorial-dark");
+        assert_eq!(state.original_theme_id(), "editorial-dark");
+        assert_eq!(state.entry_by_id("dracula").unwrap().label, "Dracula");
+
+        // Filter to Dracula -> first Esc clears filter and snaps preview back to active_id
+        assert_eq!(
+            state.handle_paste("dracula"),
+            ThemePickerOutcome::PreviewChanged("dracula".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+        assert!(state.query.is_empty());
+        assert!(!state.filter_active);
+
+        // Second Esc cancels and reverts to custom original_theme_id
+        assert_eq!(
+            state.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::Cancelled {
+                revert_to: "editorial-dark".to_string(),
+            }
+        );
+
+        // Direct Esc without filter after navigating immediately cancels & reverts
+        let mut nav_state = ThemePickerState::new(builtin_catalog(), "tokyo-night");
+        assert_eq!(
+            nav_state.handle_key(key(KeyCode::Down)),
+            ThemePickerOutcome::PreviewChanged("gruvbox-dark".to_string())
+        );
+        assert_eq!(
+            nav_state.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::Cancelled {
+                revert_to: "tokyo-night".to_string(),
+            }
+        );
+
+        // Navigate and press Enter -> Confirmed(id) and updates active_id
+        let mut confirm_state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+        assert_eq!(
+            confirm_state.handle_paste("nord"),
+            ThemePickerOutcome::PreviewChanged("nord".to_string())
+        );
+        assert_eq!(
+            confirm_state.handle_key(key(KeyCode::Enter)),
+            ThemePickerOutcome::Confirmed("nord".to_string())
+        );
+        assert_eq!(confirm_state.active_id, "nord");
+    }
+
+    #[test]
+    fn handle_key_empty_filter_results_handled_safely() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+
+        // Narrow to "cat" (2 matches), then add 'z' -> 0 matches
+        assert_eq!(
+            state.handle_paste("cat"),
+            ThemePickerOutcome::PreviewChanged("catppuccin-mocha".to_string())
+        );
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('z'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(state.filtered.is_empty());
+        assert!(state.selected_entry().is_none());
+
+        // Navigation and Enter on empty filtered list are safe no-ops
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Enter,
+        ] {
+            assert_eq!(state.handle_key(key(code)), ThemePickerOutcome::None);
+        }
+
+        // Backspace restores matches and emits PreviewChanged
+        assert_eq!(
+            state.handle_key(key(KeyCode::Backspace)),
+            ThemePickerOutcome::PreviewChanged("catppuccin-mocha".to_string())
+        );
+        assert_eq!(state.filtered.len(), 2);
+
+        // Push 'z' again -> Esc clears filter and restores preview to midnight-dark
+        assert_eq!(
+            state.handle_key(key(KeyCode::Char('z'))),
+            ThemePickerOutcome::FilterChanged
+        );
+        assert!(state.filtered.is_empty());
+        assert_eq!(
+            state.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::PreviewChanged("midnight-dark".to_string())
+        );
+        assert_eq!(state.filtered.len(), 16);
+        assert_eq!(
+            state.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::Cancelled {
+                revert_to: "midnight-dark".to_string(),
+            }
+        );
     }
 }

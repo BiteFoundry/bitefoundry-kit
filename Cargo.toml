@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-theme"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Shared semantic theme tokens, 16 curated palettes, OSC 11 auto dark/light detection, TrueColor->256->16 quantizer, BrandAccent DNA overlays, drop-in TOML theme loader, and CJK-safe live-preview Ratatui Theme Picker for BiteFoundry TUI apps"
 license = "MIT"
@@ -11,6 +11,7 @@ default = ["osc11"]
 osc11 = ["dep:terminal-colorsaurus"]
 
 [dependencies]
+crossterm = "0.29"
 dirs = "6"
 ratatui-core = "0.1"
 ratatui-widgets = "0.3"

@@ -10,8 +10,8 @@ use bitefoundry_theme::{
     probe_terminal_brightness, quantize_color, resolve_auto_theme, resolve_auto_theme_id,
     resolve_from_catalog, resolve_named_theme_with_no_color, resolve_theme_by_name,
     terminal_default, tokyo_night, BrandAccent, NamedThemeResolution, SemanticStyles, StatusTone,
-    TerminalBrightness, TerminalColorTier, ThemePickerLayout, ThemePickerState, ThemeSource,
-    ThemeTokens, DEFAULT_OSC11_TIMEOUT,
+    TerminalBrightness, TerminalColorTier, ThemePickerLayout, ThemePickerOutcome, ThemePickerState,
+    ThemeSource, ThemeTokens, DEFAULT_OSC11_TIMEOUT,
 };
 use ratatui_core::backend::TestBackend;
 use ratatui_core::buffer::Buffer;
@@ -511,4 +511,47 @@ fn v0_4_quantizer_brand_accent_editorial_helpers_and_cjk_clear_work_end_to_end()
     assert_eq!(buf[(2, 0)].symbol(), " ");
     assert_eq!(buf[(9, 0)].symbol(), " ");
     assert_eq!(buf[(10, 0)].symbol(), "바");
+}
+
+#[test]
+fn v0_5_picker_handle_key_and_outcome_end_to_end() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    let catalog = discover_themes(&[]);
+    let mut picker = ThemePickerState::new(catalog, "midnight-dark");
+    assert_eq!(picker.original_theme_id(), "midnight-dark");
+
+    // Release events are ignored
+    let release = KeyEvent::new_with_kind(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release);
+    assert_eq!(picker.handle_key(release), ThemePickerOutcome::None);
+
+    // Move down live-previews obsidian-dark
+    assert_eq!(
+        picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        ThemePickerOutcome::PreviewChanged("obsidian-dark".to_string())
+    );
+
+    // Filter to dracula and confirm with Enter
+    for ch in "dracula".chars() {
+        let _ = picker.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(
+        picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ThemePickerOutcome::Confirmed("dracula".to_string())
+    );
+    assert_eq!(picker.entry_by_id("dracula").unwrap().label, "Dracula");
+
+    // Fresh picker cancels and reverts to original_theme_id on Esc
+    let mut revert_picker =
+        ThemePickerState::new(discover_themes(&[]), "tokyo-night").with_original("auto");
+    assert_eq!(
+        revert_picker.handle_key(KeyEvent::new(KeyCode::Char('ㅓ'), KeyModifiers::NONE)),
+        ThemePickerOutcome::PreviewChanged("gruvbox-dark".to_string())
+    );
+    assert_eq!(
+        revert_picker.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        ThemePickerOutcome::Cancelled {
+            revert_to: "auto".to_string(),
+        }
+    );
 }
