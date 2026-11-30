@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-auth"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Hardened OAuth2 PKCE, OS keyring/0600 token storage, external token brokers, JWT diagnostics, and Microsoft 365 Entra ID auth for BiteFoundry apps"
 license = "MIT"
@@ -13,7 +13,7 @@ m365 = ["dep:reqwest", "dep:chrono", "dep:toml", "bitefoundry-runtime/tls"]
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-runtime", rev = "e6f4b4835e551da63c58b958a993efd32eacf17c", default-features = false }
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-runtime", rev = "179d1a5084b3f789991e9f36b83fac24bd659ed6", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"], optional = true }
 open = "5"
 rand = "0.8"
