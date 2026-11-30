@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-media"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Shared terminal image preview engine (Kitty, iTerm2, Sixel, Halfblock, ConPTY/POSIX probing) for BiteFoundry Rust TUI apps"
 license = "MIT"
