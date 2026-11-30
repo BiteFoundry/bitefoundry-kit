@@ -9,6 +9,16 @@
 //! - [`daemon`] (feature `daemon`, enabled by default): Cross-platform local IPC transport
 //!   (Windows Named Pipe, Unix Domain Socket, loopback TCP), atomic lockfile & `0600` state file
 //!   primitives, JSON-line framing, fast liveness probes, and detached process spawning.
+//! - [`tls`] (feature `tls`, optional; `tls-ws` adds WebSocket `rustls::ClientConfig` builder):
+//!   Extra corporate/custom PEM CA loading (file path or inline PEM, plus `SSL_CERT_FILE` and
+//!   `NODE_EXTRA_CA_CERTS` fallbacks), per-certificate usability validation, `doctor` diagnostics,
+//!   and unknown-issuer error detection/hints.
+//! - [`sync`] (feature `sync`, optional): Atomic idle/focus/auth-pause shared sync state,
+//!   exponential jittered error backoff, periodic idle throttling, and generic per-endpoint
+//!   circuit breakers with `Retry-After` parsing.
+//! - [`cli`] (feature `cli`, optional): Adaptive single/multi-thread Tokio runtime selection,
+//!   fast-path version/help inspection, 8 MiB Windows debug stack guard, and structured JSON error
+//!   envelopes.
 //!
 //! ```
 //! use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
@@ -28,6 +38,15 @@ pub mod updater;
 
 #[cfg(feature = "daemon")]
 pub mod daemon;
+
+#[cfg(feature = "tls")]
+pub mod tls;
+
+#[cfg(feature = "sync")]
+pub mod sync;
+
+#[cfg(feature = "cli")]
+pub mod cli;
 
 pub use safe_text::{
     compose_hangul_nfd, escape_like, is_openable_url, sanitize_terminal_inline,

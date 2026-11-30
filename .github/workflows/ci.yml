@@ -51,14 +51,23 @@ jobs:
       - name: Check (no-default-features)
         run: cargo check --locked --profile ci --no-default-features --all-targets
 
+      - name: Check (all-features)
+        run: cargo check --locked --profile ci --all-features --all-targets
+
       - name: Clippy (default features)
         run: cargo clippy --profile ci --all-targets -- -D warnings
 
       - name: Clippy (no-default-features)
         run: cargo clippy --profile ci --no-default-features --all-targets -- -D warnings
 
-      - name: Test
+      - name: Clippy (all-features)
+        run: cargo clippy --profile ci --all-features --all-targets -- -D warnings
+
+      - name: Test (default features)
         run: cargo nextest run --cargo-profile ci --all-targets
 
-      - name: Doc tests
-        run: cargo test --profile ci --doc
+      - name: Test (all-features)
+        run: cargo nextest run --cargo-profile ci --all-features --all-targets
+
+      - name: Doc tests (all-features)
+        run: cargo test --profile ci --all-features --doc

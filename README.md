@@ -8,6 +8,9 @@ Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps (`atlassian`, 
 - **`util`** (always enabled): Lowercase hex encoding (`hex_encode`), constant-time byte comparison (`constant_time_eq`), Windows verbatim prefix stripping (`strip_verbatim_prefix`), and existing-ancestor path canonicalization (`canonicalize_existing_ancestor`).
 - **`updater`** (`updater` feature, default on): Verified GitHub Releases self-updater with repository slug validation, host-checked GitHub auth attachment, mandatory `SHA256SUMS.txt` integrity checking, Windows `System32\tar.exe` + PowerShell `Expand-Archive` `.zip` extraction, symlink-safe archive scanning, symlink-preserving atomic NTFS `.old` executable replacement, and caller-supplied `reqwest::Client` support for custom/corporate TLS roots.
 - **`daemon`** (`daemon` feature, default on): Cross-platform local IPC daemon primitives — atomic `create_new` stale-aware startup lockfile (`StartupLockGuard`), atomic `0600` secret/state file persistence, Windows Named Pipe + Unix Domain Socket (with 90-byte `sun_path` XDG/tmp hash fallback) + loopback TCP transport (`IpcListener`, `IpcStream`), bounded 4 MiB JSON-line framing, fast liveness probes (`probe_endpoint_fast`), detached background spawning (`CREATE_NO_WINDOW | DETACHED_PROCESS` on Windows), and RAII attached-client counting.
+- **`tls`** (`tls` feature, optional; `tls-ws` adds WebSocket `rustls::ClientConfig`): Corporate/custom extra PEM CA loading (app-specific `*_EXTRA_CA_PEM` file path or inline PEM, plus `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` fallbacks), per-certificate `rustls::RootCertStore` usability validation with warn-once skipping, `CaReport` diagnostics for `doctor`, unknown-issuer detection (`is_unknown_issuer`), and actionable recovery hints (`tls_trust_hint`).
+- **`sync`** (`sync` feature, optional): Lock-free `SyncSharedState` (idle clock, `activity_seq`, auth-expiry pause, `WindowFocusState`), exponential jittered `ErrorBackoffState`, `idle_multiplier` (`1x` / `4x` / `10x`), `PeriodicBackoffTracker`, and generic per-endpoint `EndpointCircuitBreaker<K>` (`Closed` / `Open` / `HalfOpen`, `parse_retry_after_secs`).
+- **`cli`** (`cli` feature, optional): Adaptive single/multi-thread Tokio runtime selection (`needs_multi_thread_runtime`, `run_with_adaptive_runtime` with 8 MiB Windows debug stack guard), fast-path version/help inspection (`try_fast_help_or_version`), and structured `JsonErrorEnvelope`.
 
 ## Cargo Features
 
@@ -15,6 +18,10 @@ Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps (`atlassian`, 
 | --- | --- | --- |
 | `updater` | Yes | Enables GitHub Releases self-updater (`bitefoundry_runtime::updater`) |
 | `daemon` | Yes | Enables local IPC & daemon lifecycle primitives (`bitefoundry_runtime::daemon`) |
+| `tls` | No | Enables extra-CA TLS client builder, `CaReport` diagnostics, and unknown-issuer hints (`bitefoundry_runtime::tls`) |
+| `tls-ws` | No | Extends `tls` with `websocket_tls_config()` (`rustls-native-certs` + `webpki-roots`) |
+| `sync` | No | Enables adaptive sync state, error/idle backoff, and generic circuit breaker (`bitefoundry_runtime::sync`) |
+| `cli` | No | Enables CLI runtime selection, fast version/help check, and `JsonErrorEnvelope` (`bitefoundry_runtime::cli`) |
 
 ## License
 
