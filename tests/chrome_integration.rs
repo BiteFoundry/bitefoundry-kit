@@ -2,23 +2,28 @@
 
 use std::time::{Duration, Instant};
 
-use bitefoundry_theme::{editorial_dark, editorial_light, SemanticStyles};
+use bitefoundry_theme::{editorial_dark, editorial_light, SemanticStyles, TerminalColorTier};
 use bitefoundry_tui_chrome::{
     centered_modal_rect, clear_box_area, coalesce_pushed_event, draw_rounded_frame,
     draw_synchronized, earliest_deadline, format_thousands, is_actionable_key,
-    is_safe_terminal_area, middle_truncate, normalize_ime_char, normalize_ime_key,
-    paint_vertical_divider, printable_text_char, render_responsive_keycap_hints,
-    render_section_header, selection_offset, truncate_width, wrap_plain_text, EventReader,
-    FrameHeader, FrameHint, FramePacer, FrameStyles, FrameTab, PasteBurstDetector, SyncGuard,
-    BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
+    is_safe_terminal_area, lines_to_ansi_string, middle_truncate, normalize_ime_char,
+    normalize_ime_key, paint_vertical_divider, printable_text_char, render_confirm_modal,
+    render_responsive_keycap_hints, render_section_header, render_which_key_for_leader,
+    render_which_key_popup, resolve_external_editor_from, selection_offset, truncate_width,
+    wrap_plain_text, write_lines_ansi, ActionDescriptor, ActionRegistry, ConfirmFriction,
+    ConfirmOutcome, ConfirmSpec, EventReader, FrameHeader, FrameHint, FramePacer, FrameStyles,
+    FrameTab, IconSet, LeaderState, PasteBurstDetector, SyncGuard, WhichKeyEntry, ASCII_ICONS,
+    BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL, UNICODE_ICONS, WHICH_KEY_TIMEOUT,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::Terminal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,4 +230,146 @@ fn event_reader_frame_pacer_and_batching_reexports_work_end_to_end() {
     reader.pause();
     drop(reader);
     assert!(start.elapsed() < Duration::from_millis(100));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemoAction {
+    GoDocs,
+    YankLink,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemoScope {
+    Main,
+}
+
+const DEMO_ACTIONS: &[ActionDescriptor<DemoAction, DemoScope>] = &[
+    ActionDescriptor {
+        id: DemoAction::GoDocs,
+        keys: &["g", "d"],
+        leader: Some('g'),
+        chord: Some('d'),
+        label: "Go to Docs",
+        group: "Navigation",
+        scopes: &[],
+        priority: 1,
+        hint_label: Some("Docs"),
+    },
+    ActionDescriptor {
+        id: DemoAction::YankLink,
+        keys: &["y", "l"],
+        leader: Some('y'),
+        chord: Some('l'),
+        label: "Copy link",
+        group: "Actions",
+        scopes: &[DemoScope::Main],
+        priority: 2,
+        hint_label: None,
+    },
+    ActionDescriptor {
+        id: DemoAction::Quit,
+        keys: &["q"],
+        leader: None,
+        chord: None,
+        label: "Quit",
+        group: "General",
+        scopes: &[],
+        priority: 10,
+        hint_label: Some("Quit"),
+    },
+];
+
+#[test]
+fn v0_3_ux_primitives_confirm_registry_ansi_icons_and_editor_work_end_to_end() {
+    // Shifted Korean 2-beolsik IME -> uppercase ASCII
+    let shifted_y = normalize_ime_key(KeyEvent::new(KeyCode::Char('ㅛ'), KeyModifiers::SHIFT));
+    assert_eq!(shifted_y.code, KeyCode::Char('Y'));
+
+    // Destructive confirm accepts Shift+ㅛ and rejects Enter / lowercase y
+    let spec = ConfirmSpec::destructive("Force Overwrite", "Overwrite remote document?")
+        .with_blast_radius("Document", "Q4 Plan");
+    assert_eq!(spec.friction, ConfirmFriction::DestructiveUppercaseY);
+    assert_eq!(
+        spec.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ConfirmOutcome::Ignored
+    );
+    assert_eq!(
+        spec.handle_key(KeyEvent::new(KeyCode::Char('ㅛ'), KeyModifiers::SHIFT)),
+        ConfirmOutcome::Confirmed
+    );
+
+    let semantic = SemanticStyles::new(editorial_light());
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    let confirm_rect = render_confirm_modal(&mut buf, area, &spec, &semantic);
+    assert!(!confirm_rect.is_empty());
+
+    // ActionRegistry + LeaderState + which-key popup
+    let registry = ActionRegistry::new(DEMO_ACTIONS);
+    assert!(registry.is_leader('g', DemoScope::Main));
+    assert_eq!(
+        registry.resolve_leader_chord('g', 'd', DemoScope::Main),
+        Some(DemoAction::GoDocs)
+    );
+    assert_eq!(
+        registry.hint_items(DemoScope::Main),
+        vec![("g d".to_string(), "Docs"), ("q".to_string(), "Quit")]
+    );
+    let now = Instant::now();
+    let leader = LeaderState::new('g', now);
+    assert!(!leader.is_expired(now, WHICH_KEY_TIMEOUT));
+    let wk_rect = render_which_key_for_leader(
+        &mut buf,
+        area,
+        &registry,
+        'g',
+        DemoScope::Main,
+        "g · Go",
+        &semantic,
+    )
+    .unwrap();
+    assert!(!wk_rect.is_empty());
+    let direct_rect = render_which_key_popup(
+        &mut buf,
+        area,
+        "y · Yank",
+        &[WhichKeyEntry {
+            key: "l",
+            label: "Copy link",
+        }],
+        &semantic,
+    );
+    assert!(!direct_rect.is_empty());
+
+    // ANSI serializer across NoColor & TrueColor
+    let lines = vec![Line::from(Span::styled(
+        "Title",
+        Style::default()
+            .fg(Color::Rgb(26, 115, 232))
+            .add_modifier(Modifier::BOLD),
+    ))];
+    let plain = lines_to_ansi_string(&lines, TerminalColorTier::NoColor);
+    assert_eq!(plain, "Title\n");
+    assert!(!plain.contains('\x1b'));
+
+    let mut raw = Vec::new();
+    write_lines_ansi(&mut raw, &lines, TerminalColorTier::TrueColor).unwrap();
+    let colored = String::from_utf8(raw).unwrap();
+    assert!(colored.contains("38;2;26;115;232"));
+
+    // IconSet Unicode vs ASCII
+    assert!(ASCII_ICONS.is_ascii());
+    assert!(!UNICODE_ICONS.is_ascii());
+    assert_eq!(
+        IconSet::resolve_with_env(false, Some("1"), None),
+        ASCII_ICONS
+    );
+    assert_eq!(IconSet::resolve_with_env(false, None, None), UNICODE_ICONS);
+
+    // External editor resolver
+    assert_eq!(
+        resolve_external_editor_from(Some("code --wait"), Some("vi")),
+        "code --wait"
+    );
 }

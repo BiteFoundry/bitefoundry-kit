@@ -57,10 +57,24 @@ pub const fn normalize_ime_char(ch: char) -> char {
 /// Normalizes a [`KeyEvent`] for command/navigation mode by translating 2-beolsik Hangul
 /// jamo `KeyCode::Char` values to their physical ASCII equivalents while preserving
 /// modifiers, event kind, and state.
+///
+/// When `KeyModifiers::SHIFT` is held on a Hangul jamo that maps to a lowercase ASCII
+/// letter (for example `Shift+ㅛ` -> `'Y'`, `Shift+ㅓ` -> `'J'`, `Shift+ㅏ` -> `'K'`,
+/// `Shift+ㅎ` -> `'G'`, `Shift+ㅋ` -> `'Z'`), the mapped character is promoted to ASCII
+/// uppercase so shifted shortcuts behave identically to English QWERTY.
 #[must_use]
 pub fn normalize_ime_key(mut key: KeyEvent) -> KeyEvent {
     if let KeyCode::Char(c) = key.code {
-        key.code = KeyCode::Char(normalize_ime_char(c));
+        let mapped = normalize_ime_char(c);
+        let resolved = if mapped != c
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && mapped.is_ascii_lowercase()
+        {
+            mapped.to_ascii_uppercase()
+        } else {
+            mapped
+        };
+        key.code = KeyCode::Char(resolved);
     }
     key
 }
@@ -181,6 +195,59 @@ mod tests {
 
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(normalize_ime_key(enter), enter);
+    }
+
+    #[test]
+    fn normalize_ime_key_promotes_shifted_hangul_jamo_to_uppercase_ascii() {
+        let shifted_jamo = [
+            ('ㅛ', 'Y'),
+            ('ㅓ', 'J'),
+            ('ㅏ', 'K'),
+            ('ㅎ', 'G'),
+            ('ㅋ', 'Z'),
+        ];
+        for (jamo, expected) in shifted_jamo {
+            let ev = KeyEvent::new(KeyCode::Char(jamo), KeyModifiers::SHIFT);
+            let norm = normalize_ime_key(ev);
+            assert_eq!(
+                norm.code,
+                KeyCode::Char(expected),
+                "Shift+{jamo} must normalize to '{expected}'"
+            );
+            assert_eq!(norm.modifiers, KeyModifiers::SHIFT);
+        }
+
+        let unshifted_jamo = [
+            ('ㅋ', 'z'),
+            ('ㅎ', 'g'),
+            ('ㅛ', 'y'),
+            ('ㄷ', 'e'),
+            ('ㅓ', 'j'),
+            ('ㅏ', 'k'),
+        ];
+        for (jamo, expected) in unshifted_jamo {
+            let ev = KeyEvent::new(KeyCode::Char(jamo), KeyModifiers::NONE);
+            let norm = normalize_ime_key(ev);
+            assert_eq!(
+                norm.code,
+                KeyCode::Char(expected),
+                "{jamo} must normalize to '{expected}'"
+            );
+            assert_eq!(norm.modifiers, KeyModifiers::NONE);
+        }
+
+        // Ctrl+ㅇ -> Ctrl+d, Ctrl+ㅕ -> Ctrl+u
+        let ctrl_d = normalize_ime_key(KeyEvent::new(KeyCode::Char('ㅇ'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_d.code, KeyCode::Char('d'));
+        assert_eq!(ctrl_d.modifiers, KeyModifiers::CONTROL);
+
+        let ctrl_u = normalize_ime_key(KeyEvent::new(KeyCode::Char('ㅕ'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_u.code, KeyCode::Char('u'));
+        assert_eq!(ctrl_u.modifiers, KeyModifiers::CONTROL);
+
+        // Non-jamo lowercase ASCII is untouched even if SHIFT modifier bit is set.
+        let non_jamo = normalize_ime_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SHIFT));
+        assert_eq!(non_jamo.code, KeyCode::Char('y'));
     }
 
     #[test]

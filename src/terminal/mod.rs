@@ -2,12 +2,19 @@
 //! zero-wakeup OS-blocking terminal event reader, frame pacing / event batching helpers,
 //! and Windows ConPTY paste-burst coalescing.
 
+#[forbid(unsafe_code)]
+mod editor;
 mod event_reader;
 #[forbid(unsafe_code)]
 mod pacer;
 #[cfg(windows)]
 mod win_console;
 
+pub(crate) use editor::split_command_line;
+pub use editor::{
+    edit_text_in_external_editor, resolve_external_editor, resolve_external_editor_from,
+    run_with_suspended_tui,
+};
 pub use event_reader::EventReader;
 pub use pacer::{
     coalesce_pushed_event, earliest_deadline, FramePacer, BATCH_EVENT_CAP, BATCH_TIME_CAP,
@@ -213,6 +220,8 @@ fn enable_bracketed_paste_graceful<W: Write>(writer: &mut W) -> io::Result<bool>
 pub struct TerminalGuard {
     mouse_enabled: AtomicBool,
     bracketed_paste_enabled: bool,
+    want_bracketed_paste: bool,
+    suspended: bool,
     #[cfg(windows)]
     orig_conin_mode: Option<u32>,
 }
@@ -226,44 +235,62 @@ impl TerminalGuard {
         #[cfg(windows)]
         let orig_conin_mode = win_console::snapshot_console_mode();
 
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
-            restore_terminal_best_effort();
-            return Err(err);
-        }
-
-        let bracketed_paste_enabled = if enable_bracketed_paste {
-            match enable_bracketed_paste_graceful(&mut stdout) {
-                Ok(enabled) => enabled,
-                Err(err) => {
-                    restore_terminal_best_effort();
-                    return Err(err);
-                }
-            }
-        } else {
-            false
-        };
-
-        if enable_mouse {
-            if let Err(err) = execute!(stdout, EnableMouseCapture) {
-                restore_terminal_best_effort();
-                return Err(err);
-            }
-            #[cfg(windows)]
-            win_console::enforce_windows_mouse_capture();
-            if let Err(err) = write_enable_mouse_any(&mut stdout) {
-                restore_terminal_best_effort();
-                return Err(err);
-            }
-        }
+        let bracketed_paste_enabled = enter_terminal_modes(enable_mouse, enable_bracketed_paste)?;
 
         Ok(Self {
             mouse_enabled: AtomicBool::new(enable_mouse),
             bracketed_paste_enabled,
+            want_bracketed_paste: enable_bracketed_paste,
+            suspended: false,
             #[cfg(windows)]
             orig_conin_mode,
         })
+    }
+
+    /// Temporarily leaves the alternate screen, disables mouse/paste/raw mode, and restores
+    /// the original console mode so an external interactive program (such as `$EDITOR`) can
+    /// take ownership of the terminal.
+    ///
+    /// Idempotent when called while already suspended. Call [`TerminalGuard::reenter`] to
+    /// resume the TUI session.
+    pub fn restore(&mut self) -> io::Result<()> {
+        if self.suspended {
+            return Ok(());
+        }
+        SYNC_DEPTH.store(0, Ordering::Release);
+
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, EndSynchronizedUpdate);
+        let _ = execute!(stdout, cursor::Show);
+        let _ = write_disable_mouse(&mut stdout);
+        let _ = execute!(stdout, DisableMouseCapture);
+        let _ = execute!(stdout, DisableBracketedPaste);
+        let leave_res = execute!(stdout, LeaveAlternateScreen);
+        let _ = stdout.flush();
+        let raw_res = disable_raw_mode();
+
+        #[cfg(windows)]
+        win_console::restore_console_mode(self.orig_conin_mode);
+
+        self.suspended = true;
+        leave_res?;
+        raw_res
+    }
+
+    /// Re-enters raw mode, alternate screen, hidden cursor, and the guard's active mouse
+    /// capture and bracketed-paste settings after [`TerminalGuard::restore`].
+    ///
+    /// Idempotent when called while not suspended. Rolls back via
+    /// [`restore_terminal_best_effort`] on partial setup failure.
+    pub fn reenter(&mut self) -> io::Result<()> {
+        if !self.suspended {
+            return Ok(());
+        }
+        let want_mouse = self.mouse_capture_enabled();
+        let bracketed_paste_enabled = enter_terminal_modes(want_mouse, self.want_bracketed_paste)?;
+        self.bracketed_paste_enabled = bracketed_paste_enabled;
+        self.suspended = false;
+        Ok(())
     }
 
     /// Toggles mouse capture live (e.g. `Alt+M`), suppressing or restoring Windows ConPTY
@@ -296,13 +323,57 @@ impl TerminalGuard {
     pub fn bracketed_paste_enabled(&self) -> bool {
         self.bracketed_paste_enabled
     }
+
+    /// Returns `true` when the terminal session is currently suspended via [`TerminalGuard::restore`].
+    #[must_use]
+    pub const fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+}
+
+fn enter_terminal_modes(enable_mouse: bool, enable_bracketed_paste: bool) -> io::Result<bool> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
+        restore_terminal_best_effort();
+        return Err(err);
+    }
+
+    let bracketed_paste_enabled = if enable_bracketed_paste {
+        match enable_bracketed_paste_graceful(&mut stdout) {
+            Ok(enabled) => enabled,
+            Err(err) => {
+                restore_terminal_best_effort();
+                return Err(err);
+            }
+        }
+    } else {
+        false
+    };
+
+    if enable_mouse {
+        if let Err(err) = execute!(stdout, EnableMouseCapture) {
+            restore_terminal_best_effort();
+            return Err(err);
+        }
+        #[cfg(windows)]
+        win_console::enforce_windows_mouse_capture();
+        if let Err(err) = write_enable_mouse_any(&mut stdout) {
+            restore_terminal_best_effort();
+            return Err(err);
+        }
+    }
+
+    Ok(bracketed_paste_enabled)
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        restore_terminal_best_effort();
-        #[cfg(windows)]
-        win_console::restore_console_mode(self.orig_conin_mode);
+        if !self.suspended {
+            restore_terminal_best_effort();
+            #[cfg(windows)]
+            win_console::restore_console_mode(self.orig_conin_mode);
+        }
     }
 }
 
