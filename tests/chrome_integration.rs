@@ -373,3 +373,134 @@ fn v0_3_ux_primitives_confirm_registry_ansi_icons_and_editor_work_end_to_end() {
         "code --wait"
     );
 }
+
+#[test]
+fn v0_4_starter_pack_toast_cache_terminal_and_modals_work_end_to_end() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use bitefoundry_tui_chrome::{
+        anchored_popup_rect, event_invalidates_hitmap, expand_path_with_home,
+        mark_always_update_rects, next_loop_deadline, render_confirm_modal_with_layout,
+        render_context_menu, render_file_picker_modal, render_help_modal, render_list_modal,
+        render_palette_modal, render_path_input_modal, ContextMenuItem, ContextMenuOutcome,
+        ContextMenuState, DualHasher, FilePickerState, FrameLruCache, HelpModalConfig,
+        ListModalItem, ListModalOutcome, ListModalState, PaletteEntry, PaletteOutcome,
+        PaletteState, PathInputOutcome, PathInputState, SegmentedLineStream, SmallLru, TaskBoard,
+        TermEventBacklog, TerminalOptions, ToastQueue, STALE_TASK_AFTER,
+    };
+
+    // ToastQueue + TaskBoard
+    let mut toasts = ToastQueue::new();
+    toasts.info("hello");
+    toasts.warn("careful");
+    assert_eq!(toasts.visible().len(), 2);
+    let mut tasks = TaskBoard::new();
+    let t0 = Instant::now();
+    tasks.start_at("sync", "Sync", t0);
+    assert!(tasks.has_running());
+    assert_eq!(tasks.prune_stale(t0 + STALE_TASK_AFTER), 1);
+
+    // DualHasher + FrameLruCache + SmallLru + SegmentedLineStream
+    let mut dh = DualHasher::new(0x42);
+    dh.write_str("frame");
+    let sig = dh.finish();
+    assert_ne!(sig, (0, 0));
+
+    let mut flru = FrameLruCache::new(4);
+    let f1 = flru.bump_frame();
+    flru.insert("k1", f1, "v1");
+    assert_eq!(flru.get(&"k1", f1), Some(&"v1"));
+
+    let mut slru = SmallLru::new(2);
+    slru.insert(1u8, "one");
+    assert_eq!(slru.get(&1u8), Some(&"one"));
+
+    let mut builder = SegmentedLineStream::builder();
+    builder.push_segment("s1", Arc::from(["L0", "L1"]));
+    let stream = builder.build();
+    assert_eq!(stream.total_lines(), 2);
+    let mut count = 0usize;
+    stream.for_each_visible_line(0, 2, |_, _, _, _| count += 1);
+    assert_eq!(count, 2);
+
+    // Terminal helpers + mark_always_update_rects
+    assert!(event_invalidates_hitmap(&Event::Resize(80, 24)));
+    let mut backlog = TermEventBacklog::new();
+    backlog.push(Event::Resize(80, 24));
+    assert_eq!(backlog.drain_batch(16, BATCH_TIME_CAP).len(), 1);
+    assert!(next_loop_deadline(
+        true,
+        Duration::from_millis(120),
+        toasts.next_expiry(),
+        None,
+        None,
+        None,
+        t0
+    )
+    .is_some());
+    let _opts = TerminalOptions::default();
+
+    let semantic = SemanticStyles::new(editorial_light());
+    let area = Rect::new(0, 0, 90, 26);
+    let mut buf = Buffer::empty(area);
+    mark_always_update_rects(&mut buf, &[Rect::new(2, 2, 4, 2)]);
+
+    // ConfirmModalLayout + render_help_modal
+    let spec = ConfirmSpec::standard("Apply", "Save settings?");
+    let clayout = render_confirm_modal_with_layout(&mut buf, area, &spec, &semantic);
+    assert!(!clayout.ok_button.is_empty());
+    assert!(!clayout.cancel_button.is_empty());
+
+    let registry = ActionRegistry::new(DEMO_ACTIONS);
+    let hrect = render_help_modal(
+        &mut buf,
+        area,
+        &registry,
+        &HelpModalConfig::default(),
+        &semantic,
+    );
+    assert!(!hrect.is_empty());
+
+    // Modals roundtrip
+    let fp = FilePickerState::open_dir(std::env::temp_dir());
+    assert!(!render_file_picker_modal(&mut buf, area, &fp, &semantic).is_empty());
+
+    let mut pal = PaletteState::new("Cmd", vec![PaletteEntry::new("Open", "o")]);
+    assert_eq!(
+        pal.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        PaletteOutcome::Selected(0)
+    );
+    assert!(!render_palette_modal(&mut buf, area, &pal, &semantic).is_empty());
+
+    let mut menu = ContextMenuState::new(
+        "Ctx",
+        (85, 24),
+        vec![ContextMenuItem::new("Copy", Some("y"))],
+    );
+    assert!(anchored_popup_rect(area, (85, 24), 20, 5).right() <= area.right());
+    assert_eq!(
+        menu.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ContextMenuOutcome::Selected(0)
+    );
+    assert!(!render_context_menu(&mut buf, area, &menu, &semantic).is_empty());
+
+    assert_eq!(expand_path_with_home("a/b"), PathBuf::from("a/b"));
+    let mut pi = PathInputState::new("Path").with_require_existing_file(false);
+    pi.handle_paste("foo.txt");
+    assert_eq!(
+        pi.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        PathInputOutcome::Submitted {
+            path: PathBuf::from("foo.txt"),
+            caption: String::new(),
+        }
+    );
+    assert!(!render_path_input_modal(&mut buf, area, &pi, &semantic).is_empty());
+
+    let mut list = ListModalState::new("Opts", vec![ListModalItem::new("Theme", "Light")]);
+    assert_eq!(
+        list.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ListModalOutcome::Activated(0)
+    );
+    assert!(!render_list_modal(&mut buf, area, &list, &semantic).is_empty());
+}

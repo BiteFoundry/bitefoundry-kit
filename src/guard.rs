@@ -1,6 +1,7 @@
-//! CJK border-corruption clear guard, centered modal layout, and terminal buffer overflow guard.
+//! CJK border-corruption clear guard, centered modal layout, Ratatui diff force-repaint
+//! guard, and terminal buffer overflow guard.
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 
 /// Clears `rect` in `buf` before painting a floating modal or dropdown, guarding
@@ -9,6 +10,36 @@ use ratatui::layout::Rect;
 /// Delegates to [`bitefoundry_theme::clear_cjk_safe_area`].
 pub fn clear_box_area(buf: &mut Buffer, rect: Rect) {
     bitefoundry_theme::clear_cjk_safe_area(buf, rect);
+}
+
+/// Forces Ratatui 0.30's diff engine to repaint every cell inside `rects` on the current pass
+/// by marking each cell with [`CellDiffOption::AlwaysUpdate`].
+///
+/// Expands each clipped rect 1 column left (when `clipped.x > buf.area.x`) for CJK wide-glyph
+/// edge safety, replacing full `terminal.clear()` + double redraw flicker when dismissing pixel
+/// graphics or floating overlays.
+pub fn mark_always_update_rects(buf: &mut Buffer, rects: &[Rect]) {
+    let area = buf.area;
+    for rect in rects {
+        let mut clipped = rect.intersection(area);
+        if clipped.width == 0 || clipped.height == 0 {
+            continue;
+        }
+        if clipped.x > area.x {
+            clipped.x -= 1;
+            clipped.width = clipped
+                .width
+                .saturating_add(1)
+                .min(area.right() - clipped.x);
+        }
+        for y in clipped.top()..clipped.bottom() {
+            for x in clipped.left()..clipped.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+            }
+        }
+    }
 }
 
 /// Computes a centered floating modal [`Rect`] inside `area`, clamped to `max_w x max_h`
@@ -99,5 +130,41 @@ mod tests {
         // 256 * 256 = 65536 > u16::MAX (65535)
         assert!(!is_safe_terminal_area(Rect::new(0, 0, 256, 256)));
         assert!(!is_safe_terminal_area(Rect::new(0, 0, 400, 200)));
+    }
+
+    #[test]
+    fn mark_always_update_rects_expands_one_col_left_and_forces_diff_updates() {
+        let area = Rect::new(0, 0, 12, 5);
+        let prev = Buffer::empty(area);
+        let mut next = Buffer::empty(area);
+
+        // Rect at x=4..7, y=1..3 expands left to x=3..7 for CJK edge safety.
+        mark_always_update_rects(&mut next, &[Rect::new(4, 1, 3, 2), Rect::new(99, 99, 5, 5)]);
+
+        let diff_coords: Vec<(u16, u16)> = prev
+            .diff(&next)
+            .into_iter()
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        for y in 1..3 {
+            for x in 3..7 {
+                assert!(
+                    diff_coords.contains(&(x, y)),
+                    "expected ({x}, {y}) in forced diff: {diff_coords:?}"
+                );
+            }
+            assert!(!diff_coords.contains(&(2, y)));
+            assert!(!diff_coords.contains(&(7, y)));
+        }
+
+        // Rect at left boundary x=0 clamps safely without underflow.
+        let mut edge = Buffer::empty(area);
+        mark_always_update_rects(&mut edge, &[Rect::new(0, 0, 2, 1)]);
+        let edge_diff: Vec<(u16, u16)> = prev
+            .diff(&edge)
+            .into_iter()
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert_eq!(edge_diff, vec![(0, 0), (1, 0)]);
     }
 }

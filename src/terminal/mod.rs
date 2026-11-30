@@ -17,32 +17,70 @@ pub use editor::{
 };
 pub use event_reader::EventReader;
 pub use pacer::{
-    coalesce_pushed_event, earliest_deadline, FramePacer, BATCH_EVENT_CAP, BATCH_TIME_CAP,
-    FRAME_MIN_INTERVAL,
+    coalesce_pushed_event, earliest_deadline, event_invalidates_hitmap, next_loop_deadline,
+    FramePacer, TermEventBacklog, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use bitefoundry_tui_mouse::{write_disable_mouse, write_enable_mouse_any};
 use ratatui::backend::Backend;
 use ratatui::crossterm::cursor;
 use ratatui::crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
-    EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
+    EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::layout::Rect;
 use ratatui::{Frame, Terminal};
 
 use crate::guard::is_safe_terminal_area;
+use crate::ime::{is_actionable_key, printable_text_char};
 
 static SYNC_DEPTH: AtomicU8 = AtomicU8::new(0);
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static FOCUS_CHANGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_ENHANCEMENT_ACTIVE: AtomicBool = AtomicBool::new(false);
+type PanicCleanupRegistry = Mutex<Vec<fn()>>;
+
+static PANIC_CLEANUP_HOOKS: OnceLock<PanicCleanupRegistry> = OnceLock::new();
+
+/// Registers a zero-allocation cleanup callback invoked during [`restore_terminal_best_effort`]
+/// (including panics).
+///
+/// Intended for decoupled extension crates (such as Kitty graphics deletion in `bitefoundry-media`)
+/// to clean up terminal state on panic without creating a dependency cycle. Duplicate registrations
+/// of the same function pointer are ignored.
+pub fn register_panic_cleanup(hook: fn()) {
+    let lock = PANIC_CLEANUP_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut hooks = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if !hooks
+        .iter()
+        .any(|&existing| std::ptr::fn_addr_eq(existing, hook))
+    {
+        hooks.push(hook);
+    }
+}
+
+fn run_registered_panic_cleanups() {
+    let Some(lock) = PANIC_CLEANUP_HOOKS.get() else {
+        return;
+    };
+    let hooks: Vec<fn()> = {
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    };
+    for hook in hooks {
+        hook();
+    }
+}
 
 fn checked_inc_depth(counter: &AtomicU8) -> Option<u8> {
     let mut cur = counter.load(Ordering::Acquire);
@@ -166,17 +204,26 @@ pub fn draw_synchronized<B: Backend>(
 ///
 /// Emits each teardown step independently so an unsupported or failing sequence never
 /// prevents subsequent cleanup:
-/// 1. Resets [`SyncGuard`] depth and writes `EndSynchronizedUpdate` (`\x1b[?2026l`).
-/// 2. Restores cursor visibility (`Show`).
-/// 3. Disables VT SGR/any-event mouse reporting (`write_disable_mouse`) and `DisableMouseCapture`.
-/// 4. Disables bracketed paste (`DisableBracketedPaste`).
-/// 5. Leaves the alternate screen (`LeaveAlternateScreen`) and flushes stdout.
-/// 6. Leaves raw mode (`disable_raw_mode()`).
-/// 7. Restores snapshotted Windows ConPTY console input mode flags (on `#[cfg(windows)]`).
+/// 1. Invokes any cleanup callbacks registered via [`register_panic_cleanup`].
+/// 2. Pops Kitty keyboard enhancement flags and disables focus change reporting if active.
+/// 3. Resets [`SyncGuard`] depth and writes `EndSynchronizedUpdate` (`\x1b[?2026l`).
+/// 4. Restores cursor visibility (`Show`).
+/// 5. Disables VT SGR/any-event mouse reporting (`write_disable_mouse`) and `DisableMouseCapture`.
+/// 6. Disables bracketed paste (`DisableBracketedPaste`).
+/// 7. Leaves the alternate screen (`LeaveAlternateScreen`) and flushes stdout.
+/// 8. Leaves raw mode (`disable_raw_mode()`).
+/// 9. Restores snapshotted Windows ConPTY console input mode flags (on `#[cfg(windows)]`).
 pub fn restore_terminal_best_effort() {
+    run_registered_panic_cleanups();
     SYNC_DEPTH.store(0, Ordering::Release);
 
     let mut stdout = io::stdout();
+    if KEYBOARD_ENHANCEMENT_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    if FOCUS_CHANGE_ACTIVE.swap(false, Ordering::AcqRel) {
+        let _ = execute!(stdout, DisableFocusChange);
+    }
     let _ = execute!(stdout, EndSynchronizedUpdate);
     let _ = execute!(stdout, cursor::Show);
     let _ = write_disable_mouse(&mut stdout);
@@ -211,45 +258,121 @@ fn enable_bracketed_paste_graceful<W: Write>(writer: &mut W) -> io::Result<bool>
     }
 }
 
+fn enable_focus_change_graceful<W: Write>(writer: &mut W) -> io::Result<bool> {
+    match execute!(writer, EnableFocusChange) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn enable_keyboard_enhancement_graceful<W: Write>(writer: &mut W) -> bool {
+    if !supports_keyboard_enhancement().unwrap_or(false) {
+        return false;
+    }
+    execute!(
+        writer,
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        )
+    )
+    .is_ok()
+}
+
+/// Configuration options for entering an interactive [`TerminalGuard`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalOptions {
+    /// Enable SGR + any-event (`?1003h`) mouse reporting and Windows QuickEdit suppression.
+    pub mouse: bool,
+    /// Request bracketed paste (`?2004h`), degrading gracefully if unsupported.
+    pub bracketed_paste: bool,
+    /// Request terminal window focus-change events (`?1004h`), degrading gracefully if unsupported.
+    pub focus_change: bool,
+    /// Request Kitty keyboard enhancement protocol flags (`DISAMBIGUATE_ESCAPE_CODES | REPORT_ALTERNATE_KEYS`)
+    /// when reported as supported by the host terminal.
+    pub keyboard_enhancement: bool,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        Self {
+            mouse: true,
+            bracketed_paste: cfg!(not(windows)),
+            focus_change: false,
+            keyboard_enhancement: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EnteredModes {
+    bracketed_paste_enabled: bool,
+    focus_change_enabled: bool,
+    keyboard_enhancement_enabled: bool,
+}
+
 /// RAII terminal session guard managing raw mode, alternate screen, hidden cursor,
-/// optional mouse capture (`?1003h` + Windows ConPTY QuickEdit suppression), and
-/// optional bracketed paste with graceful `ErrorKind::Unsupported` degradation.
+/// optional mouse capture (`?1003h` + Windows ConPTY QuickEdit suppression), optional
+/// bracketed paste, optional focus-change reporting, and optional Kitty keyboard
+/// enhancement with graceful degradation.
 ///
 /// Restores the terminal on [`Drop`].
 #[derive(Debug)]
 pub struct TerminalGuard {
     mouse_enabled: AtomicBool,
     bracketed_paste_enabled: bool,
+    focus_change_enabled: bool,
+    keyboard_enhancement_enabled: bool,
     want_bracketed_paste: bool,
+    want_focus_change: bool,
+    want_keyboard_enhancement: bool,
     suspended: bool,
     #[cfg(windows)]
     orig_conin_mode: Option<u32>,
 }
 
 impl TerminalGuard {
-    /// Enters an interactive TUI terminal session.
+    /// Enters an interactive TUI terminal session with explicit mouse and bracketed-paste flags.
     ///
     /// On partial setup failure, rolls back via [`restore_terminal_best_effort`] before
     /// returning the error so the user's shell is never left in raw mode.
     pub fn enter(enable_mouse: bool, enable_bracketed_paste: bool) -> io::Result<Self> {
+        Self::enter_with_options(TerminalOptions {
+            mouse: enable_mouse,
+            bracketed_paste: enable_bracketed_paste,
+            focus_change: false,
+            keyboard_enhancement: false,
+        })
+    }
+
+    /// Enters an interactive TUI terminal session configured by [`TerminalOptions`].
+    ///
+    /// On partial setup failure, rolls back via [`restore_terminal_best_effort`] before
+    /// returning the error so the user's shell is never left in raw mode.
+    pub fn enter_with_options(opts: TerminalOptions) -> io::Result<Self> {
         #[cfg(windows)]
         let orig_conin_mode = win_console::snapshot_console_mode();
 
-        let bracketed_paste_enabled = enter_terminal_modes(enable_mouse, enable_bracketed_paste)?;
+        let entered = enter_terminal_modes(opts)?;
 
         Ok(Self {
-            mouse_enabled: AtomicBool::new(enable_mouse),
-            bracketed_paste_enabled,
-            want_bracketed_paste: enable_bracketed_paste,
+            mouse_enabled: AtomicBool::new(opts.mouse),
+            bracketed_paste_enabled: entered.bracketed_paste_enabled,
+            focus_change_enabled: entered.focus_change_enabled,
+            keyboard_enhancement_enabled: entered.keyboard_enhancement_enabled,
+            want_bracketed_paste: opts.bracketed_paste,
+            want_focus_change: opts.focus_change,
+            want_keyboard_enhancement: opts.keyboard_enhancement,
             suspended: false,
             #[cfg(windows)]
             orig_conin_mode,
         })
     }
 
-    /// Temporarily leaves the alternate screen, disables mouse/paste/raw mode, and restores
-    /// the original console mode so an external interactive program (such as `$EDITOR`) can
-    /// take ownership of the terminal.
+    /// Temporarily leaves the alternate screen, disables mouse/paste/focus/keyboard-enhancement
+    /// and raw mode, and restores the original console mode so an external interactive program
+    /// (such as `$EDITOR`) can take ownership of the terminal.
     ///
     /// Idempotent when called while already suspended. Call [`TerminalGuard::reenter`] to
     /// resume the TUI session.
@@ -260,6 +383,14 @@ impl TerminalGuard {
         SYNC_DEPTH.store(0, Ordering::Release);
 
         let mut stdout = io::stdout();
+        if self.keyboard_enhancement_enabled {
+            KEYBOARD_ENHANCEMENT_ACTIVE.store(false, Ordering::Release);
+            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        }
+        if self.focus_change_enabled {
+            FOCUS_CHANGE_ACTIVE.store(false, Ordering::Release);
+            let _ = execute!(stdout, DisableFocusChange);
+        }
         let _ = execute!(stdout, EndSynchronizedUpdate);
         let _ = execute!(stdout, cursor::Show);
         let _ = write_disable_mouse(&mut stdout);
@@ -278,7 +409,8 @@ impl TerminalGuard {
     }
 
     /// Re-enters raw mode, alternate screen, hidden cursor, and the guard's active mouse
-    /// capture and bracketed-paste settings after [`TerminalGuard::restore`].
+    /// capture, bracketed-paste, focus-change, and keyboard-enhancement settings after
+    /// [`TerminalGuard::restore`].
     ///
     /// Idempotent when called while not suspended. Rolls back via
     /// [`restore_terminal_best_effort`] on partial setup failure.
@@ -286,9 +418,16 @@ impl TerminalGuard {
         if !self.suspended {
             return Ok(());
         }
-        let want_mouse = self.mouse_capture_enabled();
-        let bracketed_paste_enabled = enter_terminal_modes(want_mouse, self.want_bracketed_paste)?;
-        self.bracketed_paste_enabled = bracketed_paste_enabled;
+        let opts = TerminalOptions {
+            mouse: self.mouse_capture_enabled(),
+            bracketed_paste: self.want_bracketed_paste,
+            focus_change: self.want_focus_change,
+            keyboard_enhancement: self.want_keyboard_enhancement,
+        };
+        let entered = enter_terminal_modes(opts)?;
+        self.bracketed_paste_enabled = entered.bracketed_paste_enabled;
+        self.focus_change_enabled = entered.focus_change_enabled;
+        self.keyboard_enhancement_enabled = entered.keyboard_enhancement_enabled;
         self.suspended = false;
         Ok(())
     }
@@ -320,8 +459,20 @@ impl TerminalGuard {
 
     /// Returns whether bracketed paste was successfully enabled when entering the session.
     #[must_use]
-    pub fn bracketed_paste_enabled(&self) -> bool {
+    pub const fn bracketed_paste_enabled(&self) -> bool {
         self.bracketed_paste_enabled
+    }
+
+    /// Returns whether focus-change reporting was successfully enabled when entering the session.
+    #[must_use]
+    pub const fn focus_change_enabled(&self) -> bool {
+        self.focus_change_enabled
+    }
+
+    /// Returns whether Kitty keyboard enhancement flags were enabled when entering the session.
+    #[must_use]
+    pub const fn keyboard_enhancement_enabled(&self) -> bool {
+        self.keyboard_enhancement_enabled
     }
 
     /// Returns `true` when the terminal session is currently suspended via [`TerminalGuard::restore`].
@@ -331,7 +482,7 @@ impl TerminalGuard {
     }
 }
 
-fn enter_terminal_modes(enable_mouse: bool, enable_bracketed_paste: bool) -> io::Result<bool> {
+fn enter_terminal_modes(opts: TerminalOptions) -> io::Result<EnteredModes> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     if let Err(err) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
@@ -339,7 +490,7 @@ fn enter_terminal_modes(enable_mouse: bool, enable_bracketed_paste: bool) -> io:
         return Err(err);
     }
 
-    let bracketed_paste_enabled = if enable_bracketed_paste {
+    let bracketed_paste_enabled = if opts.bracketed_paste {
         match enable_bracketed_paste_graceful(&mut stdout) {
             Ok(enabled) => enabled,
             Err(err) => {
@@ -351,7 +502,7 @@ fn enter_terminal_modes(enable_mouse: bool, enable_bracketed_paste: bool) -> io:
         false
     };
 
-    if enable_mouse {
+    if opts.mouse {
         if let Err(err) = execute!(stdout, EnableMouseCapture) {
             restore_terminal_best_effort();
             return Err(err);
@@ -364,7 +515,38 @@ fn enter_terminal_modes(enable_mouse: bool, enable_bracketed_paste: bool) -> io:
         }
     }
 
-    Ok(bracketed_paste_enabled)
+    let focus_change_enabled = if opts.focus_change {
+        match enable_focus_change_graceful(&mut stdout) {
+            Ok(enabled) => {
+                if enabled {
+                    FOCUS_CHANGE_ACTIVE.store(true, Ordering::Release);
+                }
+                enabled
+            }
+            Err(err) => {
+                restore_terminal_best_effort();
+                return Err(err);
+            }
+        }
+    } else {
+        false
+    };
+
+    let keyboard_enhancement_enabled = if opts.keyboard_enhancement {
+        let enabled = enable_keyboard_enhancement_graceful(&mut stdout);
+        if enabled {
+            KEYBOARD_ENHANCEMENT_ACTIVE.store(true, Ordering::Release);
+        }
+        enabled
+    } else {
+        false
+    };
+
+    Ok(EnteredModes {
+        bracketed_paste_enabled,
+        focus_change_enabled,
+        keyboard_enhancement_enabled,
+    })
 }
 
 impl Drop for TerminalGuard {
@@ -375,6 +557,44 @@ impl Drop for TerminalGuard {
             win_console::restore_console_mode(self.orig_conin_mode);
         }
     }
+}
+
+/// Pauses `events` (if provided) around a terminal cell-pixel-size probe, then re-enforces
+/// mouse capture on `guard` (if it was active) and resumes `events` even if `probe` unwinds.
+///
+/// Prevents stdin race conditions with [`EventReader`] when querying `CSI 16 t` or Win32
+/// console dimensions on terminal resize.
+pub fn refresh_cell_px_paused<T, F: FnOnce() -> T>(
+    events: Option<&EventReader>,
+    guard: &TerminalGuard,
+    probe: F,
+) -> T {
+    struct ResumeGuard<'a> {
+        events: Option<&'a EventReader>,
+        guard: &'a TerminalGuard,
+        restore_mouse: bool,
+    }
+    impl Drop for ResumeGuard<'_> {
+        fn drop(&mut self) {
+            if self.restore_mouse {
+                let _ = self.guard.set_mouse_capture(true);
+            }
+            if let Some(reader) = self.events {
+                reader.resume();
+            }
+        }
+    }
+
+    let restore_mouse = guard.mouse_capture_enabled();
+    if let Some(reader) = events {
+        reader.pause();
+    }
+    let _resume = ResumeGuard {
+        events,
+        guard,
+        restore_mouse,
+    };
+    probe()
 }
 
 /// Coalesces rapid multi-line keystroke bursts emitted by Windows ConPTY when bracketed
@@ -396,21 +616,17 @@ impl PasteBurstDetector {
         Self { keys: Vec::new() }
     }
 
-    /// Returns `true` when `key` is a candidate for Windows ConPTY paste-burst coalescing
-    /// (a `Press` event for plain `Enter` or a non-control `Char` without `CONTROL`/`ALT`).
+    /// Returns `true` when `key` is a candidate for Windows ConPTY paste-burst coalescing:
+    /// an actionable (`Press` or `Repeat`) plain `Enter` or any printable character via
+    /// [`printable_text_char`] (preserving Windows European AltGr symbols like `@`, `€`, `{`, `}`).
     #[must_use]
     pub fn is_candidate_key(key: &KeyEvent) -> bool {
-        if key.kind != KeyEventKind::Press {
+        if !is_actionable_key(*key) {
             return false;
         }
         match key.code {
             KeyCode::Enter => key.modifiers == KeyModifiers::NONE,
-            KeyCode::Char(ch) => {
-                !ch.is_control()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            }
+            KeyCode::Char(_) => printable_text_char(*key).is_some(),
             _ => false,
         }
     }
@@ -468,9 +684,11 @@ impl PasteBurstDetector {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
 
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyEventKind;
     use ratatui::widgets::Paragraph;
 
     use super::*;
@@ -686,5 +904,59 @@ mod tests {
                 KeyEventKind::Release,
             )
         ));
+
+        // Repeat keys and Windows European AltGr symbols ARE candidates!
+        let repeat_a =
+            KeyEvent::new_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let altgr_at = KeyEvent::new(
+            KeyCode::Char('@'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        let altgr_euro = KeyEvent::new(
+            KeyCode::Char('€'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert!(PasteBurstDetector::is_candidate_key(&repeat_a));
+        assert!(PasteBurstDetector::is_candidate_key(&altgr_at));
+        assert!(PasteBurstDetector::is_candidate_key(&altgr_euro));
+        // Ctrl+Alt+alphanumeric stays rejected as a shortcut.
+        assert!(!PasteBurstDetector::is_candidate_key(&press(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )));
+
+        let mut altgr_burst = PasteBurstDetector::new();
+        altgr_burst.push(repeat_a);
+        altgr_burst.push(altgr_at);
+        altgr_burst.push(press(KeyCode::Enter, KeyModifiers::NONE));
+        altgr_burst.push(altgr_euro);
+        assert_eq!(altgr_burst.into_paste_or_keys(), Ok("a@\n€".to_string()));
+    }
+
+    #[test]
+    fn register_panic_cleanup_deduplicates_and_runs_hooks() {
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn sample_cleanup() {
+            CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let before = CALL_COUNT.load(Ordering::Relaxed);
+        register_panic_cleanup(sample_cleanup);
+        register_panic_cleanup(sample_cleanup);
+        run_registered_panic_cleanups();
+        assert_eq!(CALL_COUNT.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn focus_change_graceful_and_terminal_options_defaults_work() {
+        let opts = TerminalOptions::default();
+        assert!(opts.mouse);
+        assert_eq!(opts.bracketed_paste, cfg!(not(windows)));
+        assert!(!opts.focus_change);
+        assert!(!opts.keyboard_enhancement);
+
+        let mut wire = Vec::new();
+        assert!(enable_focus_change_graceful(&mut wire).unwrap());
+        assert_eq!(String::from_utf8(wire).unwrap(), "\x1b[?1004h");
     }
 }
