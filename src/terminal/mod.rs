@@ -1,12 +1,15 @@
 //! Panic-safe DEC Mode 2026 synchronized rendering, RAII terminal lifecycle guard,
-//! zero-wakeup OS-blocking terminal event reader, frame pacing / event batching helpers,
-//! and Windows ConPTY paste-burst coalescing.
+//! resilient DSR-safe Ratatui backend adapter, zero-wakeup OS-blocking terminal event
+//! reader, frame pacing / event batching helpers, and Windows ConPTY paste-burst
+//! coalescing.
 
 #[forbid(unsafe_code)]
 mod editor;
 mod event_reader;
 #[forbid(unsafe_code)]
 mod pacer;
+#[forbid(unsafe_code)]
+mod safe_backend;
 #[cfg(windows)]
 mod win_console;
 
@@ -20,6 +23,7 @@ pub use pacer::{
     coalesce_pushed_event, earliest_deadline, event_invalidates_hitmap, next_loop_deadline,
     FramePacer, TermEventBacklog, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
+pub use safe_backend::{open_resilient_terminal, SafeCursorBackend};
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -266,8 +270,23 @@ fn enable_focus_change_graceful<W: Write>(writer: &mut W) -> io::Result<bool> {
     }
 }
 
-fn enable_keyboard_enhancement_graceful<W: Write>(writer: &mut W) -> bool {
-    if !supports_keyboard_enhancement().unwrap_or(false) {
+pub(crate) fn is_dumb_term_value(term: Option<&str>) -> bool {
+    term.is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
+}
+
+pub(crate) fn is_dumb_term() -> bool {
+    is_dumb_term_value(std::env::var("TERM").ok().as_deref())
+}
+
+fn enable_keyboard_enhancement_with<W, F>(writer: &mut W, term: Option<&str>, probe: F) -> bool
+where
+    W: Write,
+    F: FnOnce() -> io::Result<bool>,
+{
+    if is_dumb_term_value(term) {
+        return false;
+    }
+    if !probe().unwrap_or(false) {
         return false;
     }
     execute!(
@@ -278,6 +297,11 @@ fn enable_keyboard_enhancement_graceful<W: Write>(writer: &mut W) -> bool {
         )
     )
     .is_ok()
+}
+
+fn enable_keyboard_enhancement_graceful<W: Write>(writer: &mut W) -> bool {
+    let term = std::env::var("TERM").ok();
+    enable_keyboard_enhancement_with(writer, term.as_deref(), supports_keyboard_enhancement)
 }
 
 /// Configuration options for entering an interactive [`TerminalGuard`] session.
@@ -958,5 +982,45 @@ mod tests {
         let mut wire = Vec::new();
         assert!(enable_focus_change_graceful(&mut wire).unwrap());
         assert_eq!(String::from_utf8(wire).unwrap(), "\x1b[?1004h");
+    }
+
+    #[test]
+    fn keyboard_enhancement_skips_probe_on_dumb_term() {
+        assert!(is_dumb_term_value(Some("dumb")));
+        assert!(is_dumb_term_value(Some(" DUMB ")));
+        assert!(!is_dumb_term_value(Some("xterm-256color")));
+        assert!(!is_dumb_term_value(None));
+
+        let mut wire = Vec::new();
+        let mut probed = false;
+        let enabled = enable_keyboard_enhancement_with(&mut wire, Some("dumb"), || {
+            probed = true;
+            Ok(true)
+        });
+        assert!(!enabled);
+        assert!(
+            !probed,
+            "TERM=dumb must skip supports_keyboard_enhancement()"
+        );
+        assert!(wire.is_empty());
+
+        let mut unsupported_wire = Vec::new();
+        let enabled_unsupported =
+            enable_keyboard_enhancement_with(&mut unsupported_wire, Some("xterm-256color"), || {
+                probed = true;
+                Ok(false)
+            });
+        assert!(!enabled_unsupported);
+        assert!(probed, "non-dumb TERM must invoke capability probe");
+        assert!(unsupported_wire.is_empty());
+
+        #[cfg(unix)]
+        {
+            let mut ok_wire = Vec::new();
+            let enabled_ok =
+                enable_keyboard_enhancement_with(&mut ok_wire, Some("xterm-256color"), || Ok(true));
+            assert!(enabled_ok);
+            assert!(!ok_wire.is_empty());
+        }
     }
 }

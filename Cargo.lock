@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -52,8 +52,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.3.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-tui-mouse?rev=0a8830f39057c39bc6f95cf3cae90ffd8c547ffd#0a8830f39057c39bc6f95cf3cae90ffd8c547ffd"
+version = "0.4.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-tui-mouse?rev=81373ba9bd1b8b0d51fab822424fa923dad6ac4b#81373ba9bd1b8b0d51fab822424fa923dad6ac4b"
 dependencies = [
  "ratatui-core",
  "unicode-width",
