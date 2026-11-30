@@ -9,9 +9,9 @@ Designed to add desktop-grade mouse parity across all 7 apps with **zero extra t
 | Module | Key Types & Functions | Purpose |
 | --- | --- | --- |
 | [`click`](src/click.rs) | `ClickTracker`, `ClickKind` | 450ms / `±1` col multi-click (`Single`, `Double`, `Triple`) with injectable `Instant` |
-| [`selection`](src/selection.rs) | `DragSelectionState`, `extract_selection_text`, `render_selection_highlight`, `encode_osc52`, `encode_osc52_tmux` | Pane-clamped Ratatui `Buffer` drag selection with CJK/emoji wide-glyph handling and self-contained OSC 52 clipboard encoding |
+| [`selection`](src/selection.rs) | `DragSelectionState`, `extract_selection_text`, `render_selection_highlight`, `encode_osc52`, `encode_osc52_tmux`, `encode_osc52_with_tmux`, `encode_osc52_auto` | Pane-clamped Ratatui `Buffer` drag selection with CJK/emoji wide-glyph handling and self-contained TMUX-aware OSC 52 clipboard encoding |
 | [`divider`](src/divider.rs) | `PaneDividerDrag<Id>`, `divider_hit_rect` | Live pane divider drag resize (left- or right-anchored) with generous 1..3-cell hit rects |
-| [`scrollbar`](src/scrollbar.rs) | `ScrollbarGeom`, `ScrollbarAction`, `ScrollbarDrag<Id>`, `ScrollbarStyle`, `render_scrollbar` | Scrollbar thumb geometry, track click page-up/page-down, proportional thumb drag, and minimal buffer rendering |
+| [`scrollbar`](src/scrollbar.rs) | `ScrollbarGeom`, `ScrollbarAction`, `ScrollbarDrag<Id>` (`handle_click`, `handle_action`), `ScrollbarStyle`, `render_scrollbar` | Scrollbar thumb geometry, one-call track click / thumb grab handling, proportional thumb drag, and minimal buffer rendering |
 | [`hitmap`](src/hitmap.rs) | `HitMap<T>` | Generic per-frame screen rectangle hit map with reverse-order (last-painted-wins) precedence |
 | [`hover`](src/hover.rs) | `HoverState`, `VT_ENABLE_MOUSE_SGR`, `VT_ENABLE_MOUSE_ANY`, `VT_DISABLE_MOUSE` | Frame-coalesced pointer hover state, `Alt+M` mouse capture toggle, and VT mouse sequences |
 | [`links`](src/links.rs) | `LinkHitMap` | Per-frame clickable inline URL, wiki-link, and `@mention` hit-testing |

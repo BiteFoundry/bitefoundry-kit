@@ -6,7 +6,8 @@
 //! - [`click`]: 450ms / `±1` col multi-click detection ([`ClickTracker`], [`ClickKind`]).
 //! - [`selection`]: Buffer-based universal drag text selection, highlight overlay, and
 //!   self-contained RFC 4648 OSC 52 clipboard encoding ([`DragSelectionState`],
-//!   [`extract_selection_text`], [`render_selection_highlight`], [`encode_osc52`]).
+//!   [`extract_selection_text`], [`render_selection_highlight`], [`encode_osc52`],
+//!   [`encode_osc52_auto`], [`encode_osc52_with_tmux`]).
 //! - [`divider`]: Pane divider drag resizing and generous grab rects ([`PaneDividerDrag`],
 //!   [`divider_hit_rect`]).
 //! - [`scrollbar`]: Scrollbar thumb geometry, track click classification, thumb dragging, and
@@ -28,8 +29,8 @@
 //! use ratatui_core::style::Style;
 //! use bitefoundry_tui_mouse::{
 //!     ClickKind, ClickTracker, DragSelectionState, HitMap, HoverState, LinkHitMap,
-//!     ScrollbarGeom, ScrollbarStyle, extract_selection_text, render_scrollbar,
-//!     wrapped_click_to_byte_offset,
+//!     ScrollbarDrag, ScrollbarGeom, ScrollbarStyle, encode_osc52_with_tmux,
+//!     extract_selection_text, render_scrollbar, wrapped_click_to_byte_offset,
 //! };
 //!
 //! // 1. Multi-click detection with injectable Instant.
@@ -62,9 +63,12 @@
 //! links.add_span(2, 1, 10, "https://bitefoundry.dev");
 //! assert_eq!(links.hovered_url(hover.pos), Some("https://bitefoundry.dev"));
 //!
-//! // 4. Minimal scrollbar rendering and CJK click-to-cursor placement.
+//! // 4. Minimal scrollbar rendering, one-call scrollbar click handling, and CJK click-to-cursor.
 //! let geom = ScrollbarGeom::new(Rect::new(19, 0, 1, 2), 10, 2, 0);
 //! render_scrollbar(&mut buf, geom, Style::default(), Style::default(), ScrollbarStyle::BareHairline);
+//! let mut sdrag = ScrollbarDrag::new();
+//! assert_eq!(sdrag.handle_click(0_u8, geom, 1), Some(geom.page_step()));
+//! assert!(encode_osc52_with_tmux("안녕", true).starts_with("\x1bPtmux;"));
 //! assert_eq!(wrapped_click_to_byte_offset("한글a", 3, 0, 1, 0), 3);
 //! ```
 
@@ -95,6 +99,7 @@ pub use scrollbar::{
     render_scrollbar, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
 };
 pub use selection::{
-    encode_osc52, encode_osc52_tmux, extract_selection_text, normalize_range,
-    render_selection_highlight, DragSelectionState, DRAG_ACTIVATION_THRESHOLD,
+    encode_osc52, encode_osc52_auto, encode_osc52_tmux, encode_osc52_with_tmux,
+    extract_selection_text, normalize_range, render_selection_highlight, DragSelectionState,
+    DRAG_ACTIVATION_THRESHOLD,
 };

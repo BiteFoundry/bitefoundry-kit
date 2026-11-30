@@ -258,6 +258,25 @@ pub fn encode_osc52_tmux(text: &str) -> String {
     out
 }
 
+/// Encodes `text` as an OSC 52 clipboard sequence, wrapping in tmux DCS passthrough
+/// when `in_tmux` is `true` and emitting a plain OSC 52 sequence when `false`.
+#[must_use]
+pub fn encode_osc52_with_tmux(text: &str, in_tmux: bool) -> String {
+    if in_tmux {
+        encode_osc52_tmux(text)
+    } else {
+        encode_osc52(text)
+    }
+}
+
+/// Encodes `text` as an OSC 52 clipboard sequence, automatically wrapping in tmux DCS
+/// passthrough when running inside tmux (non-empty `TMUX` environment variable).
+#[must_use]
+pub fn encode_osc52_auto(text: &str) -> String {
+    let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+    encode_osc52_with_tmux(text, in_tmux)
+}
+
 fn is_wide_continuation(buf: &Buffer, col: u16, row: u16) -> bool {
     let cur = buf[(col, row)].symbol();
     if cur != " " && !cur.is_empty() {
@@ -393,6 +412,39 @@ mod tests {
         assert_eq!(
             encode_osc52_tmux("Hello"),
             "\x1bPtmux;\x1b\x1b]52;c;SGVsbG8=\x07\x1b\\"
+        );
+    }
+
+    #[test]
+    fn encode_osc52_with_tmux_and_auto_utf8_cjk() {
+        let samples = ["", "Hello, world!", "한글", "한글 日本語 中文 🚀"];
+        for text in samples {
+            let plain = encode_osc52_with_tmux(text, false);
+            assert_eq!(plain, encode_osc52(text));
+            assert!(plain.starts_with("\x1b]52;c;"));
+            assert!(plain.ends_with('\x07'));
+
+            let tmux = encode_osc52_with_tmux(text, true);
+            assert_eq!(tmux, encode_osc52_tmux(text));
+            assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+            assert!(tmux.ends_with("\x07\x1b\\"));
+        }
+
+        // Verify exact UTF-8/CJK base64 payload in both plain and tmux modes.
+        assert_eq!(
+            encode_osc52_with_tmux("한글", false),
+            "\x1b]52;c;7ZWc6riA\x07"
+        );
+        assert_eq!(
+            encode_osc52_with_tmux("한글", true),
+            "\x1bPtmux;\x1b\x1b]52;c;7ZWc6riA\x07\x1b\\"
+        );
+
+        // encode_osc52_auto matches the current process's TMUX environment setting.
+        let in_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+        assert_eq!(
+            encode_osc52_auto("한글 🚀"),
+            encode_osc52_with_tmux("한글 🚀", in_tmux)
         );
     }
 }

@@ -212,6 +212,56 @@ impl<Id> ScrollbarDrag<Id> {
         });
     }
 
+    /// Applies a classified [`ScrollbarAction`] for scrollbar `id`.
+    ///
+    /// - [`ScrollbarAction::ThumbGrab`]: starts an active thumb drag and returns `None`.
+    /// - [`ScrollbarAction::PageUp`]: cancels any active drag and returns
+    ///   `Some(geom.scroll_offset.saturating_sub(page_step))`.
+    /// - [`ScrollbarAction::PageDown`]: cancels any active drag and returns
+    ///   `Some(geom.scroll_offset.saturating_add(page_step).min(geom.max_scroll()))`.
+    /// - [`ScrollbarAction::JumpTo`]: cancels any active drag and returns
+    ///   `Some(offset.min(geom.max_scroll()))`.
+    #[must_use]
+    pub fn handle_action(
+        &mut self,
+        id: Id,
+        geom: ScrollbarGeom,
+        action: ScrollbarAction,
+        page_step: usize,
+    ) -> Option<usize> {
+        match action {
+            ScrollbarAction::ThumbGrab { grab_offset } => {
+                self.start(id, geom, grab_offset);
+                None
+            }
+            ScrollbarAction::PageUp => {
+                self.cancel();
+                Some(geom.scroll_offset.saturating_sub(page_step))
+            }
+            ScrollbarAction::PageDown => {
+                self.cancel();
+                Some(
+                    geom.scroll_offset
+                        .saturating_add(page_step)
+                        .min(geom.max_scroll()),
+                )
+            }
+            ScrollbarAction::JumpTo(offset) => {
+                self.cancel();
+                Some(offset.min(geom.max_scroll()))
+            }
+        }
+    }
+
+    /// Classifies a click at `click_row` on scrollbar `id` and either starts a thumb drag
+    /// (returning `None`) or returns the new clamped scroll offset (`Some(offset)`).
+    ///
+    /// Equivalent to `self.handle_action(id, geom, geom.click_action(click_row), geom.page_step())`.
+    #[must_use]
+    pub fn handle_click(&mut self, id: Id, geom: ScrollbarGeom, click_row: u16) -> Option<usize> {
+        self.handle_action(id, geom, geom.click_action(click_row), geom.page_step())
+    }
+
     /// Maps `drag_row` to the corresponding clamped scroll offset in `0..=max_scroll()`.
     #[must_use]
     pub fn update(&self, drag_row: u16) -> Option<usize> {
@@ -463,5 +513,100 @@ mod tests {
         assert_eq!(buf[(4, 2)].symbol(), "┃");
         assert_eq!(buf[(4, 3)].symbol(), "┃");
         assert_eq!(buf[(4, 4)].symbol(), "│");
+    }
+
+    #[test]
+    fn handle_click_thumb_grab_page_up_page_down_and_clamping() {
+        // Track rows 2..22 (height 20), 100 items, viewport 20 -> max_scroll = 80, page_step = 19, thumb_len = 4.
+        let track = Rect::new(79, 2, 1, 20);
+        let mid_geom = ScrollbarGeom::new(track, 100, 20, 40);
+        assert_eq!(mid_geom.thumb_top, 10);
+        assert_eq!(mid_geom.thumb_len, 4);
+        assert_eq!(mid_geom.page_step(), 19);
+
+        let mut drag = ScrollbarDrag::<u8>::new();
+
+        // 1. ThumbGrab starts active drag and returns None; drag.update respects grab_offset.
+        assert_eq!(drag.handle_click(7, mid_geom, 12), None);
+        assert!(drag.is_dragging());
+        assert_eq!(drag.active_id(), Some(7));
+        // grab_offset = 2: dragging to row 12 stays at offset 40; dragging to row 4 hits top (0).
+        assert_eq!(drag.update(12), Some(40));
+        assert_eq!(drag.update(4), Some(0));
+
+        // 2. PageUp cancels any prior drag and returns scroll_offset - page_step.
+        assert_eq!(drag.handle_click(7, mid_geom, 5), Some(21));
+        assert!(!drag.is_dragging());
+        assert_eq!(drag.active_id(), None);
+
+        // 3. PageDown returns scroll_offset + page_step.
+        assert_eq!(drag.handle_click(7, mid_geom, 18), Some(59));
+        assert!(!drag.is_dragging());
+
+        // 4. PageUp near top clamps at 0 (no underflow).
+        let near_top = ScrollbarGeom::new(track, 100, 20, 10);
+        assert!(near_top.thumb_top > track.y);
+        assert_eq!(drag.handle_click(7, near_top, track.y), Some(0));
+        assert!(!drag.is_dragging());
+
+        // 5. PageDown near bottom clamps at max_scroll (80).
+        let near_bottom = ScrollbarGeom::new(track, 100, 20, 72);
+        assert!(near_bottom.thumb_top + near_bottom.thumb_len < track.bottom());
+        assert_eq!(
+            drag.handle_click(7, near_bottom, track.bottom() - 1),
+            Some(80)
+        );
+        assert!(!drag.is_dragging());
+
+        // 6. Non-scrollable track classifies as JumpTo(0) and returns Some(0) without dragging.
+        let non_scrollable = ScrollbarGeom::new(track, 15, 20, 0);
+        assert_eq!(drag.handle_click(7, non_scrollable, 10), Some(0));
+        assert!(!drag.is_dragging());
+    }
+
+    #[test]
+    fn handle_action_jump_to_and_custom_page_step_clamping() {
+        let track = Rect::new(79, 2, 1, 20);
+        let geom = ScrollbarGeom::new(track, 100, 20, 40);
+        let mut drag = ScrollbarDrag::<u8>::new();
+
+        // Start a drag first to confirm JumpTo cancels it.
+        assert_eq!(drag.handle_click(1, geom, geom.thumb_top), None);
+        assert!(drag.is_dragging());
+
+        // In-range JumpTo returns exact offset and clears active drag.
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::JumpTo(25), 10),
+            Some(25)
+        );
+        assert!(!drag.is_dragging());
+
+        // Out-of-range JumpTo clamps to max_scroll (80).
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::JumpTo(999), 10),
+            Some(80)
+        );
+
+        // Custom page_step works and saturates/clamps cleanly at endpoints.
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::PageUp, 5),
+            Some(35)
+        );
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::PageUp, usize::MAX),
+            Some(0)
+        );
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::PageDown, 5),
+            Some(45)
+        );
+        assert_eq!(
+            drag.handle_action(1, geom, ScrollbarAction::PageDown, usize::MAX),
+            Some(80)
+        );
+
+        // Composing geom.jump_action(row) directly with handle_action.
+        let jumped = drag.handle_action(1, geom, geom.jump_action(track.y + 10), geom.page_step());
+        assert!(matches!(jumped, Some(off) if off > 0 && off < geom.max_scroll()));
     }
 }
