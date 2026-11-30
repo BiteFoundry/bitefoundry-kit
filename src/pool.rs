@@ -1,0 +1,347 @@
+//! Bounded WAL reader pool paired with a serialized writer connection and RAII guards.
+
+use std::{
+    fs,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use anyhow::{anyhow, Context, Result};
+use rusqlite::{Connection, OpenFlags};
+
+use crate::pragma::{apply_reader_pragmas, apply_writer_pragmas};
+
+/// Default maximum number of idle read-only WAL connections retained by [`SqlitePool`].
+pub const DEFAULT_READER_POOL_SIZE: usize = 4;
+
+const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_CACHE_SIZE_KIB: i32 = -8_000;
+const DEFAULT_MMAP_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_STMT_CACHE_CAPACITY: usize = 64;
+
+/// Configuration knobs for [`SqlitePool`] and connection PRAGMA tuning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlitePoolConfig {
+    /// Maximum number of idle read-only WAL connections retained in the reader pool.
+    /// Set to `0` to route reads through the shared writer connection.
+    pub reader_pool_size: usize,
+    /// `PRAGMA busy_timeout` in milliseconds.
+    pub busy_timeout_ms: u64,
+    /// `PRAGMA cache_size` value (negative values specify KiB, e.g. `-8000` ≈ 8 MiB).
+    pub cache_size_kib: i32,
+    /// `PRAGMA mmap_size` in bytes.
+    pub mmap_size_bytes: u64,
+    /// `PRAGMA journal_size_limit` in bytes for WAL truncation.
+    pub journal_size_limit_bytes: u64,
+    /// Prepared-statement LRU cache capacity per connection.
+    pub stmt_cache_capacity: usize,
+}
+
+impl Default for SqlitePoolConfig {
+    fn default() -> Self {
+        Self {
+            reader_pool_size: DEFAULT_READER_POOL_SIZE,
+            busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
+            cache_size_kib: DEFAULT_CACHE_SIZE_KIB,
+            mmap_size_bytes: DEFAULT_MMAP_SIZE_BYTES,
+            journal_size_limit_bytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+            stmt_cache_capacity: DEFAULT_STMT_CACHE_CAPACITY,
+        }
+    }
+}
+
+/// Internal backing strategy for [`ReadConnGuard`].
+enum ReadConnInner<'a> {
+    /// Dedicated read-only connection checked out from the WAL reader pool.
+    Pooled {
+        conn: Option<Connection>,
+        pool: &'a Arc<Mutex<Vec<Connection>>>,
+        max_size: usize,
+    },
+    /// Fallback guard locking the writer connection (used for `:memory:` or `reader_pool_size == 0`).
+    SharedWriter(MutexGuard<'a, Connection>),
+}
+
+/// RAII read-only connection guard returned by [`SqlitePool::read_conn`].
+///
+/// Dereferences to [`rusqlite::Connection`]. When dropped, a pooled reader connection is
+/// returned to the pool up to `reader_pool_size` (excess connections are closed cleanly).
+pub struct ReadConnGuard<'a> {
+    inner: ReadConnInner<'a>,
+}
+
+impl ReadConnGuard<'_> {
+    /// Returns `true` when backed by a pooled read-only connection, or `false` when
+    /// falling back to the shared writer connection (e.g. for `:memory:` databases).
+    pub fn is_pooled(&self) -> bool {
+        matches!(self.inner, ReadConnInner::Pooled { .. })
+    }
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            ReadConnInner::Pooled { conn, .. } => conn
+                .as_ref()
+                .expect("pooled reader connection available until Drop"),
+            ReadConnInner::SharedWriter(guard) => guard,
+        }
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        if let ReadConnInner::Pooled {
+            conn,
+            pool,
+            max_size,
+        } = &mut self.inner
+        {
+            if let Some(c) = conn.take() {
+                if let Ok(mut guard) = pool.lock() {
+                    if guard.len() < *max_size {
+                        guard.push(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lightweight, cloneable SQLite WAL connection pool with a single serialized writer and a
+/// bounded pool of concurrent read-only WAL readers.
+#[derive(Clone)]
+pub struct SqlitePool {
+    path: PathBuf,
+    writer: Arc<Mutex<Connection>>,
+    readers: Option<Arc<Mutex<Vec<Connection>>>>,
+    config: SqlitePoolConfig,
+    in_memory: bool,
+    readonly: bool,
+}
+
+impl std::fmt::Debug for SqlitePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlitePool")
+            .field("path", &self.path)
+            .field("in_memory", &self.in_memory)
+            .field("readonly", &self.readonly)
+            .field("reader_pool_size", &self.config.reader_pool_size)
+            .finish()
+    }
+}
+
+impl SqlitePool {
+    /// Opens (or creates) a WAL-mode SQLite database at `path` using [`SqlitePoolConfig::default`].
+    ///
+    /// Creates missing parent directories automatically.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(path, SqlitePoolConfig::default())
+    }
+
+    /// Opens (or creates) a WAL-mode SQLite database at `path` with custom [`SqlitePoolConfig`].
+    ///
+    /// Creates missing parent directories automatically.
+    pub fn open_with_config(path: impl AsRef<Path>, cfg: SqlitePoolConfig) -> Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create SQLite directory: {}", parent.display())
+                })?;
+            }
+        }
+
+        let conn = Connection::open(path)
+            .with_context(|| format!("Failed to open SQLite database: {}", path.display()))?;
+        apply_writer_pragmas(&conn, &cfg).with_context(|| {
+            format!("Failed to apply SQLite writer PRAGMAs: {}", path.display())
+        })?;
+
+        let readers = if cfg.reader_pool_size > 0 {
+            Some(Arc::new(Mutex::new(Vec::with_capacity(
+                cfg.reader_pool_size,
+            ))))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Arc::new(Mutex::new(conn)),
+            readers,
+            config: cfg,
+            in_memory: false,
+            readonly: false,
+        })
+    }
+
+    /// Opens an isolated in-memory SQLite database using [`SqlitePoolConfig::default`].
+    ///
+    /// [`Self::read_conn`] transparently falls back to the shared writer connection so
+    /// production and test code share the exact same call sites.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::open_in_memory_with_config(SqlitePoolConfig::default())
+    }
+
+    /// Opens an isolated in-memory SQLite database with custom [`SqlitePoolConfig`].
+    pub fn open_in_memory_with_config(cfg: SqlitePoolConfig) -> Result<Self> {
+        let conn = Connection::open_in_memory().context("Failed to open in-memory SQLite")?;
+        apply_writer_pragmas(&conn, &cfg)
+            .context("Failed to apply SQLite PRAGMAs to in-memory database")?;
+        Ok(Self {
+            path: PathBuf::from(":memory:"),
+            writer: Arc::new(Mutex::new(conn)),
+            readers: None,
+            config: cfg,
+            in_memory: true,
+            readonly: false,
+        })
+    }
+
+    /// Opens an existing SQLite database in read-only mode without creating a new file.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_readonly_with_config(path, SqlitePoolConfig::default())
+    }
+
+    /// Opens an existing SQLite database in read-only mode with custom [`SqlitePoolConfig`].
+    pub fn open_readonly_with_config(
+        path: impl AsRef<Path>,
+        cfg: SqlitePoolConfig,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        let conn = open_reader_connection(path, &cfg)?;
+        let readers = if cfg.reader_pool_size > 0 {
+            Some(Arc::new(Mutex::new(Vec::with_capacity(
+                cfg.reader_pool_size,
+            ))))
+        } else {
+            None
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            writer: Arc::new(Mutex::new(conn)),
+            readers,
+            config: cfg,
+            in_memory: false,
+            readonly: true,
+        })
+    }
+
+    /// Path of the underlying database file (or `":memory:"` for in-memory pools).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Active [`SqlitePoolConfig`] for this pool.
+    pub fn config(&self) -> &SqlitePoolConfig {
+        &self.config
+    }
+
+    /// Returns `true` if this pool wraps an in-memory database.
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
+    /// Returns `true` if this pool was opened via [`Self::open_readonly`].
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// Number of idle read-only connections currently cached in the reader pool.
+    pub fn idle_reader_count(&self) -> usize {
+        self.readers
+            .as_ref()
+            .and_then(|pool| pool.lock().ok().map(|g| g.len()))
+            .unwrap_or(0)
+    }
+
+    /// Shared handle to the serialized writer connection mutex.
+    pub fn writer(&self) -> &Arc<Mutex<Connection>> {
+        &self.writer
+    }
+
+    /// Acquires exclusive access to the writer connection.
+    ///
+    /// Recovers the inner connection if the mutex was previously poisoned so callers can
+    /// inspect or roll back state cleanly without panicking.
+    pub fn write_conn(&self) -> MutexGuard<'_, Connection> {
+        self.writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Acquires a read-only connection guard.
+    ///
+    /// For file-backed pools with `reader_pool_size > 0`, pops an idle reader from the pool
+    /// or lazily opens a new `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX` connection.
+    /// For in-memory pools (or `reader_pool_size == 0`), locks the shared writer connection.
+    pub fn read_conn(&self) -> Result<ReadConnGuard<'_>> {
+        if let Some(pool) = &self.readers {
+            let existing = {
+                let mut guard = pool.lock().map_err(|_| {
+                    anyhow!("Failed to acquire SQLite reader pool lock (poisoned mutex)")
+                })?;
+                guard.pop()
+            };
+            let conn = match existing {
+                Some(c) => c,
+                None => open_reader_connection(&self.path, &self.config)?,
+            };
+            Ok(ReadConnGuard {
+                inner: ReadConnInner::Pooled {
+                    conn: Some(conn),
+                    pool,
+                    max_size: self.config.reader_pool_size,
+                },
+            })
+        } else {
+            let guard = self.writer.lock().map_err(|_| {
+                anyhow!("Failed to acquire SQLite connection lock (poisoned mutex)")
+            })?;
+            Ok(ReadConnGuard {
+                inner: ReadConnInner::SharedWriter(guard),
+            })
+        }
+    }
+
+    /// Runs `PRAGMA optimize` (on read-write pools) and `PRAGMA shrink_memory` on the writer
+    /// and every idle reader connection to release unused page-cache memory back to the OS.
+    pub fn shrink_memory(&self) -> Result<()> {
+        {
+            let conn = self.writer.lock().map_err(|_| {
+                anyhow!("Failed to acquire SQLite connection lock (poisoned mutex)")
+            })?;
+            if !self.readonly {
+                conn.execute_batch("PRAGMA optimize;")
+                    .context("Failed to run PRAGMA optimize")?;
+            }
+            conn.execute_batch("PRAGMA shrink_memory;")
+                .context("Failed to run PRAGMA shrink_memory on writer")?;
+        }
+        if let Some(pool) = &self.readers {
+            let guard = pool.lock().map_err(|_| {
+                anyhow!("Failed to acquire SQLite reader pool lock (poisoned mutex)")
+            })?;
+            for reader in guard.iter() {
+                reader
+                    .execute_batch("PRAGMA shrink_memory;")
+                    .context("Failed to run PRAGMA shrink_memory on reader")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn open_reader_connection(path: &Path, cfg: &SqlitePoolConfig) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)
+        .with_context(|| format!("Failed to open SQLite reader: {}", path.display()))?;
+    apply_reader_pragmas(&conn, cfg)
+        .with_context(|| format!("Failed to apply SQLite reader PRAGMAs: {}", path.display()))?;
+    Ok(conn)
+}
