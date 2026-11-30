@@ -26,6 +26,7 @@
 //! let preview = picker.move_down().unwrap();
 //! assert_eq!(preview.id, "obsidian-dark");
 //! assert_eq!(picker.original_id(), Some("midnight-dark"));
+//! assert_eq!(picker.original_theme_id(), "midnight-dark");
 //! ```
 
 #![forbid(unsafe_code)]
@@ -60,7 +61,7 @@ pub use osc11::{
 };
 pub use picker::{
     clear_cjk_safe_area, draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout,
-    ThemePickerState,
+    ThemePickerOutcome, ThemePickerState,
 };
 pub use styles::{SemanticStyles, StatusTone};
 pub use tokens::{BrandAccent, ThemeTokens};
