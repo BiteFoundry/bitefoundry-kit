@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
