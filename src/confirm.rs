@@ -123,20 +123,41 @@ impl ConfirmSpec {
     }
 }
 
+/// Rendered hit-test geometry for a confirmation modal and its footer action buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConfirmModalLayout {
+    pub modal: Rect,
+    pub ok_button: Rect,
+    pub cancel_button: Rect,
+}
+
 /// Renders a centered, CJK-safe confirmation modal with rounded hairline borders, wrapped
 /// summary copy, structured `blast_radius` key-value table, and friction-specific footer hint.
 ///
 /// Returns the rendered modal [`Rect`] (or [`Rect::ZERO`] if `area` is smaller than `4x3`)
-/// so callers can register mouse hit regions if desired.
+/// so callers can register mouse hit regions if desired. Call
+/// [`render_confirm_modal_with_layout`] when you also need exact footer button rects.
 pub fn render_confirm_modal(
     buf: &mut Buffer,
     area: Rect,
     spec: &ConfirmSpec,
     semantic: &SemanticStyles,
 ) -> Rect {
+    render_confirm_modal_with_layout(buf, area, spec, semantic).modal
+}
+
+/// Renders a centered, CJK-safe confirmation modal and returns [`ConfirmModalLayout`]
+/// containing the outer modal rect plus exact clickable `ok_button` and `cancel_button` rects
+/// (all [`Rect::ZERO`] if `area` is smaller than `4x3`).
+pub fn render_confirm_modal_with_layout(
+    buf: &mut Buffer,
+    area: Rect,
+    spec: &ConfirmSpec,
+    semantic: &SemanticStyles,
+) -> ConfirmModalLayout {
     let area = area.intersection(buf.area);
     if area.width < 4 || area.height < 3 {
-        return Rect::ZERO;
+        return ConfirmModalLayout::default();
     }
 
     let (confirm_key, footer_plain) = match spec.friction {
@@ -192,7 +213,7 @@ pub fn render_confirm_modal(
 
     let rect = centered_modal_rect(area, desired_w, desired_h);
     if rect.width < 4 || rect.height < 3 {
-        return Rect::ZERO;
+        return ConfirmModalLayout::default();
     }
 
     clear_box_area(buf, rect);
@@ -317,7 +338,11 @@ pub fn render_confirm_modal(
     let content_x = x0.saturating_add(2);
     let content_w = usize::from(rect.width.saturating_sub(4));
     if content_w == 0 || rect.height <= 2 {
-        return rect;
+        return ConfirmModalLayout {
+            modal: rect,
+            ok_button: Rect::ZERO,
+            cancel_button: Rect::ZERO,
+        };
     }
 
     let footer_y = y1.saturating_sub(1);
@@ -383,10 +408,13 @@ pub fn render_confirm_modal(
         }
     }
 
-    // Footer hint line
+    // Footer hint line + clickable button hit-test rects
+    let mut ok_button = Rect::ZERO;
+    let mut cancel_button = Rect::ZERO;
     if footer_y > y0 && footer_y < y1 {
         if content_w >= footer_w {
             let mut fx = content_x;
+            let ok_start = fx;
             let ck_w = u16::try_from(UnicodeWidthStr::width(confirm_key)).unwrap_or(0);
             buf.set_stringn(
                 fx,
@@ -397,11 +425,24 @@ pub fn render_confirm_modal(
             );
             fx = fx.saturating_add(ck_w);
 
-            let mid = " Confirm   ";
-            let mid_w = u16::try_from(UnicodeWidthStr::width(mid)).unwrap_or(0);
-            buf.set_stringn(fx, footer_y, mid, usize::from(mid_w), body_style);
-            fx = fx.saturating_add(mid_w);
+            let confirm_lbl = " Confirm";
+            let confirm_lbl_w = u16::try_from(UnicodeWidthStr::width(confirm_lbl)).unwrap_or(0);
+            buf.set_stringn(
+                fx,
+                footer_y,
+                confirm_lbl,
+                usize::from(confirm_lbl_w),
+                body_style,
+            );
+            fx = fx.saturating_add(confirm_lbl_w);
+            ok_button = Rect::new(ok_start, footer_y, fx.saturating_sub(ok_start), 1);
 
+            let gap = "   ";
+            let gap_w = u16::try_from(UnicodeWidthStr::width(gap)).unwrap_or(0);
+            buf.set_stringn(fx, footer_y, gap, usize::from(gap_w), body_style);
+            fx = fx.saturating_add(gap_w);
+
+            let cancel_start = fx;
             let esc = "[Esc/n]";
             let esc_w = u16::try_from(UnicodeWidthStr::width(esc)).unwrap_or(0);
             buf.set_stringn(fx, footer_y, esc, usize::from(esc_w), cancel_key_style);
@@ -410,13 +451,19 @@ pub fn render_confirm_modal(
             let tail = " Cancel";
             let tail_w = u16::try_from(UnicodeWidthStr::width(tail)).unwrap_or(0);
             buf.set_stringn(fx, footer_y, tail, usize::from(tail_w), label_style);
+            fx = fx.saturating_add(tail_w);
+            cancel_button = Rect::new(cancel_start, footer_y, fx.saturating_sub(cancel_start), 1);
         } else {
             let clipped = truncate_width(footer_plain, content_w);
             buf.set_stringn(content_x, footer_y, &clipped, content_w, confirm_key_style);
         }
     }
 
-    rect
+    ConfirmModalLayout {
+        modal: rect,
+        ok_button,
+        cancel_button,
+    }
 }
 
 #[cfg(test)]
@@ -633,5 +680,39 @@ mod tests {
             let mut tiny = Buffer::empty(tiny_area);
             let _ = render_confirm_modal(&mut tiny, tiny_area, &spec, &nc);
         }
+    }
+
+    #[test]
+    fn render_confirm_modal_with_layout_returns_exact_button_rects() {
+        let semantic = SemanticStyles::new(editorial_light());
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let spec = ConfirmSpec::destructive("Delete", "Permanently delete?")
+            .with_blast_radius("Item", "report.pdf");
+
+        let layout = render_confirm_modal_with_layout(&mut buf, area, &spec, &semantic);
+        assert!(!layout.modal.is_empty());
+        assert_eq!(layout.ok_button.height, 1);
+        assert_eq!(layout.cancel_button.height, 1);
+        assert_eq!(layout.ok_button.y, layout.cancel_button.y);
+        assert!(layout.ok_button.right() < layout.cancel_button.left());
+        assert!(layout.modal.union(layout.ok_button) == layout.modal);
+        assert!(layout.modal.union(layout.cancel_button) == layout.modal);
+
+        let ok_str: String = (layout.ok_button.left()..layout.ok_button.right())
+            .map(|x| buf[(x, layout.ok_button.y)].symbol())
+            .collect();
+        let cancel_str: String = (layout.cancel_button.left()..layout.cancel_button.right())
+            .map(|x| buf[(x, layout.cancel_button.y)].symbol())
+            .collect();
+        assert_eq!(ok_str, "[Shift+Y] Confirm");
+        assert_eq!(cancel_str, "[Esc/n] Cancel");
+
+        // Zero-sized area yields all-zero layout.
+        let mut tiny = Buffer::empty(Rect::new(0, 0, 2, 2));
+        assert_eq!(
+            render_confirm_modal_with_layout(&mut tiny, Rect::new(0, 0, 2, 2), &spec, &semantic),
+            ConfirmModalLayout::default()
+        );
     }
 }

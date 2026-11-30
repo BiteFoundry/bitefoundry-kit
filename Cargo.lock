@@ -25,9 +25,10 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.4.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-theme?rev=6f5fdf49425cf64dcb73d7933ab1427428c6c827#6f5fdf49425cf64dcb73d7933ab1427428c6c827"
+version = "0.5.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-theme?rev=c5a7f5d9cfe15a2b18516af13eb2d63040be41a0#c5a7f5d9cfe15a2b18516af13eb2d63040be41a0"
 dependencies = [
+ "crossterm",
  "dirs",
  "ratatui-core",
  "ratatui-widgets",
@@ -39,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -51,8 +52,8 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.2.0"
-source = "git+https://github.com/BiteFoundry/bitefoundry-tui-mouse?rev=a33e362d5a7493818e39432fa5b0aabe18b3ffd1#a33e362d5a7493818e39432fa5b0aabe18b3ffd1"
+version = "0.3.0"
+source = "git+https://github.com/BiteFoundry/bitefoundry-tui-mouse?rev=0a8830f39057c39bc6f95cf3cae90ffd8c547ffd#0a8830f39057c39bc6f95cf3cae90ffd8c547ffd"
 dependencies = [
  "ratatui-core",
  "unicode-width",

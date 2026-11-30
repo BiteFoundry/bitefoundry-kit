@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::guard::clear_box_area;
+use crate::guard::{centered_modal_rect, clear_box_area};
 use crate::text::truncate_width;
 
 /// Default auto-dismiss timeout for pending leader chords (`which-key` popup).
@@ -467,6 +467,230 @@ pub fn render_which_key_for_leader<Id: Copy + Eq + 'static, Scope: Copy + Eq + '
     }
 }
 
+/// Configuration for rendering a grouped `? Help` modal from an [`ActionRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpModalConfig<'a> {
+    pub title: &'a str,
+    pub scroll: usize,
+    pub two_column: bool,
+}
+
+impl Default for HelpModalConfig<'_> {
+    fn default() -> Self {
+        Self {
+            title: "Keyboard Shortcuts",
+            scroll: 0,
+            two_column: true,
+        }
+    }
+}
+
+enum HelpRow {
+    Blank,
+    Group(&'static str),
+    Action { key: String, label: &'static str },
+}
+
+fn build_help_rows<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
+    groups: &[(&'static str, Vec<&'static ActionDescriptor<Id, Scope>>)],
+) -> Vec<HelpRow> {
+    let mut rows = Vec::new();
+    for (g_idx, (title, actions)) in groups.iter().enumerate() {
+        if g_idx > 0 {
+            rows.push(HelpRow::Blank);
+        }
+        rows.push(HelpRow::Group(title));
+        for action in actions {
+            if action.keys.is_empty() {
+                continue;
+            }
+            rows.push(HelpRow::Action {
+                key: action.keys.join(" "),
+                label: action.label,
+            });
+        }
+    }
+    rows
+}
+
+/// Renders a centered, CJK-safe grouped `? Help` keyboard-shortcuts modal directly from
+/// [`ActionRegistry::help_groups`].
+///
+/// Clears its footprint via [`clear_box_area`], supports single- or two-column layouts and
+/// vertical scrolling (`cfg.scroll`), and returns the rendered modal [`Rect`] (or [`Rect::ZERO`]
+/// if `area` is smaller than `4x3`).
+pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
+    buf: &mut Buffer,
+    area: Rect,
+    registry: &ActionRegistry<Id, Scope>,
+    cfg: &HelpModalConfig<'_>,
+    semantic: &SemanticStyles,
+) -> Rect {
+    let area = area.intersection(buf.area);
+    if area.width < 4 || area.height < 3 {
+        return Rect::ZERO;
+    }
+
+    let groups = registry.help_groups();
+    let use_two_cols = cfg.two_column && groups.len() > 1 && area.width >= 60;
+    let columns: Vec<Vec<HelpRow>> = if use_two_cols {
+        let mid = groups.len().div_ceil(2);
+        vec![
+            build_help_rows(&groups[..mid]),
+            build_help_rows(&groups[mid..]),
+        ]
+    } else {
+        vec![build_help_rows(&groups)]
+    };
+
+    let max_col_rows = columns.iter().map(Vec::len).max().unwrap_or(1);
+    let desired_w: u16 = if use_two_cols { 92 } else { 60 };
+    // Top border (1) + content rows + footer (1) + bottom border (1) + top pad (1)
+    let desired_h = u16::try_from(max_col_rows.saturating_add(4))
+        .unwrap_or(u16::MAX)
+        .min(26);
+    let rect = centered_modal_rect(area, desired_w, desired_h);
+    if rect.width < 4 || rect.height < 3 {
+        return Rect::ZERO;
+    }
+
+    clear_box_area(buf, rect);
+
+    let t = semantic.tokens();
+    let surface_bg = if t.no_color {
+        Color::Reset
+    } else if t.bg_elevated != Color::Reset {
+        t.bg_elevated
+    } else {
+        t.bg_canvas
+    };
+    let surface_style = if t.no_color {
+        Style::default()
+    } else {
+        Style::default().bg(surface_bg).fg(t.fg_primary)
+    };
+    for py in rect.y..rect.bottom() {
+        for px in rect.x..rect.right() {
+            buf[(px, py)].set_symbol(" ").set_style(surface_style);
+        }
+    }
+
+    let border_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(t.border_focus).bg(surface_bg)
+    };
+    let title_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(t.accent)
+            .bg(surface_bg)
+            .add_modifier(Modifier::BOLD)
+    };
+    let group_style = title_style;
+    let keycap_style = semantic.keycap_style().bg(surface_bg);
+    let muted_style = if t.no_color {
+        Style::default()
+    } else {
+        Style::default().fg(t.fg_muted).bg(surface_bg)
+    };
+
+    let x0 = rect.x;
+    let y0 = rect.y;
+    let x1 = rect.right() - 1;
+    let y1 = rect.bottom() - 1;
+
+    buf[(x0, y0)].set_symbol("╭").set_style(border_style);
+    buf[(x1, y0)].set_symbol("╮").set_style(border_style);
+    buf[(x0, y1)].set_symbol("╰").set_style(border_style);
+    buf[(x1, y1)].set_symbol("╯").set_style(border_style);
+    for px in (x0 + 1)..x1 {
+        buf[(px, y0)].set_symbol("─").set_style(border_style);
+        buf[(px, y1)].set_symbol("─").set_style(border_style);
+    }
+    for py in (y0 + 1)..y1 {
+        buf[(x0, py)].set_symbol("│").set_style(border_style);
+        buf[(x1, py)].set_style(border_style).set_symbol("│");
+    }
+
+    let max_title_w = usize::from(rect.width.saturating_sub(6));
+    if max_title_w > 0 && !cfg.title.is_empty() {
+        let clipped = truncate_width(cfg.title, max_title_w);
+        let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+        let tx = x0.saturating_add(2);
+        buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
+        buf.set_stringn(
+            tx.saturating_add(1),
+            y0,
+            &clipped,
+            usize::from(tw),
+            title_style,
+        );
+        let after = tx.saturating_add(1).saturating_add(tw);
+        if after < x1 {
+            buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+        }
+    }
+
+    let content_x = x0.saturating_add(2);
+    let content_w = usize::from(rect.width.saturating_sub(4));
+    let footer_y = y1.saturating_sub(1);
+    let body_start_y = y0.saturating_add(1);
+    let visible_rows = usize::from(footer_y.saturating_sub(body_start_y));
+
+    if content_w > 0 && visible_rows > 0 {
+        let col_gap = 3usize;
+        let num_cols = columns.len();
+        let col_w = if num_cols == 2 {
+            content_w.saturating_sub(col_gap) / 2
+        } else {
+            content_w
+        };
+        let key_w = col_w.clamp(1, 14);
+        let max_scroll = max_col_rows.saturating_sub(visible_rows);
+        let scroll = cfg.scroll.min(max_scroll);
+
+        for (c_idx, col_rows) in columns.iter().enumerate() {
+            let cx =
+                content_x.saturating_add(u16::try_from(c_idx * (col_w + col_gap)).unwrap_or(0));
+            for (slot, row) in col_rows.iter().skip(scroll).take(visible_rows).enumerate() {
+                let py = body_start_y.saturating_add(u16::try_from(slot).unwrap_or(0));
+                match row {
+                    HelpRow::Blank => {}
+                    HelpRow::Group(name) => {
+                        let clipped = truncate_width(name, col_w);
+                        buf.set_stringn(cx, py, &clipped, col_w, group_style);
+                    }
+                    HelpRow::Action { key, label } => {
+                        let k_clip = truncate_width(key, key_w);
+                        buf.set_stringn(cx, py, &k_clip, key_w, keycap_style);
+                        let desc_off = key_w.saturating_add(2);
+                        if desc_off < col_w {
+                            let desc_w = col_w.saturating_sub(desc_off);
+                            let d_clip = truncate_width(label, desc_w);
+                            let dx = cx.saturating_add(u16::try_from(desc_off).unwrap_or(0));
+                            buf.set_stringn(dx, py, &d_clip, desc_w, surface_style);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if content_w > 0 && footer_y > y0 && footer_y < y1 {
+        let footer = if max_col_rows > visible_rows {
+            "[j/k] Scroll   [Esc] Close"
+        } else {
+            "[Esc] Close"
+        };
+        let clipped = truncate_width(footer, content_w);
+        buf.set_stringn(content_x, footer_y, &clipped, content_w, muted_style);
+    }
+
+    rect
+}
+
 #[cfg(test)]
 mod tests {
     use bitefoundry_theme::{editorial_dark, editorial_light, no_color, SemanticStyles};
@@ -800,5 +1024,51 @@ mod tests {
                 &nc,
             );
         }
+    }
+
+    #[test]
+    fn render_help_modal_renders_groups_two_columns_and_scrolls_safely() {
+        let semantic = SemanticStyles::new(editorial_light());
+        let area = Rect::new(0, 0, 100, 24);
+        let mut buf = Buffer::empty(area);
+        let cfg = HelpModalConfig {
+            title: "Workspace Help",
+            scroll: 0,
+            two_column: true,
+        };
+        let rect = render_help_modal(&mut buf, area, &REGISTRY, &cfg, &semantic);
+        assert!(!rect.is_empty());
+        let text = buf_text(&buf);
+        assert!(text.contains("Workspace Help"), "text:\n{text}");
+        assert!(text.contains("General"), "text:\n{text}");
+        assert!(text.contains("Navigation"), "text:\n{text}");
+        assert!(text.contains("Quit application"), "text:\n{text}");
+        assert!(text.contains("[Esc] Close"), "text:\n{text}");
+
+        // Single-column + scroll in short viewport renders cleanly with scroll hint.
+        let short_area = Rect::new(0, 0, 50, 9);
+        let mut short_buf = Buffer::empty(short_area);
+        let scroll_cfg = HelpModalConfig {
+            title: "Help",
+            scroll: 3,
+            two_column: false,
+        };
+        let srect = render_help_modal(
+            &mut short_buf,
+            short_area,
+            &REGISTRY,
+            &scroll_cfg,
+            &semantic,
+        );
+        assert!(!srect.is_empty());
+        let stext = buf_text(&short_buf);
+        assert!(stext.contains("[j/k] Scroll"), "text:\n{stext}");
+
+        // Zero-sized area returns Rect::ZERO safely.
+        let mut zero = Buffer::empty(Rect::new(0, 0, 2, 2));
+        assert_eq!(
+            render_help_modal(&mut zero, Rect::new(0, 0, 2, 2), &REGISTRY, &cfg, &semantic),
+            Rect::ZERO
+        );
     }
 }

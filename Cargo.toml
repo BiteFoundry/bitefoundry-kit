@@ -1,14 +1,14 @@
 [package]
 name = "bitefoundry-tui-chrome"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "Shared leaf TUI chrome, Korean 2-beolsik IME, CJK-safe modals, and panic-safe DEC 2026 terminal lifecycle primitives for BiteFoundry apps"
+description = "Shared leaf TUI chrome, Korean 2-beolsik IME, CJK-safe modals, toast/task tracking, frame LRU caches, and panic-safe DEC 2026 terminal lifecycle primitives for BiteFoundry apps"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-tui-chrome"
 
 [dependencies]
-bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-theme", rev = "6f5fdf49425cf64dcb73d7933ab1427428c6c827" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-tui-mouse", rev = "a33e362d5a7493818e39432fa5b0aabe18b3ffd1" }
+bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-theme", rev = "c5a7f5d9cfe15a2b18516af13eb2d63040be41a0" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-tui-mouse", rev = "0a8830f39057c39bc6f95cf3cae90ffd8c547ffd" }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 unicode-width = "0.2"
 

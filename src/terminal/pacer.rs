@@ -1,9 +1,13 @@
 //! Frame pacing, dual-bounded event batching constants, hover-storm coalescing,
-//! and deadline combination helpers for low-CPU TUI event loops.
+//! hitmap-aware synchronous event backlog draining, and deadline combination helpers
+//! for low-CPU TUI event loops.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{Event, MouseEvent, MouseEventKind};
+
+use super::PasteBurstDetector;
 
 /// Minimum interval between consecutive rendered frames (`10ms` / 100 FPS cap).
 pub const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(10);
@@ -107,6 +111,162 @@ pub fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Insta
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
+}
+
+/// Returns `true` when `ev` can invalidate screen layout or mouse hit-test geometry
+/// (`Resize`, mouse button `Down`, or mouse wheel `ScrollUp`/`ScrollDown`).
+///
+/// Event loops should redraw and rebuild their hitmap after processing a hitmap-invalidating
+/// event before resolving subsequent pointer events.
+#[must_use]
+pub fn event_invalidates_hitmap(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Resize(_, _)
+            | Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(_)
+                    | MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown,
+                ..
+            })
+    )
+}
+
+fn is_paste_boundary_event(ev: &Event) -> bool {
+    match ev {
+        Event::Paste(_) => true,
+        Event::Key(k) => PasteBurstDetector::is_candidate_key(k),
+        _ => false,
+    }
+}
+
+/// Synchronous, zero-`tokio` terminal event backlog with hover-storm coalescing and
+/// hitmap/paste-boundary-aware dual-bounded batch draining.
+#[derive(Debug, Default, Clone)]
+pub struct TermEventBacklog {
+    queue: VecDeque<Event>,
+}
+
+impl TermEventBacklog {
+    /// Creates an empty [`TermEventBacklog`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Pushes `ev` onto the back of the backlog, collapsing consecutive
+    /// [`MouseEventKind::Moved`] events in-place.
+    pub fn push(&mut self, ev: Event) {
+        if matches!(
+            ev,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..
+            })
+        ) && matches!(
+            self.queue.back(),
+            Some(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..
+            }))
+        ) {
+            if let Some(last) = self.queue.back_mut() {
+                *last = ev;
+                return;
+            }
+        }
+        self.queue.push_back(ev);
+    }
+
+    /// Pops the next queued event from the front of the backlog.
+    pub fn pop(&mut self) -> Option<Event> {
+        self.queue.pop_front()
+    }
+
+    /// Peeks at the next queued event without removing it.
+    #[must_use]
+    pub fn peek(&self) -> Option<&Event> {
+        self.queue.front()
+    }
+
+    /// Returns the number of queued events.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Returns `true` when the backlog is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Clears all queued events.
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+
+    /// Drains a dual-bounded batch of events (capped by `max_events` and `max_time`),
+    /// coalescing consecutive mouse hover moves via [`coalesce_pushed_event`] and stopping
+    /// cleanly on hitmap-invalidating events ([`event_invalidates_hitmap`]) and paste/burst
+    /// candidate keys so callers can redraw or run [`PasteBurstDetector`] without losing order.
+    pub fn drain_batch(&mut self, max_events: usize, max_time: Duration) -> Vec<Event> {
+        if max_events == 0 || self.queue.is_empty() {
+            return Vec::new();
+        }
+        let started = Instant::now();
+        let mut batch = Vec::with_capacity(self.queue.len().min(max_events).min(64));
+        let mut pulled = 0usize;
+
+        while pulled < max_events {
+            if pulled > 0 && started.elapsed() >= max_time {
+                break;
+            }
+            if !batch.is_empty() && self.queue.front().is_some_and(is_paste_boundary_event) {
+                break;
+            }
+            let Some(ev) = self.queue.pop_front() else {
+                break;
+            };
+            pulled += 1;
+            let stop_after = event_invalidates_hitmap(&ev) || is_paste_boundary_event(&ev);
+            coalesce_pushed_event(&mut batch, ev);
+            if stop_after {
+                break;
+            }
+        }
+
+        batch
+    }
+}
+
+/// Computes the earliest event-loop wakeup deadline across spinner animation, toast expiry,
+/// leader-chord timeout, frame pacer delay, and an optional app-specific timer.
+///
+/// Returns `None` when nothing is scheduled so the event loop can sleep with 0.0% idle CPU.
+#[must_use]
+pub fn next_loop_deadline(
+    spinner_active: bool,
+    spinner_interval: Duration,
+    toasts_expiry: Option<Instant>,
+    leader_expiry: Option<Instant>,
+    pacer_deadline: Option<Instant>,
+    extra_deadline: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let spinner = (spinner_active && !spinner_interval.is_zero())
+        .then(|| now.checked_add(spinner_interval).unwrap_or(now));
+    [
+        spinner,
+        toasts_expiry,
+        leader_expiry,
+        pacer_deadline,
+        extra_deadline,
+    ]
+    .into_iter()
+    .fold(None, earliest_deadline)
 }
 
 #[cfg(test)]
@@ -223,6 +383,129 @@ mod tests {
         assert_eq!(
             batch,
             vec![moved(5, 6), click, moved(9, 10), key, resize1, resize2]
+        );
+    }
+
+    #[test]
+    fn event_invalidates_hitmap_matches_resize_click_and_scroll_only() {
+        assert!(event_invalidates_hitmap(&Event::Resize(100, 40)));
+        assert!(event_invalidates_hitmap(&down(10, 5)));
+        assert!(event_invalidates_hitmap(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(event_invalidates_hitmap(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })));
+
+        assert!(!event_invalidates_hitmap(&moved(1, 2)));
+        assert!(!event_invalidates_hitmap(&Event::FocusGained));
+        assert!(!event_invalidates_hitmap(&Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ))));
+    }
+
+    #[test]
+    fn term_event_backlog_coalesces_moves_and_stops_on_hitmap_and_paste_boundaries() {
+        let mut backlog = TermEventBacklog::new();
+        assert!(backlog.is_empty());
+
+        // Consecutive moves coalesce on push.
+        backlog.push(moved(1, 1));
+        backlog.push(moved(2, 2));
+        assert_eq!(backlog.len(), 1);
+        backlog.push(down(3, 3));
+        backlog.push(down(4, 4));
+        backlog.push(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        backlog.push(Event::Key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::NONE,
+        )));
+
+        // First drain includes coalesced move + first Down, then stops because Down invalidates hitmap.
+        let b1 = backlog.drain_batch(BATCH_EVENT_CAP, BATCH_TIME_CAP);
+        assert_eq!(b1, vec![moved(2, 2), down(3, 3)]);
+        assert_eq!(backlog.len(), 3);
+
+        // Second drain stops after second Down.
+        let b2 = backlog.drain_batch(BATCH_EVENT_CAP, BATCH_TIME_CAP);
+        assert_eq!(b2, vec![down(4, 4)]);
+        assert_eq!(backlog.len(), 2);
+
+        // Third drain pulls paste-candidate key 'a' alone and stops so burst detector can inspect it.
+        let b3 = backlog.drain_batch(BATCH_EVENT_CAP, BATCH_TIME_CAP);
+        assert_eq!(
+            b3,
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+            ))]
+        );
+        assert_eq!(backlog.len(), 1);
+
+        assert_eq!(
+            backlog.pop(),
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('b'),
+                KeyModifiers::NONE,
+            )))
+        );
+        assert!(backlog.is_empty());
+    }
+
+    #[test]
+    fn next_loop_deadline_picks_earliest_across_all_sources_or_none_when_idle() {
+        let now = Instant::now();
+        assert_eq!(
+            next_loop_deadline(
+                false,
+                Duration::from_millis(120),
+                None,
+                None,
+                None,
+                None,
+                now
+            ),
+            None
+        );
+
+        let d_toast = now + Duration::from_millis(200);
+        let d_leader = now + Duration::from_millis(150);
+        let d_pacer = now + Duration::from_millis(10);
+        let d_extra = now + Duration::from_millis(50);
+
+        assert_eq!(
+            next_loop_deadline(
+                true,
+                Duration::from_millis(120),
+                Some(d_toast),
+                Some(d_leader),
+                Some(d_pacer),
+                Some(d_extra),
+                now
+            ),
+            Some(d_pacer)
+        );
+        assert_eq!(
+            next_loop_deadline(
+                true,
+                Duration::from_millis(120),
+                Some(d_toast),
+                Some(d_leader),
+                None,
+                None,
+                now
+            ),
+            Some(now + Duration::from_millis(120))
         );
     }
 }

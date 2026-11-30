@@ -8,8 +8,9 @@
 //! - [`text`]: CJK/emoji display-width truncation (`truncate_width`, `middle_truncate`),
 //!   soft word wrapping (`wrap_plain_text`), thousands formatting (`format_thousands`),
 //!   and sticky list viewport clamping (`selection_offset`).
-//! - [`guard`]: CJK wide-glyph border corruption guard (`clear_box_area`), centered
-//!   modal layout (`centered_modal_rect`), and `u16::MAX` Ratatui buffer overflow guard
+//! - [`guard`]: CJK wide-glyph border corruption guard (`clear_box_area`), Ratatui diff
+//!   force-repaint guard (`mark_always_update_rects`), centered modal layout
+//!   (`centered_modal_rect`), and `u16::MAX` Ratatui buffer overflow guard
 //!   (`is_safe_terminal_area`).
 //! - [`ime`]: Korean 2-beolsik Hangul jamo command-key normalization (`normalize_ime_char`,
 //!   `normalize_ime_key` including shifted jamo uppercase promotion), `KeyEventKind::Release`
@@ -21,26 +22,36 @@
 //!   (`paint_vertical_divider`), and responsive right-aligned keycap hint bars
 //!   (`render_responsive_keycap_hints`).
 //! - [`confirm`]: Intentional-friction confirmation modal (`ConfirmFriction`,
-//!   `ConfirmOutcome`, `ConfirmSpec`, `render_confirm_modal`) with strict `Shift+Y`
-//!   confirmation for irreversible remote mutations.
+//!   `ConfirmOutcome`, `ConfirmSpec`, `ConfirmModalLayout`, `render_confirm_modal`,
+//!   `render_confirm_modal_with_layout`) with strict `Shift+Y` confirmation for irreversible
+//!   remote mutations.
 //! - [`registry`]: Single-source-of-truth action registry (`ActionDescriptor`,
-//!   `ActionRegistry`) and `which-key` leader-chord popup (`LeaderState`,
-//!   `WHICH_KEY_TIMEOUT`, `WhichKeyEntry`, `render_which_key_popup`,
-//!   `render_which_key_for_leader`).
+//!   `ActionRegistry`), grouped `? Help` modal (`HelpModalConfig`, `render_help_modal`),
+//!   and `which-key` leader-chord popup (`LeaderState`, `WHICH_KEY_TIMEOUT`,
+//!   `WhichKeyEntry`, `render_which_key_popup`, `render_which_key_for_leader`).
+//! - [`toast`]: Bounded deduplicating toast queue (`ToastLevel`, `Toast`, `ToastQueue`,
+//!   `DEFAULT_TOAST_TTL`) and leak-protected background task tracker (`STALE_TASK_AFTER`,
+//!   `TaskState`, `TaskEntry`, `TaskBoard`).
+//! - [`cache`]: Zero-dependency render caches (`DualHasher`, `FrameLruCache`, `SmallLru`,
+//!   `SegmentedLineStream`, `SegmentedLineStreamBuilder`).
+//! - [`modals`]: Reusable zero-`tokio` CJK-safe modals (`file_picker`, `palette`, `menu`,
+//!   `path_input`, `list_modal`).
 //! - [`ansi`]: Non-interactive ANSI SGR serializer (`write_lines_ansi`,
 //!   `lines_to_ansi_string`, `print_lines_with_pager`) quantized by `TerminalColorTier`.
 //! - [`icons`]: Standard Unicode and 7-bit ASCII icon sets (`IconSet`, `UNICODE_ICONS`,
 //!   `ASCII_ICONS`) with `--no-nerd-fonts`, `BITEFOUNDRY_ASCII=1`, and `TERM=dumb` fallback.
 //! - [`terminal`]: Nesting-safe DEC Mode 2026 synchronized update guard (`SyncGuard`),
 //!   safe synchronized draw wrapper (`draw_synchronized`), panic-safe terminal teardown
-//!   (`restore_terminal_best_effort`, `install_panic_hook`), RAII terminal session guard
-//!   (`TerminalGuard` with `restore`/`reenter`), external `$VISUAL`/`$EDITOR` handoff
+//!   (`restore_terminal_best_effort`, `install_panic_hook`, `register_panic_cleanup`),
+//!   RAII terminal session guard (`TerminalOptions`, `TerminalGuard` with
+//!   `enter_with_options`/`restore`/`reenter`), external `$VISUAL`/`$EDITOR` handoff
 //!   (`resolve_external_editor`, `resolve_external_editor_from`, `run_with_suspended_tui`,
 //!   `edit_text_in_external_editor`), Windows ConPTY paste-burst coalescer
-//!   (`PasteBurstDetector`), zero-wakeup OS-blocking terminal event reader (`EventReader`),
-//!   and frame pacing / dual-bounded event batching helpers (`FramePacer`,
-//!   `FRAME_MIN_INTERVAL`, `BATCH_TIME_CAP`, `BATCH_EVENT_CAP`, `coalesce_pushed_event`,
-//!   `earliest_deadline`).
+//!   (`PasteBurstDetector` with Repeat + AltGr support), zero-wakeup OS-blocking terminal
+//!   event reader (`EventReader`, `refresh_cell_px_paused`), and synchronous event-loop
+//!   pacing / batching helpers (`FramePacer`, `TermEventBacklog`, `event_invalidates_hitmap`,
+//!   `next_loop_deadline`, `FRAME_MIN_INTERVAL`, `BATCH_TIME_CAP`, `BATCH_EVENT_CAP`,
+//!   `coalesce_pushed_event`, `earliest_deadline`).
 //!
 //! # Quick Example
 //!
@@ -116,6 +127,8 @@
 #[forbid(unsafe_code)]
 pub mod ansi;
 #[forbid(unsafe_code)]
+pub mod cache;
+#[forbid(unsafe_code)]
 pub mod confirm;
 #[forbid(unsafe_code)]
 pub mod frame;
@@ -126,31 +139,56 @@ pub mod icons;
 #[forbid(unsafe_code)]
 pub mod ime;
 #[forbid(unsafe_code)]
+pub mod modals;
+#[forbid(unsafe_code)]
 pub mod registry;
 pub mod terminal;
 #[forbid(unsafe_code)]
 pub mod text;
+#[forbid(unsafe_code)]
+pub mod toast;
 
 pub use ansi::{lines_to_ansi_string, print_lines_with_pager, write_lines_ansi};
-pub use confirm::{render_confirm_modal, ConfirmFriction, ConfirmOutcome, ConfirmSpec};
+pub use cache::{
+    DualHasher, FrameLruCache, SegmentedLineStream, SegmentedLineStreamBuilder, SmallLru,
+};
+pub use confirm::{
+    render_confirm_modal, render_confirm_modal_with_layout, ConfirmFriction, ConfirmModalLayout,
+    ConfirmOutcome, ConfirmSpec,
+};
 pub use frame::{
     draw_rounded_frame, paint_vertical_divider, render_responsive_keycap_hints,
     render_section_header, FrameHeader, FrameHint, FrameStyles, FrameTab,
 };
-pub use guard::{centered_modal_rect, clear_box_area, is_safe_terminal_area};
+pub use guard::{
+    centered_modal_rect, clear_box_area, is_safe_terminal_area, mark_always_update_rects,
+};
 pub use icons::{IconSet, ASCII_ICONS, UNICODE_ICONS};
 pub use ime::{is_actionable_key, normalize_ime_char, normalize_ime_key, printable_text_char};
+pub use modals::{
+    anchored_popup_rect, expand_path_against, expand_path_with_home, fuzzy_matches,
+    parse_zoxide_output, render_context_menu, render_file_picker_modal, render_list_modal,
+    render_palette_modal, render_path_input_modal, ContextMenuItem, ContextMenuOutcome,
+    ContextMenuState, FilePickerEntry, FilePickerMode, FilePickerOutcome, FilePickerState,
+    ListModalItem, ListModalOutcome, ListModalState, PaletteEntry, PaletteOutcome, PaletteState,
+    PathInputOutcome, PathInputState,
+};
 pub use registry::{
-    render_which_key_for_leader, render_which_key_popup, ActionDescriptor, ActionRegistry,
-    LeaderState, WhichKeyEntry, WHICH_KEY_TIMEOUT,
+    render_help_modal, render_which_key_for_leader, render_which_key_popup, ActionDescriptor,
+    ActionRegistry, HelpModalConfig, LeaderState, WhichKeyEntry, WHICH_KEY_TIMEOUT,
 };
 pub use terminal::{
     coalesce_pushed_event, draw_synchronized, earliest_deadline, edit_text_in_external_editor,
-    install_panic_hook, resolve_external_editor, resolve_external_editor_from,
+    event_invalidates_hitmap, install_panic_hook, next_loop_deadline, refresh_cell_px_paused,
+    register_panic_cleanup, resolve_external_editor, resolve_external_editor_from,
     restore_terminal_best_effort, run_with_suspended_tui, EventReader, FramePacer,
-    PasteBurstDetector, SyncGuard, TerminalGuard, BATCH_EVENT_CAP, BATCH_TIME_CAP,
-    FRAME_MIN_INTERVAL,
+    PasteBurstDetector, SyncGuard, TermEventBacklog, TerminalGuard, TerminalOptions,
+    BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 pub use text::{
     format_thousands, middle_truncate, selection_offset, truncate_width, wrap_plain_text,
+};
+pub use toast::{
+    TaskBoard, TaskEntry, TaskState, Toast, ToastLevel, ToastQueue, DEFAULT_TOAST_TTL,
+    STALE_TASK_AFTER,
 };
