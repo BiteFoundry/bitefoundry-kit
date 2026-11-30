@@ -20,6 +20,7 @@ Shared terminal image preview engine for BiteFoundry Rust TUI & CLI apps (`obsid
   - Optional `svg-graphics` feature (`resvg`) for native SVG rasterization
   - Optional `serde` feature for `ImageProtocolPreference` TOML/JSON serialization
 - **Bounded memory cache**: `DecodedImageCache` enforcing both byte-budget and entry-count limits
+- **TUI pixel-layer reconciliation (`pixel_layer`)**: zero-`tokio` `PixelLayerTracker`, `PixelReconcilePlan`, `#crop:` key parser (`parse_pixel_key`), status-row clamping (`clamp_pixel_rect_above_status`), Ratatui `CellDiffOption::AlwaysUpdate` invalidation (`mark_always_update_rects`), global Kitty teardown helpers (`flush_kitty_cleanup_if_used`), and deterministic erase/emit helpers (`erase_pixel_plan`, `emit_pixel_payloads`, `reconcile_and_emit_pixels`)
 
 ## Cargo Features
 

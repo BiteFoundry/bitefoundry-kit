@@ -1,18 +1,28 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 //! Shared terminal image preview engine (Kitty, iTerm2, Sixel, Truecolor Unicode Half-Blocks,
-//! ConPTY/POSIX capability probing, content sniffing, and bounded image caching) for BiteFoundry TUI apps.
+//! ConPTY/POSIX capability probing, content sniffing, bounded image caching, and TUI pixel-layer
+//! reconciliation) for BiteFoundry TUI apps.
 //!
 //! ```
-//! use bitefoundry_media::{FitBox, ImageProtocolPreference, TerminalImageProtocol};
+//! use bitefoundry_media::{
+//!     parse_pixel_key, FitBox, ImageProtocolPreference, ParsedPixelKey, TerminalImageProtocol,
+//! };
 //!
 //! let fit = FitBox::fixed(80, 24);
 //! assert!(!fit.scrollable);
 //! assert_eq!(ImageProtocolPreference::parse_str("iterm"), Some(ImageProtocolPreference::Iterm2));
 //! assert!(TerminalImageProtocol::Sixel.is_pixel());
+//! assert_eq!(
+//!     parse_pixel_key("img:1#crop:0,4,80,20"),
+//!     ParsedPixelKey { base_key: "img:1", crop: Some((0, 4, 80, 20)) }
+//! );
 //! ```
 
 pub mod cache;
 pub mod halfblock;
 pub mod kitty;
+pub mod pixel_layer;
 pub mod probe;
 pub mod protocol;
 pub mod render;
@@ -23,6 +33,14 @@ pub mod win_console;
 pub use cache::DecodedImageCache;
 pub use halfblock::{compute_halfblock_dims, compute_pixel_fit_for_protocol};
 pub use kitty::{choose_kitty_fit_axis, kitty_delete_all_sequence, kitty_delete_preview_sequence};
+pub use pixel_layer::{
+    cached_pixel_payload_len, clamp_pixel_rect, clamp_pixel_rect_above_status, emit_pixel_payloads,
+    erase_pixel_plan, flush_kitty_cleanup_if_used, format_pixel_crop_key, kitty_cleanup_sequence,
+    mark_always_update_rects, mark_global_kitty_used, parse_pixel_key, reconcile_and_emit_pixels,
+    reset_global_kitty_used, resolve_cached_pixel_payload, rewrite_kitty_image_id,
+    was_global_kitty_used, ParsedPixelKey, PixelLayerTracker, PixelPlacement,
+    PixelReconcileOutcome, PixelReconcilePlan, KITTY_CLEANUP_SEQUENCE,
+};
 pub use probe::{
     detect_graphics_caps, detect_graphics_caps_auto, detect_stdout_protocol, is_stackbite_env,
     is_stackbite_env_with, parse_csi_cell_size_reply, parse_csi_win_size_reply,
