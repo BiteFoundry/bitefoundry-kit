@@ -20,7 +20,10 @@
 //! - [`terminal`]: Nesting-safe DEC Mode 2026 synchronized update guard (`SyncGuard`),
 //!   safe synchronized draw wrapper (`draw_synchronized`), panic-safe terminal teardown
 //!   (`restore_terminal_best_effort`, `install_panic_hook`), RAII terminal session guard
-//!   (`TerminalGuard`), and Windows ConPTY paste-burst coalescer (`PasteBurstDetector`).
+//!   (`TerminalGuard`), Windows ConPTY paste-burst coalescer (`PasteBurstDetector`),
+//!   zero-wakeup OS-blocking terminal event reader (`EventReader`), and frame pacing /
+//!   dual-bounded event batching helpers (`FramePacer`, `FRAME_MIN_INTERVAL`,
+//!   `BATCH_TIME_CAP`, `BATCH_EVENT_CAP`, `coalesce_pushed_event`, `earliest_deadline`).
 //!
 //! # Quick Example
 //!
@@ -68,7 +71,7 @@
 //! ```
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
-#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(not(any(windows, unix)), forbid(unsafe_code))]
 
 #[forbid(unsafe_code)]
 pub mod frame;
@@ -87,8 +90,9 @@ pub use frame::{
 pub use guard::{centered_modal_rect, clear_box_area, is_safe_terminal_area};
 pub use ime::{is_actionable_key, normalize_ime_char, normalize_ime_key, printable_text_char};
 pub use terminal::{
-    draw_synchronized, install_panic_hook, restore_terminal_best_effort, PasteBurstDetector,
-    SyncGuard, TerminalGuard,
+    coalesce_pushed_event, draw_synchronized, earliest_deadline, install_panic_hook,
+    restore_terminal_best_effort, EventReader, FramePacer, PasteBurstDetector, SyncGuard,
+    TerminalGuard, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 pub use text::{
     format_thousands, middle_truncate, selection_offset, truncate_width, wrap_plain_text,

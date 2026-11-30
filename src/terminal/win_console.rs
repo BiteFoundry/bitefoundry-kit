@@ -1,7 +1,7 @@
 //! Windows ConPTY console input mode management (QuickEdit suppression and restore).
 //!
 //! All `unsafe` FFI calls in `bitefoundry-tui-chrome` are strictly confined to this
-//! `#[cfg(windows)]` module using `windows-sys`.
+//! module and `src/terminal/event_reader.rs`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

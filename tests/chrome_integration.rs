@@ -1,16 +1,22 @@
 //! Integration tests exercising all public crate-root re-exports of `bitefoundry-tui-chrome`.
 
+use std::time::{Duration, Instant};
+
 use bitefoundry_theme::{editorial_dark, editorial_light, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    centered_modal_rect, clear_box_area, draw_rounded_frame, draw_synchronized, format_thousands,
-    is_actionable_key, is_safe_terminal_area, middle_truncate, normalize_ime_char,
-    normalize_ime_key, paint_vertical_divider, printable_text_char, render_responsive_keycap_hints,
-    render_section_header, selection_offset, truncate_width, wrap_plain_text, FrameHeader,
-    FrameHint, FrameStyles, FrameTab, PasteBurstDetector, SyncGuard,
+    centered_modal_rect, clear_box_area, coalesce_pushed_event, draw_rounded_frame,
+    draw_synchronized, earliest_deadline, format_thousands, is_actionable_key,
+    is_safe_terminal_area, middle_truncate, normalize_ime_char, normalize_ime_key,
+    paint_vertical_divider, printable_text_char, render_responsive_keycap_hints,
+    render_section_header, selection_offset, truncate_width, wrap_plain_text, EventReader,
+    FrameHeader, FrameHint, FramePacer, FrameStyles, FrameTab, PasteBurstDetector, SyncGuard,
+    BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::Terminal;
@@ -173,4 +179,50 @@ fn ime_text_guard_and_paste_burst_end_to_end() {
     detector.push(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     detector.push(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(detector.into_paste_or_keys(), Ok("1\n2".to_string()));
+}
+
+#[test]
+fn event_reader_frame_pacer_and_batching_reexports_work_end_to_end() {
+    assert_eq!(FRAME_MIN_INTERVAL, Duration::from_millis(10));
+    assert_eq!(BATCH_TIME_CAP, Duration::from_millis(16));
+    assert_eq!(BATCH_EVENT_CAP, 4096);
+
+    let mut pacer = FramePacer::default();
+    let now = Instant::now();
+    assert_eq!(pacer.next_render_delay(now), None);
+    pacer.mark_rendered(now);
+    let render_deadline = pacer.next_render_deadline(now);
+    assert_eq!(render_deadline, Some(now + FRAME_MIN_INTERVAL));
+    let ui_deadline = Some(now + Duration::from_millis(4));
+    assert_eq!(earliest_deadline(ui_deadline, render_deadline), ui_deadline);
+
+    let mut batch = Vec::new();
+    coalesce_pushed_event(
+        &mut batch,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }),
+    );
+    coalesce_pushed_event(
+        &mut batch,
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        }),
+    );
+    coalesce_pushed_event(&mut batch, Event::Resize(120, 40));
+    assert_eq!(batch.len(), 2);
+
+    let start = Instant::now();
+    let (reader, _rx) = EventReader::spawn_channel().unwrap();
+    reader.pause();
+    reader.resume();
+    reader.pause();
+    drop(reader);
+    assert!(start.elapsed() < Duration::from_millis(100));
 }
