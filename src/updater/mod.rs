@@ -170,6 +170,23 @@ pub async fn check_or_apply_update_with_client(
     .await
 }
 
+/// Same as [`check_or_apply_update`], building an HTTP client with corporate/custom CA roots
+/// loaded via [`crate::tls::ExtraCaConfig`].
+#[cfg(feature = "tls")]
+pub async fn check_or_apply_update_with_tls(
+    config: &UpdaterConfig,
+    tls: &crate::tls::ExtraCaConfig,
+    repo: &str,
+    check_only: bool,
+    force: bool,
+) -> Result<UpdateCheckResult> {
+    let client = crate::tls::client_builder(tls)?
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("Failed to create TLS-configured HTTP client")?;
+    check_or_apply_update_with_client(config, &client, repo, check_only, force).await
+}
+
 /// Testable entry point allowing an overridden GitHub API base URL and optional HTTP client.
 pub async fn check_or_apply_update_with_api_base(
     config: &UpdaterConfig,

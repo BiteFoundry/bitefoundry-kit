@@ -1,8 +1,8 @@
 [package]
 name = "bitefoundry-runtime"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Shared terminal sanitization, verified GitHub Releases self-updater, and cross-platform local IPC daemon primitives for BiteFoundry Rust CLI/TUI apps"
+description = "Shared terminal sanitization, verified GitHub Releases self-updater, cross-platform local IPC daemon, TLS extra-CA trust, sync backoff/circuit-breaker, and CLI runtime primitives for BiteFoundry Rust CLI/TUI apps"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-runtime"
 
@@ -10,16 +10,23 @@ repository = "https://github.com/BiteFoundry/bitefoundry-runtime"
 default = ["updater", "daemon"]
 updater = ["dep:anyhow", "dep:rand", "dep:reqwest", "dep:serde", "dep:sha2", "dep:tokio"]
 daemon = ["dep:anyhow", "dep:rand", "dep:serde", "dep:serde_json", "dep:sha2", "dep:tokio"]
+tls = ["dep:anyhow", "dep:reqwest", "reqwest/rustls-tls-native-roots", "dep:rustls", "dep:serde"]
+tls-ws = ["tls", "dep:rustls-native-certs", "dep:webpki-roots"]
+sync = ["dep:rand"]
+cli = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/rt", "tokio/rt-multi-thread"]
 
 [dependencies]
 anyhow = { version = "1", optional = true }
 rand = { version = "0.8", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 tokio = { version = "1", features = ["io-util", "net", "process", "time"], optional = true }
 url = "2"
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
