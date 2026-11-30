@@ -1,8 +1,8 @@
 [package]
 name = "bitefoundry-html"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Shared native interactive HTML renderer, on-demand sandboxed QuickJS runtime, content sniffer, and lazy localhost Axum server for BiteFoundry terminal apps"
+description = "Shared native interactive HTML renderer, semantic rich AST ingress parser, on-demand sandboxed QuickJS runtime, content sniffer, and lazy localhost Axum server for BiteFoundry terminal apps"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-html"
 

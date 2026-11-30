@@ -1,5 +1,9 @@
-//! Shared native interactive HTML & Markdown renderer, Pure-Rust layout & graphics engine,
-//! on-demand QuickJS sandbox, content sniffer, and lazy localhost Axum server for BiteFoundry terminal apps.
+//! Shared native interactive HTML & Markdown renderer, semantic rich AST ingress parser,
+//! Pure-Rust layout & graphics engine, on-demand QuickJS sandbox, content sniffer,
+//! and lazy localhost Axum server for BiteFoundry terminal apps.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 #[cfg(feature = "graphics")]
 pub mod canvas;
@@ -11,12 +15,14 @@ pub mod js;
 pub mod layout;
 pub mod markdown;
 pub mod render;
+pub mod rich_ast;
 #[cfg(feature = "serve")]
 pub mod serve;
 pub mod session;
 pub mod sniff;
 
 pub use pulldown_cmark;
+pub use scraper;
 
 #[cfg(feature = "graphics")]
 pub use canvas::CanvasSurface;
