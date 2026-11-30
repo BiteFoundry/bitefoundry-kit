@@ -6,9 +6,11 @@
 //! - [`util`]: Hex encoding, constant-time comparison, and path canonicalization helpers.
 //! - [`updater`] (feature `updater`, enabled by default): Verified GitHub Releases self-updater
 //!   with SHA-256 verification and atomic Windows/Unix binary replacement.
-//! - [`daemon`] (feature `daemon`, enabled by default): Cross-platform local IPC transport
-//!   (Windows Named Pipe, Unix Domain Socket, loopback TCP), atomic lockfile & `0600` state file
-//!   primitives, JSON-line framing, fast liveness probes, and detached process spawning.
+//! - [`daemon`] (feature `daemon`, enabled by default): Generic single-instance local IPC
+//!   [`daemon::DaemonHost`] and streaming [`daemon::DaemonClient`] over cross-platform local IPC
+//!   (Windows Named Pipe, Unix Domain Socket, loopback TCP), authenticated JSON-line protocol
+//!   frames, atomic lockfile & `0600` state persistence, fast liveness probes, graceful shutdown,
+//!   and detached startup with bounded readiness backoff.
 //! - [`tls`] (feature `tls`, optional; `tls-ws` adds WebSocket `rustls::ClientConfig` builder):
 //!   Extra corporate/custom PEM CA loading (file path or inline PEM, plus `SSL_CERT_FILE` and
 //!   `NODE_EXTRA_CA_CERTS` fallbacks), per-certificate usability validation, `doctor` diagnostics,

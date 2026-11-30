@@ -51,6 +51,9 @@ jobs:
       - name: Check (no-default-features)
         run: cargo check --locked --profile ci --no-default-features --all-targets
 
+      - name: Check (daemon feature only)
+        run: cargo check --locked --profile ci --no-default-features --features daemon --all-targets
+
       - name: Check (all-features)
         run: cargo check --locked --profile ci --all-features --all-targets
 
