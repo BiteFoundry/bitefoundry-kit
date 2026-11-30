@@ -1,11 +1,12 @@
 use std::time::{Duration, Instant};
 
 use bitefoundry_tui_mouse::{
-    divider_hit_rect, encode_osc52, encode_osc52_tmux, extract_selection_text, normalize_range,
-    render_scrollbar, render_selection_highlight, visual_col_to_byte_offset, visual_row_count,
-    wrapped_click_to_byte_offset, ClickKind, ClickTracker, DragSelectionState, HitMap, HoverState,
-    LinkHitMap, PaneDividerDrag, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
-    VT_DISABLE_MOUSE, VT_ENABLE_MOUSE_ANY, VT_ENABLE_MOUSE_SGR,
+    divider_hit_rect, encode_osc52, encode_osc52_auto, encode_osc52_tmux, encode_osc52_with_tmux,
+    extract_selection_text, normalize_range, render_scrollbar, render_selection_highlight,
+    visual_col_to_byte_offset, visual_row_count, wrapped_click_to_byte_offset, ClickKind,
+    ClickTracker, DragSelectionState, HitMap, HoverState, LinkHitMap, PaneDividerDrag,
+    ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle, VT_DISABLE_MOUSE,
+    VT_ENABLE_MOUSE_ANY, VT_ENABLE_MOUSE_SGR,
 };
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Position, Rect};
@@ -47,9 +48,13 @@ fn end_to_end_drag_selection_highlight_and_osc52_with_cjk() {
     let osc = encode_osc52(&text);
     assert!(osc.starts_with("\x1b]52;c;"));
     assert!(osc.ends_with('\x07'));
+    assert_eq!(encode_osc52_with_tmux(&text, false), osc);
     let tmux = encode_osc52_tmux(&text);
     assert!(tmux.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
     assert!(tmux.ends_with("\x07\x1b\\"));
+    assert_eq!(encode_osc52_with_tmux(&text, true), tmux);
+    let auto = encode_osc52_auto(&text);
+    assert!(auto == osc || auto == tmux);
 }
 
 #[test]
@@ -115,15 +120,22 @@ fn divider_and_scrollbar_workflow() {
     assert_eq!(geom.page_step(), 23);
     assert_eq!(geom.thumb_rect().x, 79);
 
-    let action = geom.click_action(geom.thumb_top);
-    let ScrollbarAction::ThumbGrab { grab_offset } = action else {
-        panic!("expected ThumbGrab, got {action:?}");
-    };
     let mut sdrag = ScrollbarDrag::<ScrollRegion>::new();
-    sdrag.start(ScrollRegion::Messages, geom, grab_offset);
+    // Clicking the thumb via handle_click starts an active drag and returns None.
+    assert_eq!(
+        sdrag.handle_click(ScrollRegion::Messages, geom, geom.thumb_top),
+        None
+    );
     assert_eq!(sdrag.active_id(), Some(ScrollRegion::Messages));
     assert_eq!(sdrag.update(track.bottom()), Some(geom.max_scroll()));
     assert_eq!(sdrag.end(), Some(ScrollRegion::Messages));
+
+    // Clicking below the thumb via handle_click pages down by geom.page_step().
+    assert_eq!(
+        sdrag.handle_click(ScrollRegion::Messages, geom, track.bottom() - 1),
+        Some(geom.page_step())
+    );
+    assert!(!sdrag.is_dragging());
 
     // Direct jump action clamps cleanly inside 0..=max_scroll.
     let ScrollbarAction::JumpTo(mid) = geom.jump_action(track.y + track.height / 2) else {
