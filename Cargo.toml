@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-tui-chrome"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Shared leaf TUI chrome, Korean 2-beolsik IME, CJK-safe modals, and panic-safe DEC 2026 terminal lifecycle primitives for BiteFoundry apps"
 license = "MIT"
@@ -13,7 +13,15 @@ ratatui = { version = "0.30", default-features = false, features = ["crossterm",
 unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.ci]
 inherits = "dev"

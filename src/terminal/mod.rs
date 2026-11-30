@@ -1,8 +1,18 @@
 //! Panic-safe DEC Mode 2026 synchronized rendering, RAII terminal lifecycle guard,
+//! zero-wakeup OS-blocking terminal event reader, frame pacing / event batching helpers,
 //! and Windows ConPTY paste-burst coalescing.
 
+mod event_reader;
+#[forbid(unsafe_code)]
+mod pacer;
 #[cfg(windows)]
 mod win_console;
+
+pub use event_reader::EventReader;
+pub use pacer::{
+    coalesce_pushed_event, earliest_deadline, FramePacer, BATCH_EVENT_CAP, BATCH_TIME_CAP,
+    FRAME_MIN_INTERVAL,
+};
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
