@@ -1,6 +1,6 @@
 [package]
 name = "bitefoundry-tui-preview"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Shared zero-tokio HTML/Markdown and inline terminal image preview modals bridging bitefoundry-tui-chrome, bitefoundry-media, bitefoundry-html, bitefoundry-theme, and bitefoundry-tui-mouse for BiteFoundry TUI apps"
 license = "MIT"
@@ -15,8 +15,8 @@ html-graphics = ["bitefoundry-html/graphics", "bitefoundry-media/svg-graphics"]
 bitefoundry-html = { git = "https://github.com/BiteFoundry/bitefoundry-html", rev = "041d61bad059feea62bb33a3b5f404ad738db995", default-features = false }
 bitefoundry-media = { git = "https://github.com/BiteFoundry/bitefoundry-media", rev = "0aea64d18ff26bc42f0e171756663cd55ff129c4", default-features = false }
 bitefoundry-theme = { git = "https://github.com/BiteFoundry/bitefoundry-theme", rev = "c5a7f5d9cfe15a2b18516af13eb2d63040be41a0" }
-bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-tui-chrome", rev = "c6fbacc91b5e8c248e2992a2c3f69fe13d1574d4" }
-bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-tui-mouse", rev = "0a8830f39057c39bc6f95cf3cae90ffd8c547ffd" }
+bitefoundry-tui-chrome = { git = "https://github.com/BiteFoundry/bitefoundry-tui-chrome", rev = "cb5e2585189cfc99859ac955c3fb5a2e1209b147" }
+bitefoundry-tui-mouse = { git = "https://github.com/BiteFoundry/bitefoundry-tui-mouse", rev = "81373ba9bd1b8b0d51fab822424fa923dad6ac4b" }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 unicode-width = "0.2"
 
