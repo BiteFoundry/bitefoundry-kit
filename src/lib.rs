@@ -1,6 +1,6 @@
 //! Shared Ratatui mouse interaction engine for BiteFoundry TUI applications.
 //!
-//! Provides eight zero-bloat, `#![forbid(unsafe_code)]` building blocks with only
+//! Provides nine zero-bloat, `#![forbid(unsafe_code)]` building blocks with only
 //! `ratatui-core` and `unicode-width` as dependencies:
 //!
 //! - [`click`]: 450ms / `±1` col multi-click detection ([`ClickTracker`], [`ClickKind`]).
@@ -19,6 +19,11 @@
 //! - [`links`]: Per-frame clickable URL / mention hit-testing ([`LinkHitMap`]).
 //! - [`cursor`]: CJK- and soft-wrap-aware click-to-cursor byte offset math
 //!   ([`visual_col_to_byte_offset`], [`wrapped_click_to_byte_offset`]).
+//! - [`drag_drop`]: Generic item drag-and-drop & reorder state machine, drop-zone classification,
+//!   edge auto-scroll, and CJK-safe overlay renderers ([`DragDropState`], [`DropFeedback`],
+//!   [`DropPosition`], [`DragStep`], [`DragDropOutcome`], [`VerticalZone`],
+//!   [`classify_vertical_drop`], [`auto_scroll_delta`], [`render_drop_indicator`],
+//!   [`render_drag_ghost`], [`render_drag_drop_overlay`]).
 //!
 //! # Quick Example
 //!
@@ -28,9 +33,10 @@
 //! use ratatui_core::layout::{Position, Rect};
 //! use ratatui_core::style::Style;
 //! use bitefoundry_tui_mouse::{
-//!     ClickKind, ClickTracker, DragSelectionState, HitMap, HoverState, LinkHitMap,
-//!     ScrollbarDrag, ScrollbarGeom, ScrollbarStyle, encode_osc52_with_tmux,
-//!     extract_selection_text, render_scrollbar, wrapped_click_to_byte_offset,
+//!     ClickKind, ClickTracker, DragDropOutcome, DragDropState, DragSelectionState, DragStep,
+//!     DropFeedback, DropPosition, HitMap, HoverState, LinkHitMap, ScrollbarDrag, ScrollbarGeom,
+//!     ScrollbarStyle, encode_osc52_with_tmux, extract_selection_text, render_drag_drop_overlay,
+//!     render_scrollbar, wrapped_click_to_byte_offset,
 //! };
 //!
 //! // 1. Multi-click detection with injectable Instant.
@@ -70,6 +76,24 @@
 //! assert_eq!(sdrag.handle_click(0_u8, geom, 1), Some(geom.page_step()));
 //! assert!(encode_osc52_with_tmux("안녕", true).starts_with("\x1bPtmux;"));
 //! assert_eq!(wrapped_click_to_byte_offset("한글a", 3, 0, 1, 0), 3);
+//!
+//! // 5. Generic item drag-and-drop & overlay rendering.
+//! let mut dnd = DragDropState::new();
+//! dnd.begin_pending("card-1", "카드 1", Position::new(2, 0));
+//! assert_eq!(dnd.on_drag(Position::new(4, 0)), DragStep::Activated);
+//! dnd.set_feedback(Some(DropFeedback::valid(
+//!     DropPosition::Into("col-done"),
+//!     Rect::new(0, 1, 20, 1),
+//!     "Done",
+//! )));
+//! render_drag_drop_overlay(&mut buf, &dnd, Style::default(), Style::default(), Style::default());
+//! assert_eq!(
+//!     dnd.on_up(Position::new(4, 1)),
+//!     DragDropOutcome::Dropped {
+//!         payload: "card-1",
+//!         target: DropPosition::Into("col-done"),
+//!     }
+//! );
 //! ```
 
 #![forbid(unsafe_code)]
@@ -78,6 +102,7 @@
 pub mod click;
 pub mod cursor;
 pub mod divider;
+pub mod drag_drop;
 pub mod hitmap;
 pub mod hover;
 pub mod links;
@@ -89,6 +114,11 @@ pub use click::{
 };
 pub use cursor::{visual_col_to_byte_offset, visual_row_count, wrapped_click_to_byte_offset};
 pub use divider::{divider_hit_rect, PaneDividerDrag};
+pub use drag_drop::{
+    auto_scroll_delta, classify_vertical_drop, render_drag_drop_overlay, render_drag_ghost,
+    render_drop_indicator, DragDropOutcome, DragDropState, DragStep, DropFeedback, DropPosition,
+    VerticalZone, DRAG_DROP_THRESHOLD,
+};
 pub use hitmap::HitMap;
 pub use hover::{
     write_disable_mouse, write_enable_mouse_any, write_enable_mouse_sgr, HoverState,

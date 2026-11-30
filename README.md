@@ -16,6 +16,7 @@ Designed to add desktop-grade mouse parity across all 7 apps with **zero extra t
 | [`hover`](src/hover.rs) | `HoverState`, `VT_ENABLE_MOUSE_SGR`, `VT_ENABLE_MOUSE_ANY`, `VT_DISABLE_MOUSE` | Frame-coalesced pointer hover state, `Alt+M` mouse capture toggle, and VT mouse sequences |
 | [`links`](src/links.rs) | `LinkHitMap` | Per-frame clickable inline URL, wiki-link, and `@mention` hit-testing |
 | [`cursor`](src/cursor.rs) | `visual_col_to_byte_offset`, `wrapped_click_to_byte_offset`, `visual_row_count` | CJK- and soft-wrap-aware click-to-cursor UTF-8 byte offset calculation |
+| [`drag_drop`](src/drag_drop.rs) | `DragDropState<P, T>`, `DropFeedback<T>`, `DropPosition<T>`, `DragStep`, `DragDropOutcome<P, T>`, `VerticalZone`, `classify_vertical_drop`, `auto_scroll_delta`, `render_drop_indicator`, `render_drag_ghost`, `render_drag_drop_overlay` | Generic item drag-and-drop & reorder state machine with 2-cell drag threshold, drop-zone classification, edge auto-scroll, and CJK-safe overlay renderers |
 
 ## License
 
