@@ -3,9 +3,13 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
-    fs,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static ATOMIC_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Encodes `bytes` as lowercase hexadecimal without external crate dependencies.
 pub fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
@@ -68,6 +72,82 @@ pub fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     }
 }
 
+/// Atomically writes a non-secret configuration file (`config.toml`, etc.) using a sibling
+/// temporary file, `sync_all`, and rename.
+///
+/// If `path` is a symlink to an existing regular file (for example dotfiles managed by `stow` or
+/// `chezmoi`), the link target is resolved and replaced atomically so the symlink itself stays
+/// intact. Broken/dangling symlinks and symlinks pointing to directories are rejected.
+///
+/// For credentials and other secret files, use `bitefoundry_auth::write_atomic_0600` instead,
+/// which refuses symlinks outright and enforces `0600` permissions on Unix.
+pub fn write_atomic_config(path: &Path, data: &[u8]) -> io::Result<()> {
+    let target: Cow<'_, Path> = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let resolved = fs::canonicalize(path).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to write config through broken symlink {}: {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+            if fs::metadata(&resolved)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to overwrite directory through symlink: {} -> {}",
+                        path.display(),
+                        resolved.display()
+                    ),
+                ));
+            }
+            Cow::Owned(resolved)
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Refusing to overwrite directory: {}", path.display()),
+            ));
+        }
+        Ok(_) => Cow::Borrowed(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Cow::Borrowed(path),
+        Err(err) => return Err(err),
+    };
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = ATOMIC_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp, target.as_ref()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +189,78 @@ mod tests {
             .join("does-not-exist")
             .join("leaf");
         assert_eq!(resolved, expected);
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => true,
+                Err(err) if err.raw_os_error() == Some(1314) => false,
+                Err(err) => panic!("unexpected symlink_file error: {err}"),
+            }
+        }
+    }
+
+    fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => true,
+                Err(err) if err.raw_os_error() == Some(1314) => false,
+                Err(err) => panic!("unexpected symlink_dir error: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn write_atomic_config_writes_plain_and_preserves_valid_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("nested").join("config.toml");
+        write_atomic_config(&plain, b"theme = \"dark\"\n").unwrap();
+        assert_eq!(fs::read_to_string(&plain).unwrap(), "theme = \"dark\"\n");
+        write_atomic_config(&plain, b"theme = \"light\"\n").unwrap();
+        assert_eq!(fs::read_to_string(&plain).unwrap(), "theme = \"light\"\n");
+
+        let dotfiles = tmp.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let real_cfg = dotfiles.join("config.toml");
+        fs::write(&real_cfg, b"theme = \"old\"\n").unwrap();
+
+        let cfg_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let link = cfg_dir.join("config.toml");
+        if !try_symlink_file(Path::new("../dotfiles/config.toml"), &link) {
+            return;
+        }
+
+        write_atomic_config(&link, b"theme = \"catppuccin\"\n").unwrap();
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(&real_cfg).unwrap(),
+            "theme = \"catppuccin\"\n"
+        );
+
+        let dangling = cfg_dir.join("broken.toml");
+        assert!(try_symlink_file(&dotfiles.join("missing.toml"), &dangling));
+        let err = write_atomic_config(&dangling, b"x = 1\n").unwrap_err();
+        assert!(err.to_string().contains("broken symlink"), "{err}");
+
+        let dir_link = cfg_dir.join("dir_link");
+        if try_symlink_dir(&dotfiles, &dir_link) {
+            let err = write_atomic_config(&dir_link, b"x = 1\n").unwrap_err();
+            assert!(err.to_string().contains("directory"), "{err}");
+        }
     }
 }

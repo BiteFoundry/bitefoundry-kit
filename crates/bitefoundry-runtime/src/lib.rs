@@ -73,4 +73,5 @@ pub use safe_text::{
 };
 pub use util::{
     canonicalize_existing_ancestor, constant_time_eq, hex_encode, strip_verbatim_prefix,
+    write_atomic_config,
 };
