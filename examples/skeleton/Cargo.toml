@@ -1,0 +1,26 @@
+[package]
+name = "bitefoundry-skeleton"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+bitefoundry-mcp = { workspace = true }
+bitefoundry-runtime = { workspace = true, features = ["cli"] }
+bitefoundry-serve = { workspace = true }
+bitefoundry-sqlite = { workspace = true, features = ["bundled"] }
+bitefoundry-theme = { workspace = true }
+bitefoundry-tui-chrome = { workspace = true }
+bitefoundry-tui-mouse = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
