@@ -1,10 +1,10 @@
 [package]
 name = "bitefoundry-serve"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Hardened loopback-first Axum HTTP server security middleware (DNS-rebinding Host guard, Origin/Sec-Fetch-Site CSRF guard, constant-time Bearer/x-api-key auth, exact-origin CORS, structured JSON errors, and graceful shutdown) for BiteFoundry apps"
-license = "MIT"
-repository = "https://github.com/BiteFoundry/bitefoundry-serve"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 axum = "0.8"
@@ -18,8 +18,3 @@ url = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-
-[profile.ci]
-inherits = "dev"
-opt-level = 0
-debug = 0

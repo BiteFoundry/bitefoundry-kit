@@ -1,10 +1,10 @@
 [package]
 name = "bitefoundry-sqlite"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Shared non-ORM SQLite WAL, reader-pool, migration, and FTS5 helper for BiteFoundry apps"
-license = "MIT"
-repository = "https://github.com/BiteFoundry/bitefoundry-sqlite"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = []
@@ -17,8 +17,3 @@ rusqlite = "0.43"
 [dev-dependencies]
 rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
-
-[profile.ci]
-inherits = "dev"
-opt-level = 0
-debug = 0
