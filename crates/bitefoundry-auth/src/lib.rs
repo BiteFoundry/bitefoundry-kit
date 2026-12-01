@@ -22,6 +22,19 @@
 //! store.save(&"secret-token".to_string()).expect("save");
 //! assert_eq!(store.load().expect("load").as_deref(), Some("secret-token"));
 //! ```
+//!
+//! ## JWT claim inspection (unverified)
+//!
+//! ```rust
+//! use bitefoundry_auth::jwt::{decode_jwt_claims_unverified, strip_bearer_prefix};
+//!
+//! let raw = "Bearer e30.eyJzdWIiOiJ1MSIsInNjcCI6IlVzZXIuUmVhZCBDaGF0LlJlYWQifQ.sig";
+//! assert_eq!(strip_bearer_prefix(raw), "e30.eyJzdWIiOiJ1MSIsInNjcCI6IlVzZXIuUmVhZCBDaGF0LlJlYWQifQ.sig");
+//! let claims = decode_jwt_claims_unverified(raw).expect("valid payload");
+//! assert_eq!(claims.account_hint(), Some("u1"));
+//! assert!(claims.has_scope("User.Read"));
+//! assert_eq!(claims.missing_scopes(&["User.Read", "Mail.Send"]), vec!["Mail.Send"]);
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]

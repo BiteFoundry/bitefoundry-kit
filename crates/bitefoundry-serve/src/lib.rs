@@ -13,6 +13,19 @@
 //!     .route("/v1/ping", get(|| async { "pong" }));
 //! let _hardened = harden_router(router, &config);
 //! ```
+//!
+//! ## Host and Origin guards
+//!
+//! ```rust
+//! use bitefoundry_serve::{is_loopback_host_header, normalize_origin, origin_allowed};
+//!
+//! assert!(is_loopback_host_header("127.0.0.1:8788"));
+//! assert!(!is_loopback_host_header("127.0.0.1.evil.com"));
+//! let allowed = vec!["http://localhost:3000".to_string()];
+//! assert_eq!(normalize_origin("HTTP://LOCALHOST:3000/"), Some("http://localhost:3000".to_string()));
+//! assert!(origin_allowed("http://localhost:3000", &allowed));
+//! assert!(!origin_allowed("https://evil.example", &allowed));
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]

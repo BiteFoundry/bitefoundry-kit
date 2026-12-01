@@ -1,6 +1,29 @@
 //! Shared native interactive HTML & Markdown renderer, semantic rich AST ingress parser,
 //! Pure-Rust layout & graphics engine, on-demand QuickJS sandbox, content sniffer,
 //! and lazy localhost Axum server for BiteFoundry terminal apps.
+//!
+//! # Quick Example
+//!
+//! ```rust
+//! use bitefoundry_html::{
+//!     render_dom, render_markdown_document, sniff_content_kind, ContentKind, DomDocument,
+//!     HtmlTheme,
+//! };
+//!
+//! assert_eq!(
+//!     sniff_content_kind(Some("image/png"), Some("shot.png"), Some(b"<!doctype html><p>404</p>")),
+//!     ContentKind::Html
+//! );
+//!
+//! let theme = HtmlTheme::dark();
+//! let doc = DomDocument::parse("<h1>Release</h1><p><a href=\"https://bitefoundry.dev\">Docs</a></p>");
+//! let rendered = render_dom(&doc, 60, &theme, None, None, false);
+//! assert!(!rendered.lines.is_empty());
+//! assert_eq!(rendered.controls.len(), 1);
+//!
+//! let md = render_markdown_document("## Notes\n\n- [x] Ready\n", 60, &theme, false);
+//! assert!(!md.lines.is_empty());
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]

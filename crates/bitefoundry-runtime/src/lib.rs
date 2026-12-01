@@ -28,6 +28,23 @@
 //! assert_eq!(sanitize_terminal_text("\x1b[31mALERT\x1b[0m\r\nok"), "ALERT\nok");
 //! assert_eq!(sanitize_terminal_inline("Title\nForged\tRow"), "Title Forged Row");
 //! ```
+//!
+//! ## Constant-time comparison and updater verification
+//!
+//! ```rust
+//! use bitefoundry_runtime::util::{constant_time_eq, hex_encode};
+//!
+//! assert!(constant_time_eq(b"token-abc", b"token-abc"));
+//! assert!(!constant_time_eq(b"token-abc", b"token-xyz"));
+//! assert_eq!(hex_encode([0xde, 0xad]), "dead");
+//!
+//! #[cfg(feature = "updater")]
+//! {
+//!     use bitefoundry_runtime::updater::{parse_semver, validate_github_repo};
+//!     assert_eq!(validate_github_repo("BiteFoundry/teams").expect("repo"), "BiteFoundry/teams");
+//!     assert_eq!(parse_semver("v0.6.0").expect("semver"), (0, 6, 0));
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
