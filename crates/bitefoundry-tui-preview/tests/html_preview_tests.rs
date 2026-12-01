@@ -1,0 +1,387 @@
+#[cfg(feature = "html-graphics")]
+use bitefoundry_media::TerminalGraphicsCaps;
+use bitefoundry_media::{ActivePixelGraphic, TerminalImageProtocol};
+use bitefoundry_theme::{ansi16, editorial_light, midnight_dark, no_color, SemanticStyles};
+#[cfg(feature = "html-graphics")]
+use bitefoundry_tui_preview::render_html_preview_modal;
+use bitefoundry_tui_preview::{
+    draw_html_preview_modal, html_theme_from_semantic, mask_pixel_cells, HtmlPreviewLayout,
+    HtmlPreviewMode, HtmlPreviewOutcome, HtmlPreviewState, HtmlRenderContext, HtmlTheme,
+    HtmlThemeExt, PixelLayerPlacement,
+};
+use ratatui::backend::TestBackend;
+use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Color;
+use ratatui::Terminal;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn buffer_text(buf: &Buffer) -> String {
+    let mut out = String::new();
+    for y in buf.area.top()..buf.area.bottom() {
+        for x in buf.area.left()..buf.area.right() {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn draw_html(
+    state: &mut HtmlPreviewState,
+    area: Rect,
+    ctx: &HtmlRenderContext<'_>,
+) -> (
+    Terminal<TestBackend>,
+    HtmlPreviewLayout,
+    Vec<PixelLayerPlacement>,
+) {
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut pixels = Vec::new();
+    let mut layout = HtmlPreviewLayout::default();
+    terminal
+        .draw(|frame| {
+            layout = draw_html_preview_modal(frame, area, state, ctx, &mut pixels);
+        })
+        .unwrap();
+    (terminal, layout, pixels)
+}
+
+#[test]
+fn html_theme_maps_semantic_dark_light_ansi16_and_no_color() {
+    let dark = SemanticStyles::new(midnight_dark());
+    let dark_html = HtmlTheme::from_semantic(&dark);
+    assert_eq!(dark_html, html_theme_from_semantic(&dark));
+    assert_eq!(dark_html.text, dark.fg_primary);
+    assert_eq!(dark_html.accent, dark.accent);
+    assert_eq!(dark_html.code_bg, dark.bg_code);
+    assert_eq!(dark_html.focus_bg, dark.accent);
+
+    let light = SemanticStyles::new(editorial_light());
+    let light_html = HtmlTheme::from_semantic(&light);
+    assert_eq!(light_html.text, light.fg_primary);
+    assert_eq!(light_html.focus_bg, light.accent);
+
+    let a16 = SemanticStyles::new(ansi16());
+    let a16_html = HtmlTheme::from_semantic(&a16);
+    assert_eq!(a16_html.focus_fg, Color::Black);
+
+    let nc = SemanticStyles::new(no_color());
+    assert_eq!(HtmlTheme::from_semantic(&nc), HtmlTheme::no_color());
+}
+
+#[test]
+fn html_preview_renders_pills_toggles_mode_and_routes_header_clicks() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let html = "<html><head><title>Release Notes</title></head><body><h1>v1.0</h1><p>Hello world</p></body></html>";
+    let mut state = HtmlPreviewState::new(None, html.to_string());
+    assert_eq!(state.title(), "Release Notes");
+    assert_eq!(state.mode(), HtmlPreviewMode::Rich);
+
+    let area = Rect::new(0, 0, 100, 26);
+    let ctx = HtmlRenderContext::new(&semantic);
+    let (term, layout, _pixels) = draw_html(&mut state, area, &ctx);
+
+    let text = buffer_text(term.backend().buffer());
+    assert!(text.contains("Release Notes"));
+    assert!(text.contains("[HTML]"));
+    assert!(text.contains("[m: Raw]"));
+    assert!(text.contains("[o: Browser]"));
+    assert!(text.contains("[✕ Esc]"));
+    assert!(text.contains("Hello world"));
+
+    assert!(layout.mode_button.width > 0);
+    assert!(layout.browser_button.width > 0);
+    assert!(layout.close_button.width > 0);
+    assert!(layout.viewport.width > 0 && layout.viewport.height > 0);
+
+    // Click [m: Raw] pill -> switches to Raw mode.
+    assert_eq!(
+        state.handle_mouse_click(layout.mode_button.x, layout.mode_button.y, &layout),
+        HtmlPreviewOutcome::ToggleMode
+    );
+    assert_eq!(state.mode(), HtmlPreviewMode::Raw);
+
+    let (term_raw, layout_raw, _) = draw_html(&mut state, area, &ctx);
+    let raw_text = buffer_text(term_raw.backend().buffer());
+    assert!(raw_text.contains("[RAW]"));
+    assert!(raw_text.contains("[m: Rich]"));
+    assert!(raw_text.contains("<h1>"));
+
+    // Click [o: Browser] pill -> OpenInBrowser.
+    assert_eq!(
+        state.handle_mouse_click(
+            layout_raw.browser_button.x,
+            layout_raw.browser_button.y,
+            &layout_raw
+        ),
+        HtmlPreviewOutcome::OpenInBrowser
+    );
+
+    // Click [✕ Esc] pill -> Close.
+    assert_eq!(
+        state.handle_mouse_click(
+            layout_raw.close_button.x,
+            layout_raw.close_button.y,
+            &layout_raw
+        ),
+        HtmlPreviewOutcome::Close
+    );
+}
+
+#[test]
+fn html_preview_scroll_keys_wheel_and_scrollbar_drag() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let mut body = String::from("<html><body>");
+    for i in 0..80 {
+        body.push_str(&format!("<p>Paragraph line number {i}</p>"));
+    }
+    body.push_str("</body></html>");
+
+    let mut state = HtmlPreviewState::new(Some("Long Doc".to_string()), body);
+    let area = Rect::new(0, 0, 90, 20);
+    let ctx = HtmlRenderContext::new(&semantic);
+
+    let (_term, layout, _) = draw_html(&mut state, area, &ctx);
+    assert!(layout.total_lines > usize::from(layout.viewport.height));
+    assert!(layout.max_scroll_y > 0);
+    assert!(layout.scrollbar.width == 1 && layout.scrollbar.height > 0);
+    assert!(layout.scrollbar_geom.is_some());
+
+    // Keyboard & wheel scroll.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('j'))),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+    assert_eq!(state.scroll_y(), 2);
+    assert_eq!(state.handle_scroll(5), HtmlPreviewOutcome::ScrollChanged);
+    assert_eq!(state.scroll_y(), 7);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('k'))),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+    assert_eq!(state.scroll_y(), 5);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('g'))),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+    assert_eq!(state.scroll_y(), 0);
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('G'))),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+
+    let (_term2, layout2, _) = draw_html(&mut state, area, &ctx);
+    assert_eq!(state.scroll_y(), layout2.max_scroll_y);
+
+    // Click top of scrollbar track -> pages up; drag thumb -> scrolls smoothly.
+    state.set_scroll_y(0);
+    let (_term3, layout3, _) = draw_html(&mut state, area, &ctx);
+    let geom = layout3.scrollbar_geom.unwrap();
+    // Click on thumb top to begin drag.
+    assert_eq!(
+        state.handle_mouse_click(layout3.scrollbar.x, geom.thumb_top, &layout3),
+        HtmlPreviewOutcome::Continue
+    );
+    let drag_target_row = layout3.scrollbar.bottom().saturating_sub(1);
+    assert_eq!(
+        state.handle_scrollbar_drag(drag_target_row),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+    assert!(state.scroll_y() > 0);
+    state.handle_scrollbar_release();
+}
+
+#[test]
+fn html_preview_links_inputs_ime_and_markdown_mode() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let html = r#"<html><body>
+        <p><a href="https://bitefoundry.dev">Visit BiteFoundry</a></p>
+        <input type="text" value="hi" />
+    </body></html>"#;
+    let mut state = HtmlPreviewState::new(Some("Controls".to_string()), html.to_string());
+    let area = Rect::new(0, 0, 90, 22);
+    let ctx = HtmlRenderContext::new(&semantic);
+    let (_term, layout, _) = draw_html(&mut state, area, &ctx);
+
+    // Tab focuses first control (link); Enter activates -> OpenUrl.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Tab)),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Enter)),
+        HtmlPreviewOutcome::OpenUrl("https://bitefoundry.dev".to_string())
+    );
+
+    // Tab to text input, activate editing, type & paste, backspace, finish.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Tab)),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    let _ = state.handle_key(key(KeyCode::Enter));
+    assert!(state.is_editing_input());
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('!'))),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    assert_eq!(
+        state.handle_paste("ok\n"),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Backspace)),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    let _ = state.handle_key(key(KeyCode::Esc));
+    assert!(!state.is_editing_input());
+
+    // CopyRaw ('y'), IME normalization ('ㅡ' -> 'm', 'ㅂ' -> 'q'), KeyEventKind::Release ignored.
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('y'))),
+        HtmlPreviewOutcome::CopyRaw
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('ㅡ'))),
+        HtmlPreviewOutcome::ToggleMode
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char('ㅂ'))),
+        HtmlPreviewOutcome::Close
+    );
+    let mut release = key(KeyCode::Char('q'));
+    release.kind = KeyEventKind::Release;
+    assert_eq!(state.handle_key(release), HtmlPreviewOutcome::Continue);
+
+    // Click link directly in viewport coordinates after switching back to Rich.
+    state.set_mode(HtmlPreviewMode::Rich);
+    let (_term2, layout2, _) = draw_html(&mut state, area, &ctx);
+    let theme = HtmlTheme::from_semantic(&semantic);
+    let ctrl = state
+        .session
+        .render(layout2.viewport.width, &theme, false)
+        .controls[0]
+        .clone();
+    let click_col = layout2.viewport.x + ctrl.col_start + 1;
+    let click_row = layout2.viewport.y + u16::try_from(ctrl.line).unwrap();
+    assert_eq!(
+        state.handle_mouse_click(click_col, click_row, &layout2),
+        HtmlPreviewOutcome::OpenUrl("https://bitefoundry.dev".to_string())
+    );
+    assert!(!layout.is_empty());
+
+    // Markdown preview badge & serve_html.
+    let mut md = HtmlPreviewState::new_markdown(None, "# Hello MD\n\nBody text".to_string());
+    assert_eq!(md.title(), "Markdown Preview");
+    assert!(md.serve_html().contains("Hello MD"));
+    let (md_term, _, _) = draw_html(&mut md, area, &ctx);
+    assert!(buffer_text(md_term.backend().buffer()).contains("[MD]"));
+}
+
+#[test]
+fn mask_pixel_cells_sets_skip_diff_option_inside_rect_only() {
+    let area = Rect::new(0, 0, 20, 10);
+    let mut buf = Buffer::empty(area);
+    let target = Rect::new(4, 2, 6, 3);
+    mask_pixel_cells(&mut buf, target);
+
+    for y in 0..area.height {
+        for x in 0..area.width {
+            let expected = if (4..10).contains(&x) && (2..5).contains(&y) {
+                CellDiffOption::Skip
+            } else {
+                CellDiffOption::default()
+            };
+            assert_eq!(buf[(x, y)].diff_option, expected, "cell ({x}, {y})");
+        }
+    }
+
+    let placement =
+        PixelLayerPlacement::new("k1", target, TerminalImageProtocol::Sixel, Some("p".into()));
+    let active: ActivePixelGraphic = (&placement).into();
+    assert!(placement.matches_active(&[active]));
+}
+
+#[cfg(feature = "html-graphics")]
+#[test]
+fn inline_svg_emits_pixel_placement_and_masks_active_cells_with_skip() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let html = r#"<html><body>
+        <p>Before graphic</p>
+        <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+            <rect width="120" height="80" fill="red"/>
+        </svg>
+        <p>After graphic</p>
+    </body></html>"#;
+
+    let mut state = HtmlPreviewState::new(Some("SVG Demo".to_string()), html.to_string());
+    let area = Rect::new(0, 0, 90, 26);
+    let caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: (8, 16),
+        cell_px_exact: true,
+    };
+
+    // Frame 1: no active pixels -> placement emitted, cells NOT skipped yet.
+    let ctx1 = HtmlRenderContext::new(&semantic).with_graphics_caps(caps);
+    let mut buf1 = Buffer::empty(area);
+    let mut pending1 = Vec::new();
+    let _layout1 = render_html_preview_modal(&mut buf1, area, &mut state, &ctx1, &mut pending1);
+    assert_eq!(pending1.len(), 1, "expected 1 inline Kitty pixel placement");
+    assert_eq!(pending1[0].protocol, TerminalImageProtocol::Kitty);
+    assert!(pending1[0].payload.is_some());
+    assert_eq!(state.cached_graphic_count(), 1);
+    let g_rect = pending1[0].rect;
+    assert_eq!(
+        buf1[(g_rect.x, g_rect.y)].diff_option,
+        CellDiffOption::default()
+    );
+
+    // Frame 2: placement now active -> cells inside g_rect MUST have CellDiffOption::Skip
+    // both in direct Buffer rendering and inside Frame::draw before Terminal diff flush.
+    let active = vec![pending1[0].to_pixel_placement()];
+    let ctx2 = HtmlRenderContext::new(&semantic)
+        .with_graphics_caps(caps)
+        .with_active_pixels(&active);
+    let mut buf2 = Buffer::empty(area);
+    let mut pending2 = Vec::new();
+    let _layout2 = render_html_preview_modal(&mut buf2, area, &mut state, &ctx2, &mut pending2);
+    assert_eq!(pending2.len(), 1);
+    for y in g_rect.top()..g_rect.bottom() {
+        for x in g_rect.left()..g_rect.right() {
+            assert_eq!(
+                buf2[(x, y)].diff_option,
+                CellDiffOption::Skip,
+                "expected Skip at ({x}, {y})"
+            );
+        }
+    }
+
+    // End-to-end TestBackend check: Frame draw succeeds and skips masked cells during diff.
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut frame_pixels = Vec::new();
+    term.draw(|frame| {
+        let _ = draw_html_preview_modal(frame, area, &mut state, &ctx2, &mut frame_pixels);
+        assert_eq!(
+            frame.buffer_mut()[(g_rect.x, g_rect.y)].diff_option,
+            CellDiffOption::Skip
+        );
+    })
+    .unwrap();
+    assert_eq!(frame_pixels.len(), 1);
+
+    // Halfblock fallback emits 0 pixel placements and splices lines directly.
+    let mut hb_buf = Buffer::empty(area);
+    let mut hb_pixels = Vec::new();
+    let hb_ctx = HtmlRenderContext::new(&semantic).with_graphics_caps(TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Halfblock,
+        cell_px: (8, 16),
+        cell_px_exact: true,
+    });
+    let _ = render_html_preview_modal(&mut hb_buf, area, &mut state, &hb_ctx, &mut hb_pixels);
+    assert!(hb_pixels.is_empty());
+}
