@@ -122,6 +122,19 @@
 //! let confirm_rect = render_confirm_modal(&mut buf, area, &spec, &semantic);
 //! assert!(!confirm_rect.is_empty());
 //! ```
+//!
+//! ## Toast queue
+//!
+//! ```rust
+//! use bitefoundry_tui_chrome::{ToastLevel, ToastQueue};
+//!
+//! let mut toasts = ToastQueue::new();
+//! toasts.info("Sync started");
+//! toasts.info("Sync started"); // deduplicated
+//! assert_eq!(toasts.len(), 1);
+//! toasts.success("Saved");
+//! assert_eq!(toasts.current().map(|t| (t.level, t.message.as_str())), Some((ToastLevel::Success, "Saved")));
+//! ```
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(any(windows, unix)), forbid(unsafe_code))]

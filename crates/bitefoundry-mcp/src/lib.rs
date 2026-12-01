@@ -30,6 +30,19 @@
 //! assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
 //! assert!(truncate_output_chars("가나다라마바", 3).starts_with("가나다"));
 //! ```
+//!
+//! ## Validating tool arguments and `"confirm": true`
+//!
+//! ```rust
+//! use bitefoundry_mcp::Args;
+//! use serde_json::json;
+//!
+//! let payload = json!({ "id": "item-1", "confirm": true });
+//! let args = Args::new(&payload).expect("json object");
+//! args.reject_unknown(&["id", "confirm"]).expect("no extra keys");
+//! assert_eq!(args.required_str("id").expect("id"), "item-1");
+//! args.required_true("confirm").expect("explicit confirm");
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
