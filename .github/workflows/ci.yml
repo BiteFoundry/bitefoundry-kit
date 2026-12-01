@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  kit:
+    name: Kit CI
+    permissions:
+      contents: read
+    uses: BiteFoundry/.github/.github/workflows/reusable-rust-ci.yml@9af072262b5b4b2683aeaaaa3f873f559e02584a # main
+    with:
+      workspace: true
+      check-no-default-features: false
+      post-check: sync-catalog
+
+  smoke-apps:
+    name: Smoke ${{ matrix.app }}
+    needs: kit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+    defaults:
+      run:
+        working-directory: app
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '["teams","outlook","onenote","sharepoint","atlassian","notion","obsidian","google","linear"]' || '["teams","linear","obsidian"]') }}
+    steps:
+      - name: Checkout kit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: bitefoundry-kit
+          persist-credentials: false
+
+      - name: Checkout app
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: BiteFoundry/${{ matrix.app }}
+          path: app
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache Rust build # zizmor: ignore[cache-poisoning] - non-publishing smoke check
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: app
+          key: smoke-${{ matrix.app }}
+
+      - name: Patch and check app
+        run: |
+          if ! grep -q 'BiteFoundry/bitefoundry-kit' Cargo.toml; then
+            echo "App does not reference BiteFoundry/bitefoundry-kit yet; skipping."
+            exit 0
+          fi
+          {
+            printf '\n[patch."https://github.com/BiteFoundry/bitefoundry-kit"]\n'
+            for dir in ../bitefoundry-kit/crates/*; do
+              [ -d "$dir" ] || continue
+              name=$(basename "$dir")
+              printf '%s = { path = "%s" }\n' "$name" "$dir"
+            done
+          } >> Cargo.toml
+          # [patch] changes Cargo dependency resolution, so --locked cannot be used here.
+          cargo check --profile ci --all-targets
