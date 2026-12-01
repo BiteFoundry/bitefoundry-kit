@@ -1,0 +1,44 @@
+[package]
+name = "bitefoundry-auth"
+version = "0.1.1"
+edition = "2021"
+description = "Hardened OAuth2 PKCE, OS keyring/0600 token storage, external token brokers, JWT diagnostics, and Microsoft 365 Entra ID auth for BiteFoundry apps"
+license = "MIT"
+repository = "https://github.com/BiteFoundry/bitefoundry-auth"
+
+[features]
+default = []
+m365 = ["dep:reqwest", "dep:chrono", "dep:toml", "bitefoundry-runtime/tls"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bitefoundry-runtime = { git = "https://github.com/BiteFoundry/bitefoundry-runtime", rev = "179d1a5084b3f789991e9f36b83fac24bd659ed6", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"], optional = true }
+open = "5"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "http2", "gzip"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "net", "process", "sync", "time"] }
+toml = { version = "0.8", optional = true }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = 0
