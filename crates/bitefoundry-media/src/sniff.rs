@@ -1,0 +1,468 @@
+//! Raster/SVG/HTML content sniffing, `data:image/*` URI decoding, and optional SVG rasterization.
+
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD as B64_STANDARD, STANDARD_NO_PAD as B64_NO_PAD};
+use base64::Engine as _;
+
+use crate::protocol::FitBox;
+
+/// Maximum decoded byte size accepted for `data:image/*` URIs (8 MiB).
+const MAX_DATA_URI_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(feature = "svg-graphics")]
+const MAX_SVG_RASTER_DIM_PX: u32 = 2048;
+
+fn ascii_lower_trimmed_prefix(bytes: &[u8], max_len: usize) -> String {
+    let mut slice = bytes;
+    if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        slice = &slice[3..];
+    }
+    while let Some(&b) = slice.first() {
+        if b.is_ascii_whitespace() {
+            slice = &slice[1..];
+        } else {
+            break;
+        }
+    }
+    let take = slice.len().min(max_len);
+    slice[..take]
+        .iter()
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect()
+}
+
+/// Returns `true` if `bytes` appear to be an SVG XML document (`<svg ...>` or `<?xml ...><svg ...>`).
+pub fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
+    let head = ascii_lower_trimmed_prefix(bytes, 1024);
+    if head.is_empty() || !head.starts_with('<') {
+        return false;
+    }
+    let has_svg_tag = |s: &str| {
+        let mut rest = s;
+        while let Some(pos) = rest.find("<svg") {
+            let after = &rest[pos + 4..];
+            if after.is_empty()
+                || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+            {
+                return true;
+            }
+            rest = &rest[pos + 4..];
+        }
+        false
+    };
+    if let Some(after) = head.strip_prefix("<svg") {
+        return after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/');
+    }
+    (head.starts_with("<?xml") || head.starts_with("<!doctype svg") || head.starts_with("<!--"))
+        && has_svg_tag(&head)
+}
+
+/// Returns `true` if `bytes` appear to be an HTML/XHTML document rather than raster image data.
+pub fn looks_like_html_bytes(bytes: &[u8]) -> bool {
+    if looks_like_svg_bytes(bytes) {
+        return false;
+    }
+    let head = ascii_lower_trimmed_prefix(bytes, 512);
+    if head.is_empty() || !head.starts_with('<') {
+        return false;
+    }
+    if head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<head")
+        || head.starts_with("<body")
+        || head.starts_with("<title")
+        || head.starts_with("<meta")
+        || head.starts_with("<script")
+        || head.starts_with("<div")
+        || head.starts_with("<p>")
+        || head.starts_with("<p ")
+    {
+        return true;
+    }
+    if head.starts_with("<!--") || head.starts_with("<?xml") {
+        return head.contains("<!doctype html") || head.contains("<html");
+    }
+    false
+}
+
+/// Returns `true` if `bytes` have a valid raster image magic header (PNG/JPEG/GIF/WebP/BMP)
+/// and are not spoofed HTML or SVG markup.
+pub fn is_safe_raster_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || looks_like_html_bytes(bytes) || looks_like_svg_bytes(bytes) {
+        return false;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 14 {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn reject_html_bytes(bytes: &[u8]) -> Result<()> {
+    if looks_like_html_bytes(bytes) {
+        bail!("Received HTML document instead of raster image data");
+    }
+    Ok(())
+}
+
+/// Validates that `bytes` represent a supported raster image (or SVG when `svg-graphics` is enabled),
+/// explicitly rejecting HTML documents with a clear diagnostic error.
+pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<()> {
+    if is_safe_raster_image(bytes) {
+        return Ok(());
+    }
+    if looks_like_svg_bytes(bytes) {
+        #[cfg(feature = "svg-graphics")]
+        {
+            return Ok(());
+        }
+        #[cfg(not(feature = "svg-graphics"))]
+        {
+            bail!(
+                "SVG rasterization is disabled in this build (rebuild with `--features svg-graphics`)"
+            );
+        }
+    }
+    if looks_like_html_bytes(bytes) {
+        bail!("Content is HTML rather than a raster image (open in interactive HTML viewer)");
+    }
+    bail!("Failed to decode image: unsupported or invalid raster image header")
+}
+
+/// Returns `true` if a MIME type or filename looks like a supported image
+/// (`png`, `jpeg`, `jpg`, `gif`, `webp`, `bmp`, `svg`).
+/// Explicitly rejects HTML (`.html`, `.htm`, `.xhtml`, `text/html`, `application/xhtml+xml`).
+pub fn is_image_mime_or_name(content_type: &str, file_name: Option<&str>) -> bool {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(ct.as_str(), "text/html" | "application/xhtml+xml") {
+        return false;
+    }
+    if let Some(name) = file_name {
+        let base = name
+            .split(['#', '?'])
+            .next()
+            .unwrap_or(name)
+            .trim()
+            .to_ascii_lowercase();
+        if base.ends_with(".html") || base.ends_with(".htm") || base.ends_with(".xhtml") {
+            return false;
+        }
+        if base.ends_with(".png")
+            || base.ends_with(".jpg")
+            || base.ends_with(".jpeg")
+            || base.ends_with(".gif")
+            || base.ends_with(".webp")
+            || base.ends_with(".bmp")
+            || base.ends_with(".svg")
+        {
+            return true;
+        }
+    }
+    matches!(
+        ct.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/svg+xml"
+            | "hostedcontent"
+    )
+}
+
+/// Returns `true` if an attachment's MIME type or filename represents an image (including `.svg`/`.svgz`),
+/// while explicitly rejecting HTML/XHTML attachments.
+pub fn is_image_attachment(mime_type: &str, filename: &str) -> bool {
+    let m_base = mime_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(m_base.as_str(), "text/html" | "application/xhtml+xml") || m_base.contains("html") {
+        return false;
+    }
+
+    let f = filename.trim().to_ascii_lowercase();
+    if f.ends_with(".html") || f.ends_with(".htm") || f.ends_with(".xhtml") {
+        return false;
+    }
+
+    if m_base == "image/svg+xml" || m_base.starts_with("image/") {
+        return true;
+    }
+    f.ends_with(".png")
+        || f.ends_with(".jpg")
+        || f.ends_with(".jpeg")
+        || f.ends_with(".gif")
+        || f.ends_with(".webp")
+        || f.ends_with(".svg")
+        || f.ends_with(".svgz")
+}
+
+/// Decodes a `data:image/*` URI into `(raw_bytes, mime)`, enforcing the 8 MiB limit and
+/// verifying magic bytes so spoofed HTML/script payloads are rejected.
+pub fn decode_data_image_uri(uri: &str) -> Result<(Vec<u8>, String)> {
+    let trimmed = uri.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+        bail!("malformed data: URI");
+    }
+    if trimmed.len() > MAX_DATA_URI_BYTES * 2 {
+        bail!("data:image URI exceeds maximum allowed size");
+    }
+    let Some((meta, payload)) = trimmed[5..].split_once(',') else {
+        bail!("malformed data: URI (missing comma separator)");
+    };
+    let mut parts = meta.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let is_svg = mime == "image/svg+xml";
+
+    #[cfg(not(feature = "svg-graphics"))]
+    if is_svg {
+        bail!(
+            "SVG image preview is disabled in this build (rebuild with `--features svg-graphics`)"
+        );
+    }
+
+    if !matches!(
+        mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-ms-bmp"
+            | "image/svg+xml"
+    ) {
+        bail!("unsupported data URI MIME type: {mime}");
+    }
+
+    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if compact.len() > (MAX_DATA_URI_BYTES * 4) / 3 + 16 {
+            bail!("base64 data URI payload exceeds 8 MiB limit");
+        }
+        B64_STANDARD
+            .decode(compact.as_bytes())
+            .or_else(|_| B64_NO_PAD.decode(compact.as_bytes()))
+            .context("invalid base64 payload in data URI")?
+    } else {
+        #[cfg(not(feature = "svg-graphics"))]
+        {
+            bail!("non-base64 data:image URI requires the `svg-graphics` feature");
+        }
+        #[cfg(feature = "svg-graphics")]
+        {
+            percent_decode_bytes(payload)
+        }
+    };
+
+    if bytes.is_empty() {
+        bail!("empty data:image payload");
+    }
+    if bytes.len() > MAX_DATA_URI_BYTES {
+        bail!("decoded data:image payload exceeds 8 MiB limit");
+    }
+
+    if is_svg {
+        if !looks_like_svg_bytes(&bytes) {
+            bail!("data:image/svg+xml payload failed SVG verification");
+        }
+    } else if !is_safe_raster_image(&bytes) {
+        bail!("data:{mime} payload failed raster magic verification");
+    }
+
+    Ok((bytes, mime))
+}
+
+#[cfg(feature = "svg-graphics")]
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(feature = "svg-graphics")]
+fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::OnceLock;
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
+}
+
+#[cfg(feature = "svg-graphics")]
+fn ensure_svg_xmlns(svg_bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if svg_bytes.starts_with(&[0x1F, 0x8B]) {
+        return std::borrow::Cow::Borrowed(svg_bytes);
+    }
+    let Ok(text) = std::str::from_utf8(svg_bytes) else {
+        return std::borrow::Cow::Borrowed(svg_bytes);
+    };
+
+    let lower = text.to_ascii_lowercase();
+    let Some(svg_pos) = lower.find("<svg") else {
+        return std::borrow::Cow::Borrowed(svg_bytes);
+    };
+    let after_tag = svg_pos + 4;
+    if let Some(&b) = lower.as_bytes().get(after_tag) {
+        if !b.is_ascii_whitespace() && b != b'>' && b != b'/' {
+            return std::borrow::Cow::Borrowed(svg_bytes);
+        }
+    }
+
+    let Some(close_rel) = lower[svg_pos..].find('>') else {
+        return std::borrow::Cow::Borrowed(svg_bytes);
+    };
+    let open_tag_lower = &lower[svg_pos..svg_pos + close_rel];
+    let needs_xmlns = !open_tag_lower.contains("xmlns=");
+    let needs_xlink = lower.contains("xlink:href") && !open_tag_lower.contains("xmlns:xlink=");
+
+    if !needs_xmlns && !needs_xlink {
+        return std::borrow::Cow::Borrowed(svg_bytes);
+    }
+
+    let mut out = String::with_capacity(text.len() + 80);
+    out.push_str(&text[..after_tag]);
+    if needs_xmlns {
+        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+    }
+    if needs_xlink {
+        out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+    }
+    out.push_str(&text[after_tag..]);
+    std::borrow::Cow::Owned(out.into_bytes())
+}
+
+#[cfg(feature = "svg-graphics")]
+fn svg_raster_bounds(fit: FitBox, cell_px: (u16, u16)) -> (u32, u32) {
+    let zoom = fit.zoom_pct.clamp(25, 300) as u32;
+    let max_w = (fit.view_cols.max(4) as u32)
+        .saturating_mul(cell_px.0.max(1) as u32)
+        .saturating_mul(zoom)
+        / 100;
+    let max_h = if fit.scrollable {
+        MAX_SVG_RASTER_DIM_PX
+    } else {
+        (fit.view_rows.max(2) as u32)
+            .saturating_mul(cell_px.1.max(1) as u32)
+            .saturating_mul(zoom)
+            / 100
+    };
+    (
+        max_w.clamp(64, MAX_SVG_RASTER_DIM_PX),
+        max_h.clamp(64, MAX_SVG_RASTER_DIM_PX),
+    )
+}
+
+#[cfg(feature = "svg-graphics")]
+pub(crate) fn rasterize_svg_png(
+    bytes: &[u8],
+    fit: FitBox,
+    cell_px: (u16, u16),
+) -> Result<Arc<[u8]>> {
+    use anyhow::anyhow;
+    use resvg::tiny_skia::{Pixmap, Transform};
+    use resvg::usvg;
+
+    if bytes.is_empty() {
+        bail!("empty SVG input");
+    }
+    let (max_px_w, max_px_h) = svg_raster_bounds(fit, cell_px);
+    let normalized = ensure_svg_xmlns(bytes);
+    let opts = usvg::Options {
+        fontdb: shared_fontdb(),
+        font_family: "sans-serif".to_string(),
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(&normalized, &opts)
+        .map_err(|e| anyhow!("Failed to rasterize SVG image: {e}"))?;
+
+    let src_size = tree.size();
+    let src_w = src_size.width();
+    let src_h = src_size.height();
+    if src_w <= 0.0 || src_h <= 0.0 || !src_w.is_finite() || !src_h.is_finite() {
+        bail!("SVG has invalid dimensions ({src_w}x{src_h})");
+    }
+
+    let cap_w = max_px_w.clamp(1, MAX_SVG_RASTER_DIM_PX) as f32;
+    let cap_h = max_px_h.clamp(1, MAX_SVG_RASTER_DIM_PX) as f32;
+    let scale = (cap_w / src_w).min(cap_h / src_h).min(1.0);
+
+    let out_w = (src_w * scale)
+        .round()
+        .clamp(1.0, MAX_SVG_RASTER_DIM_PX as f32) as u32;
+    let out_h = (src_h * scale)
+        .round()
+        .clamp(1.0, MAX_SVG_RASTER_DIM_PX as f32) as u32;
+
+    let mut pixmap = Pixmap::new(out_w, out_h)
+        .ok_or_else(|| anyhow!("failed to allocate {out_w}x{out_h} pixmap"))?;
+    let sx = out_w as f32 / src_w;
+    let sy = out_h as f32 / src_h;
+    resvg::render(&tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+
+    let png = pixmap
+        .encode_png()
+        .map_err(|e| anyhow!("Failed to encode rasterized SVG PNG: {e}"))?;
+    Ok(Arc::from(png))
+}
+
+#[cfg(not(feature = "svg-graphics"))]
+pub(crate) fn rasterize_svg_png(
+    _bytes: &[u8],
+    _fit: FitBox,
+    _cell_px: (u16, u16),
+) -> Result<Arc<[u8]>> {
+    bail!(
+        "SVG image preview requires the `svg-graphics` feature (rebuild with `--features svg-graphics`)"
+    )
+}
