@@ -1,16 +1,11 @@
 [package]
 name = "bitefoundry-tui-mouse"
-version = "0.4.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Shared Ratatui mouse interaction engine (multi-click, buffer drag text selection + OSC 52, pane divider resize, scrollbar drag & renderer, generic hit map, hover coalescing, link hit-testing, CJK click-to-cursor, and item drag-and-drop) for BiteFoundry TUI apps"
-license = "MIT"
-repository = "https://github.com/BiteFoundry/bitefoundry-tui-mouse"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 ratatui-core = "0.1"
 unicode-width = "0.2"
-
-[profile.ci]
-inherits = "dev"
-opt-level = 0
-debug = 0
