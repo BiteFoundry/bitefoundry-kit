@@ -30,6 +30,6 @@ jobs:
     name: Security Audit
     permissions:
       contents: read
-    uses: BiteFoundry/.github/.github/workflows/reusable-security-audit.yml@9af072262b5b4b2683aeaaaa3f873f559e02584a # main
+    uses: BiteFoundry/.github/.github/workflows/reusable-security-audit.yml@9af072262b5b4b2683aeaaaa3f873f559e02584a # v1.0.0
     with:
       check-workflows: true
