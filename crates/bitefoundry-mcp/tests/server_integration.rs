@@ -115,6 +115,19 @@ impl McpHandler for DemoHandler {
                         "long-string" => {
                             ToolCallOutput::json_structured(&json!({ "name": "한🚀".repeat(100) }))
                         }
+                        "structured-markdown" | "text-markdown" => {
+                            let payload = json!({
+                                "title": "Workspace notes",
+                                "markdown": "한🚀\"\n".repeat(200),
+                                "comments": vec![0; 120],
+                                "links": vec![1; 120],
+                            });
+                            if id == "structured-markdown" {
+                                ToolCallOutput::json_structured(&payload)
+                            } else {
+                                ToolCallOutput::json(&payload)
+                            }
+                        }
                         "not-found" => Err(McpError::coded("not_found", "X missing")),
                         "internal-error" => Err(McpError::internal("backend failed")),
                         _ => ToolCallOutput::json_structured(&json!({
@@ -468,19 +481,47 @@ async fn truncates_largest_json_array_and_preserves_structured_content_presence(
 }
 
 #[tokio::test]
-async fn falls_back_to_utf8_text_for_an_object_without_an_array() {
-    let response = call_demo_tool("get_item", json!({ "id": "long-string" }), 32).await;
-    let result = &response["result"];
-    let full = json!({ "name": "한🚀".repeat(100) }).to_string();
-    assert_eq!(
-        result["content"][0]["text"],
-        truncate_output_chars(&full, 32)
-    );
-    assert!(result.get("structuredContent").is_none());
+async fn truncates_string_heavy_json_at_serialized_character_limit() {
+    let original = "한🚀\"\n".repeat(200);
+    for (id, had_structured) in [("structured-markdown", true), ("text-markdown", false)] {
+        let response = call_demo_tool("get_item", json!({ "id": id }), 400).await;
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 400);
+        let payload: Value = serde_json::from_str(text).unwrap();
+        let kept = payload["markdown"].as_str().unwrap();
+        assert!(!kept.is_empty() && original.starts_with(kept));
+        assert_eq!(payload["title"], "Workspace notes");
+        assert_eq!(payload["comments"], json!([]));
+        assert_eq!(payload["links"], json!([]));
+        assert_eq!(
+            payload["truncated"]["omitted_chars"],
+            original.chars().count() - kept.chars().count()
+        );
+        assert_eq!(
+            result.get("structuredContent"),
+            had_structured.then_some(&payload)
+        );
+    }
 }
 
 #[tokio::test]
-async fn preserves_structured_output_at_unicode_character_limit_and_drops_it_at_zero() {
+async fn falls_back_to_a_valid_json_omission_marker_when_fields_cannot_fit() {
+    let response = call_demo_tool("get_item", json!({ "id": "long-string" }), 32).await;
+    let result = &response["result"];
+    let full = json!({ "name": "한🚀".repeat(100) }).to_string();
+    let payload = json!({
+        "truncated": {
+            "omitted_chars": full.chars().count(),
+            "hint": "narrow the request or raise --max-output-chars",
+        }
+    });
+    assert_eq!(result["content"][0]["text"], payload.to_string());
+    assert_eq!(result["structuredContent"], payload);
+}
+
+#[tokio::test]
+async fn preserves_structured_output_at_unicode_character_limit_and_uses_marker_at_zero() {
     let args = json!({ "id": "한🚀" });
     let payload = json!({ "id": "한🚀", "limit": 10, "status": "ok" });
     let expected = payload.to_string();
@@ -488,12 +529,14 @@ async fn preserves_structured_output_at_unicode_character_limit_and_drops_it_at_
     assert_eq!(at_limit["result"]["content"][0]["text"], expected);
     assert_eq!(at_limit["result"]["structuredContent"], payload);
 
-    let at_zero = call_demo_tool("get_item", args, 0).await;
-    assert_eq!(at_zero["result"]["content"][0]["text"], "");
-    assert!(at_zero["result"].get("structuredContent").is_none());
-    let array_at_zero = call_demo_tool("get_item", json!({ "id": "structured-items" }), 0).await;
-    assert_eq!(array_at_zero["result"]["content"][0]["text"], "");
-    assert!(array_at_zero["result"].get("structuredContent").is_none());
+    for args in [args, json!({ "id": "structured-items" })] {
+        let at_zero = call_demo_tool("get_item", args, 0).await;
+        let result = &at_zero["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert!(payload["truncated"]["omitted_chars"].as_u64().unwrap() > 0);
+        assert_eq!(result["structuredContent"], payload);
+    }
 }
 
 #[tokio::test]

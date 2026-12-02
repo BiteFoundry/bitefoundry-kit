@@ -1,4 +1,5 @@
 use std::{
+    fs,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -9,11 +10,122 @@ use std::{
 
 use bitefoundry_sqlite::{
     build_contextual_snippet, build_fts5_query, column_exists, contains_cjk, ensure_fts5_table,
-    escape_like, run_migrations, set_user_version, should_use_like_fallback, table_exists,
-    user_version, FtsTokenizer, SqlitePool, SqlitePoolConfig, DEFAULT_READER_POOL_SIZE,
+    escape_like, is_corruption_error, run_migrations, set_user_version, should_use_like_fallback,
+    table_exists, user_version, FtsTokenizer, SqlitePool, SqlitePoolConfig,
+    DEFAULT_READER_POOL_SIZE,
 };
 use rusqlite::params;
 use tempfile::tempdir;
+
+#[test]
+fn dropping_pool_checkpoints_wal_after_closing_idle_readers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let wal = dir.path().join("app.db-wal");
+    let shm = dir.path().join("app.db-shm");
+    let pool = SqlitePool::open(&path).unwrap();
+    pool.write_conn()
+        .execute_batch("CREATE TABLE entries (id INTEGER); INSERT INTO entries VALUES (42);")
+        .unwrap();
+    let read_id = |conn: &rusqlite::Connection| {
+        conn.query_row("SELECT id FROM entries", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(read_id(&pool.read_conn().unwrap()), 42);
+    assert_eq!(pool.idle_reader_count(), 1);
+    assert!(wal.exists() && shm.exists());
+    drop(pool);
+    assert!(!wal.exists() && !shm.exists());
+    assert_eq!(read_id(&rusqlite::Connection::open(&path).unwrap()), 42);
+}
+
+#[test]
+fn corrupt_database_header_is_rejected_even_with_a_valid_wal() {
+    let dir = tempdir().unwrap();
+    let source = SqlitePool::open(dir.path().join("source.db")).unwrap();
+    source
+        .write_conn()
+        .execute_batch("CREATE TABLE entries (id INTEGER); INSERT INTO entries VALUES (42);")
+        .unwrap();
+    let wal = fs::read(dir.path().join("source.db-wal")).unwrap();
+    assert!(wal.len() > 32);
+
+    for (name, corrupt) in [
+        ("zero", vec![0; 4096]),
+        ("garbage", vec![b'x'; 4_700]),
+        ("short", b"SQLite format 3".to_vec()),
+    ] {
+        let name = format!("{name}#%.db");
+        let path = dir.path().join(&name);
+        fs::write(&path, corrupt).unwrap();
+        fs::write(dir.path().join(format!("{name}-wal")), &wal).unwrap();
+
+        for error in [
+            SqlitePool::open(&path).unwrap_err(),
+            SqlitePool::open_readonly(&path).unwrap_err(),
+        ] {
+            assert!(is_corruption_error(&error), "{name}: {error:#}");
+            assert_eq!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .unwrap()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::NotADatabase),
+                "{name}: {error:#}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_readonly_pool_preserves_existing_posix_read_lock() {
+    use std::{env, process::Command, time::Duration};
+
+    const CHILD_DB: &str = "BITEFOUNDRY_SQLITE_LOCK_TEST_DB";
+    if let Some(path) = env::var_os(CHILD_DB) {
+        let writer = rusqlite::Connection::open(path).unwrap();
+        writer.busy_timeout(Duration::ZERO).unwrap();
+        let error = writer.execute_batch("BEGIN EXCLUSIVE;").unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("app #?%25.db");
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader
+        .execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE entries (id INTEGER); BEGIN;")
+        .unwrap();
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let assert_exclusive_writer_is_blocked = || {
+        let child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opening_readonly_pool_preserves_existing_posix_read_lock",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &path)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    };
+    assert_exclusive_writer_is_blocked();
+    drop(SqlitePool::open_readonly(&path).unwrap());
+    assert_exclusive_writer_is_blocked();
+}
 
 #[cfg(unix)]
 fn unix_mode(path: &Path) -> u32 {
