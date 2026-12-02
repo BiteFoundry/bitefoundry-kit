@@ -65,6 +65,8 @@ impl Drop for ExitGuard<'_> {
 enum WaitOutcome {
     Wake,
     InputReady,
+    #[cfg(unix)]
+    Resize,
     Closed,
 }
 
@@ -215,6 +217,17 @@ where
         match shared.waker.wait_for_input_or_wake() {
             WaitOutcome::Wake => continue,
             WaitOutcome::Closed => break,
+            #[cfg(unix)]
+            WaitOutcome::Resize => {
+                if shared.should_yield() {
+                    continue;
+                }
+                if let Ok((w, h)) = ratatui::crossterm::terminal::size() {
+                    if !on_event(Event::Resize(w, h)) {
+                        break;
+                    }
+                }
+            }
             WaitOutcome::InputReady => match drain_crossterm_events(shared, &mut on_event) {
                 DrainStatus::Drained | DrainStatus::Yielded => continue,
                 DrainStatus::Empty => shared.waker.wait_timeout_ms(EMPTY_READ_BACKOFF_MS),
@@ -237,6 +250,11 @@ where
             Ok(true) => match event::read() {
                 Ok(ev) => {
                     drained_any = true;
+                    // The Unix waker already delivers resize events, independent of stdin.
+                    #[cfg(unix)]
+                    if matches!(ev, Event::Resize(..)) {
+                        continue;
+                    }
                     if !on_event(ev) {
                         return DrainStatus::Stop;
                     }
@@ -356,33 +374,51 @@ mod platform {
 #[cfg(unix)]
 mod platform {
     use std::ffi::c_void;
-    use std::io;
+    use std::io::{self, Read};
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+    use signal_hook::{consts::SIGWINCH, low_level, SigId};
 
     use super::WaitOutcome;
 
     pub(super) struct OsWaker {
         read_fd: libc::c_int,
         write_fd: libc::c_int,
+        resize_rx: UnixStream,
+        resize_sig: SigId,
     }
 
     impl OsWaker {
         pub(super) fn new() -> io::Result<Self> {
+            let (resize_rx, resize_tx) = UnixStream::pair()?;
+            resize_rx.set_nonblocking(true)?;
+            resize_tx.set_nonblocking(true)?;
             let mut fds: [libc::c_int; 2] = [-1, -1];
             // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
             if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             let (read_fd, write_fd) = (fds[0], fds[1]);
-            if let Err(err) = configure_pipe_fd(read_fd).and_then(|()| configure_pipe_fd(write_fd))
+            let resize_sig = match configure_pipe_fd(read_fd)
+                .and_then(|()| configure_pipe_fd(write_fd))
+                .and_then(|()| low_level::pipe::register(SIGWINCH, resize_tx))
             {
-                // SAFETY: Both descriptors were opened by `pipe(2)` above and are not exposed yet.
-                unsafe {
-                    let _ = libc::close(read_fd);
-                    let _ = libc::close(write_fd);
+                Ok(sig) => sig,
+                Err(err) => {
+                    // SAFETY: Both descriptors were opened by `pipe(2)` above and are not exposed yet.
+                    unsafe {
+                        let _ = libc::close(read_fd);
+                        let _ = libc::close(write_fd);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-            Ok(Self { read_fd, write_fd })
+            };
+            Ok(Self {
+                read_fd,
+                write_fd,
+                resize_rx,
+                resize_sig,
+            })
         }
 
         pub(super) fn wake(&self) {
@@ -442,64 +478,61 @@ mod platform {
         pub(super) fn wait_for_input_or_wake(&self) -> WaitOutcome {
             // SAFETY: `isatty` is safe to invoke on `STDIN_FILENO`.
             let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
-            if is_tty {
-                let mut fds = [
-                    libc::pollfd {
-                        fd: libc::STDIN_FILENO,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: self.read_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                loop {
-                    // SAFETY: `fds` is a valid 2-element `pollfd` array; timeout `-1` blocks
-                    // until input arrives, wakeup byte is written, or a signal interrupts poll.
-                    let rc = unsafe { libc::poll(fds.as_mut_ptr(), libc::nfds_t::from(2u8), -1) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            // Returning InputReady lets SIGWINCH resize events queued inside
-                            // crossterm drain immediately while still checking paused/stop first.
-                            return WaitOutcome::InputReady;
-                        }
-                        return WaitOutcome::Closed;
-                    }
-                    if fds[1].revents != 0 {
-                        return WaitOutcome::Wake;
-                    }
-                    if (fds[0].revents & libc::POLLIN) != 0 {
-                        return WaitOutcome::InputReady;
-                    }
-                    if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                        return WaitOutcome::Closed;
-                    }
-                }
-            } else {
-                let mut pfd = libc::pollfd {
+            let mut fds = [
+                libc::pollfd {
+                    // poll ignores negative fds, so a redirected stdin cannot wake the reader.
+                    fd: if is_tty { libc::STDIN_FILENO } else { -1 },
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
                     fd: self.read_fd,
                     events: libc::POLLIN,
                     revents: 0,
-                };
-                loop {
-                    // SAFETY: `pfd` is a valid single `pollfd` entry for our owned pipe descriptor.
-                    let rc = unsafe { libc::poll(&mut pfd, libc::nfds_t::from(1u8), -1) };
-                    if rc < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.kind() == io::ErrorKind::Interrupted {
-                            return WaitOutcome::Wake;
-                        }
-                        return WaitOutcome::Closed;
+                },
+                libc::pollfd {
+                    fd: self.resize_rx.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                // SAFETY: `fds` is a valid 3-element `pollfd` array; timeout `-1` blocks
+                // until stdin, the lifecycle pipe, or the SIGWINCH socket becomes ready.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), libc::nfds_t::from(3u8), -1) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
-                    if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                        return WaitOutcome::Closed;
-                    }
-                    if (pfd.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
-                        return WaitOutcome::Wake;
-                    }
+                    return WaitOutcome::Closed;
+                }
+                if (fds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    return WaitOutcome::Closed;
+                }
+                if fds[1].revents != 0 {
+                    return WaitOutcome::Wake;
+                }
+                if (fds[2].revents & libc::POLLIN) != 0 {
+                    self.drain_resize();
+                    return WaitOutcome::Resize;
+                }
+                if (fds[0].revents & libc::POLLIN) != 0 {
+                    return WaitOutcome::InputReady;
+                }
+                if fds[0].revents != 0 {
+                    return WaitOutcome::Closed;
+                }
+            }
+        }
+
+        fn drain_resize(&self) {
+            let mut buf = [0; 64];
+            loop {
+                match (&self.resize_rx).read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break, // The non-blocking socket is empty.
                 }
             }
         }
@@ -507,6 +540,7 @@ mod platform {
 
     impl Drop for OsWaker {
         fn drop(&mut self) {
+            low_level::unregister(self.resize_sig);
             // SAFETY: Both descriptors are exclusively owned by `OsWaker` and closed once here.
             unsafe {
                 let _ = libc::close(self.read_fd);
@@ -572,6 +606,35 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sigwinch_from_another_thread_wakes_os_wait() {
+        let waker = OsWaker::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| tx.send(waker.wait_for_input_or_wake()).unwrap());
+            scope
+                .spawn(|| signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap())
+                .join()
+                .unwrap();
+            let outcome = rx.recv_timeout(Duration::from_secs(1));
+            waker.wake();
+            assert_eq!(outcome, Ok(WaitOutcome::Resize));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigwinch_while_paused_preserves_reader_lifecycle() {
+        let start = Instant::now();
+        let (reader, _rx) = EventReader::spawn_channel().unwrap();
+        reader.pause();
+        signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+        reader.resume();
+        drop(reader);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn event_reader_pause_resume_pause_and_drop_complete_fast_without_deadlock() {

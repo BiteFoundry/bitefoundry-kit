@@ -28,6 +28,10 @@ pub enum McpError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    /// Tool failure with a machine-readable code and a human-readable message.
+    #[error("{message}")]
+    Coded { code: String, message: String },
+
     /// Underlying asynchronous I/O error on the stdio transport.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -57,5 +61,13 @@ impl McpError {
     /// Constructs [`McpError::Internal`].
     pub fn internal(message: impl Into<String>) -> Self {
         Self::Internal(message.into())
+    }
+
+    /// Constructs [`McpError::Coded`].
+    pub fn coded(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+        }
     }
 }

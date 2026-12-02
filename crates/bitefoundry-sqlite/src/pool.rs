@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
@@ -148,16 +151,36 @@ impl SqlitePool {
     /// Creates missing parent directories automatically.
     pub fn open_with_config(path: impl AsRef<Path>, cfg: SqlitePoolConfig) -> Result<Self> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create SQLite directory: {}", parent.display())
-                })?;
-            }
+        #[cfg(unix)]
+        let is_uri = path.as_os_str().as_encoded_bytes().starts_with(b"file:");
+        #[cfg(not(unix))]
+        let is_uri = false;
+        if let Some(parent) = path
+            .parent()
+            .filter(|p| !is_uri && !p.as_os_str().is_empty())
+        {
+            let mut dirs = fs::DirBuilder::new();
+            dirs.recursive(true);
+            #[cfg(unix)]
+            dirs.mode(0o700);
+            dirs.create(parent).with_context(|| {
+                format!("Failed to create SQLite directory: {}", parent.display())
+            })?;
+        }
+        #[cfg(unix)]
+        if !is_uri && !path.as_os_str().is_empty() && path != Path::new(":memory:") {
+            restrict_db_files(path)?;
         }
 
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database: {}", path.display()))?;
+        #[cfg(unix)]
+        if is_uri && !conn.is_readonly(rusqlite::MAIN_DB)? {
+            // Let SQLite resolve URI names and options before touching the backing file.
+            if let Some(filename) = conn.path().filter(|name| !name.is_empty()) {
+                restrict_db_files(Path::new(filename))?;
+            }
+        }
         apply_writer_pragmas(&conn, &cfg).with_context(|| {
             format!("Failed to apply SQLite writer PRAGMAs: {}", path.display())
         })?;
@@ -335,6 +358,44 @@ impl SqlitePool {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn restrict_db_files(path: &Path) -> Result<()> {
+    use std::io::ErrorKind;
+
+    // Closing a separate descriptor for an existing database can release SQLite's POSIX locks.
+    if let Err(err) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        if err.kind() != ErrorKind::AlreadyExists {
+            return Err(err)
+                .with_context(|| format!("Failed to create SQLite file: {}", path.display()));
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut target = path.as_os_str().to_os_string();
+        target.push(suffix);
+        let target = Path::new(&target);
+        let restricted = fs::metadata(target).and_then(|meta| {
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            fs::set_permissions(target, fs::Permissions::from_mode(0o600))
+        });
+        match restricted {
+            Err(err) if !suffix.is_empty() && err.kind() == ErrorKind::NotFound => {}
+            result => result
+                .with_context(|| format!("Failed to restrict SQLite file: {}", target.display()))?,
+        }
+    }
+    Ok(())
 }
 
 fn open_reader_connection(path: &Path, cfg: &SqlitePoolConfig) -> Result<Connection> {

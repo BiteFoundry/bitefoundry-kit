@@ -12,6 +12,8 @@ use crate::guard::centered_modal_rect;
 use crate::ime::{is_actionable_key, normalize_ime_key};
 use crate::text::selection_offset;
 
+const DEFAULT_FOOTER_HINT: &str = "[Enter] Select   [Esc] Close";
+
 /// Single row inside [`ListModalState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListModalItem {
@@ -53,7 +55,7 @@ impl ListModalItem {
 /// Result of handling a [`KeyEvent`] inside [`ListModalState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListModalOutcome {
-    /// Primary activation (`Enter` or `Space`) on `items[index]`.
+    /// Primary activation on `items[index]` via `Enter`, `Space`, or a numbered non-checkbox row.
     Activated(usize),
     /// Secondary action (`y`, e.g. yank/copy URL) on `items[index]`.
     Secondary(usize),
@@ -83,7 +85,7 @@ impl ListModalState {
             items,
             selected: 0,
             empty_message: "No items".to_string(),
-            footer_hint: "[Enter] Select   [Esc] Close".to_string(),
+            footer_hint: DEFAULT_FOOTER_HINT.to_string(),
             numbered: false,
         }
     }
@@ -177,6 +179,9 @@ impl ListModalState {
                 let idx = usize::from((ch as u8) - b'1');
                 if idx < self.items.len() {
                     self.selected = idx;
+                    if self.numbered && self.items[idx].checked.is_none() {
+                        return ListModalOutcome::Activated(idx);
+                    }
                 }
                 ListModalOutcome::Handled
             }
@@ -264,6 +269,15 @@ pub fn render_list_modal(
         let footer_y = inner.bottom() - 1;
         let (text, style) = match state.items.get(sel).and_then(|i| i.detail.as_deref()) {
             Some(detail) => (format!(" {detail}"), styles.accent),
+            None if state.footer_hint == DEFAULT_FOOTER_HINT
+                && state.numbered
+                && state.items.iter().all(|item| item.checked.is_none()) =>
+            {
+                (
+                    " [1-9/Enter] Select   [Esc] Close".to_string(),
+                    styles.muted,
+                )
+            }
             None => (format!(" {}", state.footer_hint), styles.muted),
         };
         put_truncated(buf, inner.x, footer_y, &text, w, style);
@@ -279,6 +293,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numbered_digits_activate_single_select_and_move_between_checkboxes() {
+        let items = || ["First", "Second", "Third"].map(|name| ListModalItem::new(name, ""));
+        let mut picker = ListModalState::new("Pick", items().to_vec()).with_numbered(true);
+        let digit = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        assert_eq!(
+            picker.handle_key(digit('3')),
+            ListModalOutcome::Activated(2)
+        );
+        assert_eq!(picker.selected, 2);
+        assert_eq!(picker.handle_key(digit('9')), ListModalOutcome::Handled);
+        assert_eq!(picker.selected, 2);
+
+        let checkboxes = items().map(|item| item.with_checked(false)).to_vec();
+        let mut toggles = ListModalState::new("Toggle", checkboxes).with_numbered(true);
+        assert_eq!(toggles.handle_key(digit('3')), ListModalOutcome::Handled);
+        assert_eq!(toggles.selected, 2);
+
+        let semantic = SemanticStyles::new(editorial_light());
+        let area = Rect::new(0, 0, 60, 20);
+        for (state, expected) in [
+            (picker.clone(), "[1-9/Enter] Select   [Esc] Close"),
+            (toggles, DEFAULT_FOOTER_HINT),
+            (picker.with_footer_hint("Custom footer"), "Custom footer"),
+        ] {
+            let mut buf = Buffer::empty(area);
+            let modal = render_list_modal(&mut buf, area, &state, &semantic);
+            let footer: String = (modal.x..modal.right())
+                .map(|x| buf[(x, modal.bottom() - 2)].symbol())
+                .collect();
+            assert!(footer.contains(expected), "footer row: {footer}");
+        }
+    }
+
+    #[test]
     fn list_modal_handles_navigation_digits_toggle_secondary_and_render() {
         let items = vec![
             ListModalItem::new("Notifications", "On")
@@ -290,10 +338,10 @@ mod tests {
         ];
         let mut state = ListModalState::new("Settings & Links", items).with_numbered(true);
 
-        // Digit '2' jumps directly to index 1.
+        // Digit '2' jumps to and activates the numbered row without a checkbox.
         assert_eq!(
             state.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
-            ListModalOutcome::Handled
+            ListModalOutcome::Activated(1)
         );
         assert_eq!(state.selected, 1);
 

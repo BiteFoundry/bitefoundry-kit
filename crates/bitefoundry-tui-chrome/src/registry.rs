@@ -513,6 +513,18 @@ fn build_help_rows<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     rows
 }
 
+fn max_key_width(columns: &[Vec<HelpRow>]) -> usize {
+    columns
+        .iter()
+        .flatten()
+        .filter_map(|row| match row {
+            HelpRow::Action { key, .. } => Some(UnicodeWidthStr::width(key.as_str())),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Renders a centered, CJK-safe grouped `? Help` keyboard-shortcuts modal directly from
 /// [`ActionRegistry::help_groups`].
 ///
@@ -532,7 +544,7 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     }
 
     let groups = registry.help_groups();
-    let use_two_cols = cfg.two_column && groups.len() > 1 && area.width >= 60;
+    let use_two_cols = cfg.two_column && groups.len() > 1 && area.width >= 100;
     let columns: Vec<Vec<HelpRow>> = if use_two_cols {
         let mid = groups.len().div_ceil(2);
         vec![
@@ -544,7 +556,8 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     };
 
     let max_col_rows = columns.iter().map(Vec::len).max().unwrap_or(1);
-    let desired_w: u16 = if use_two_cols { 92 } else { 60 };
+    let wide_width = area.width.saturating_sub(4).min(124);
+    let desired_w = if use_two_cols { wide_width } else { 60 };
     // Top border (1) + content rows + footer (1) + bottom border (1) + top pad (1)
     let desired_h = u16::try_from(max_col_rows.saturating_add(4))
         .unwrap_or(u16::MAX)
@@ -596,10 +609,8 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
         Style::default().fg(t.fg_muted).bg(surface_bg)
     };
 
-    let x0 = rect.x;
-    let y0 = rect.y;
-    let x1 = rect.right() - 1;
-    let y1 = rect.bottom() - 1;
+    let (x0, y0) = (rect.x, rect.y);
+    let (x1, y1) = (rect.right() - 1, rect.bottom() - 1);
 
     buf[(x0, y0)].set_symbol("╭").set_style(border_style);
     buf[(x1, y0)].set_symbol("╮").set_style(border_style);
@@ -647,7 +658,7 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
         } else {
             content_w
         };
-        let key_w = col_w.clamp(1, 14);
+        let key_w = max_key_width(&columns).min(col_w / 3);
         let max_scroll = max_col_rows.saturating_sub(visible_rows);
         let scroll = cfg.scroll.min(max_scroll);
 
@@ -1022,6 +1033,48 @@ mod tests {
                 Scope::Reader,
                 "g · Go",
                 &nc,
+            );
+        }
+    }
+
+    #[test]
+    fn help_modal_keeps_long_descriptions_at_sixty_and_one_twenty_columns() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        const FIRST: &str = "Open the selected item in a new tab now!";
+        const SECOND: &str = "Toggle the expanded documentation panel";
+        const ACTIONS_WITH_LONG_LABELS: &[ActionDescriptor<Act, Scope>] = &[
+            ActionDescriptor {
+                label: FIRST,
+                keys: &["Ctrl+O"],
+                ..ACTIONS[0]
+            },
+            ActionDescriptor {
+                label: SECOND,
+                group: "View",
+                ..ACTIONS[1]
+            },
+        ];
+        let registry = ActionRegistry::new(ACTIONS_WITH_LONG_LABELS);
+        let semantic = SemanticStyles::new(editorial_light());
+        let cfg = HelpModalConfig::default();
+        for (width, height, two_columns) in [(60, 20, false), (120, 40, true)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    render_help_modal(frame.buffer_mut(), area, &registry, &cfg, &semantic);
+                })
+                .unwrap();
+            let text = buf_text(terminal.backend().buffer());
+            assert!(
+                text.contains(FIRST) && text.contains(SECOND),
+                "{width} columns:\n{text}"
+            );
+            assert_eq!(
+                text.lines()
+                    .any(|row| row.contains(FIRST) && row.contains(SECOND)),
+                two_columns
             );
         }
     }

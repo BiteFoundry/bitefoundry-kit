@@ -21,7 +21,7 @@ use platform::{
     remove_file_if_exists, should_bypass_keyring_for_size, write_keyring_raw,
 };
 
-/// Storage backend chosen by [`KeyringTokenStore::save_with_backend`].
+/// Storage backend used to load or save a credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenBackend {
     /// Persisted in the native OS credential store.
@@ -34,8 +34,16 @@ pub enum TokenBackend {
 pub trait TokenStore<T>: Send + Sync {
     /// Loads the stored value, returning `Ok(None)` when no credentials exist.
     fn load(&self) -> Result<Option<T>>;
+    /// Like [`TokenStore::load`], returning the storage backend when known.
+    fn load_with_backend(&self) -> Result<Option<(T, Option<TokenBackend>)>> {
+        Ok(self.load()?.map(|val| (val, None)))
+    }
     /// Persists `val`.
     fn save(&self, val: &T) -> Result<()>;
+    /// Like [`TokenStore::save`], returning the storage backend when known.
+    fn save_reporting_backend(&self, val: &T) -> Result<Option<TokenBackend>> {
+        self.save(val).map(|()| None)
+    }
     /// Deletes any stored value.
     fn clear(&self) -> Result<()>;
 }
@@ -266,15 +274,25 @@ impl<T: Serialize + DeserializeOwned> KeyringTokenStore<T> {
 
 impl<T: Serialize + DeserializeOwned + Send + Sync> TokenStore<T> for KeyringTokenStore<T> {
     fn load(&self) -> Result<Option<T>> {
+        Ok(self.load_with_backend()?.map(|(val, _)| val))
+    }
+
+    fn load_with_backend(&self) -> Result<Option<(T, Option<TokenBackend>)>> {
         if let Some(val) = self.load_keyring() {
-            return Ok(Some(val));
+            return Ok(Some((val, Some(TokenBackend::Keyring))));
         }
-        self.load_fallback()
+        Ok(self
+            .load_fallback()?
+            .map(|val| (val, Some(TokenBackend::FileFallback))))
     }
 
     fn save(&self, val: &T) -> Result<()> {
         let _ = self.save_with_backend(val)?;
         Ok(())
+    }
+
+    fn save_reporting_backend(&self, val: &T) -> Result<Option<TokenBackend>> {
+        self.save_with_backend(val).map(Some)
     }
 
     fn clear(&self) -> Result<()> {
@@ -305,12 +323,18 @@ mod tests {
     fn memory_token_store_roundtrip() {
         let store = MemoryTokenStore::<SampleToken>::new();
         assert_eq!(store.load().unwrap(), None);
+        assert_eq!(store.load_with_backend().unwrap(), None);
 
         let tok = SampleToken {
             token: "abc".into(),
             expires_at: 1000,
         };
         store.save(&tok).unwrap();
+        assert_eq!(store.save_reporting_backend(&tok).unwrap(), None);
+        assert_eq!(
+            store.load_with_backend().unwrap(),
+            Some((tok.clone(), None))
+        );
         let cloned = store.clone();
         assert_eq!(cloned.load().unwrap(), Some(tok));
 
@@ -339,7 +363,15 @@ mod tests {
             store.save_with_backend(&tok).unwrap(),
             TokenBackend::FileFallback
         );
+        assert_eq!(
+            store.save_reporting_backend(&tok).unwrap(),
+            Some(TokenBackend::FileFallback)
+        );
         assert!(path.exists());
+        assert_eq!(
+            store.load_with_backend().unwrap(),
+            Some((tok.clone(), Some(TokenBackend::FileFallback)))
+        );
         assert_eq!(store.load().unwrap(), Some(tok));
 
         #[cfg(unix)]
