@@ -1,5 +1,8 @@
 //! SQLite PRAGMA configuration, schema introspection, and transactional `user_version` migrations.
 
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, Error, ErrorCode, Transaction, TransactionBehavior};
 
@@ -60,6 +63,26 @@ pub fn is_corruption_error(err: &anyhow::Error) -> bool {
         matches!(cause.downcast_ref::<Error>(), Some(Error::SqliteFailure(ffi, _))
             if matches!(ffi.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
     })
+}
+
+/// Moves a corrupt database to `<path>.corrupt-<unix_ms>` after its connections are closed.
+/// Attempts to move the WAL and shared-memory sidecars alongside it.
+pub fn quarantine_corrupt_db(path: &Path) -> std::io::Result<PathBuf> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let with_suffix = |path: &Path, suffix: &str| {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let backup = with_suffix(path, &format!(".corrupt-{timestamp}"));
+    std::fs::rename(path, &backup)?;
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::rename(with_suffix(path, suffix), with_suffix(&backup, suffix));
+    }
+    Ok(backup)
 }
 
 /// Configures read-only WAL reader PRAGMAs and prepared-statement cache capacity on `conn`.
@@ -173,6 +196,34 @@ mod tests {
 
     use super::*;
     use crate::SqlitePool;
+
+    #[test]
+    fn quarantine_moves_database_and_sidecars() -> std::io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("index.db");
+        let files = [
+            ("", b"database".as_slice()),
+            ("-wal", b"wal"),
+            ("-shm", b"shm"),
+        ];
+        for (suffix, contents) in files {
+            std::fs::write(dir.path().join(format!("index.db{suffix}")), contents)?;
+        }
+
+        let backup = quarantine_corrupt_db(&path)?;
+        assert_eq!(backup.parent(), Some(dir.path()));
+        let name = backup.file_name().unwrap().to_str().unwrap();
+        let timestamp = name.strip_prefix("index.db.corrupt-").unwrap();
+        assert!(timestamp.parse::<u128>().is_ok());
+        for (suffix, contents) in files {
+            assert!(!dir.path().join(format!("index.db{suffix}")).exists());
+            assert_eq!(
+                std::fs::read(dir.path().join(format!("{name}{suffix}")))?,
+                contents
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn network_writer_pragmas_use_delete_journal_full_sync_and_no_mmap() {

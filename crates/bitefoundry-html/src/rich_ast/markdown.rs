@@ -1,5 +1,8 @@
 //! Plain-Markdown ingress parser (`pulldown-cmark`) and re-exported block serializers.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use pulldown_cmark::{
     CodeBlockKind, Event as MdEvent, HeadingLevel, Options as MdOptions, Parser as MdParser,
     Tag as MdTag, TagEnd as MdTagEnd,
@@ -32,11 +35,107 @@ pub fn parse_markdown_to_blocks_ext<Ext>(input: &str) -> Vec<RichBlock<Ext>> {
         | MdOptions::ENABLE_TABLES
         | MdOptions::ENABLE_GFM;
 
+    let input = strip_html_comments(input, opts);
     let mut state = MdIngressState::<Ext>::new();
-    for event in MdParser::new_ext(input, opts) {
+    for event in MdParser::new_ext(&input, opts) {
         state.handle_event(event);
     }
     state.finish()
+}
+
+fn strip_html_comments(input: &str, opts: MdOptions) -> Cow<'_, str> {
+    if !input.contains("<!--") {
+        return Cow::Borrowed(input);
+    }
+
+    // Mask openers without shifting offsets so a comment cannot hide a later code block.
+    let masked = input.replace("<!--", "xxxx");
+    let mut code_blocks = Vec::new();
+    let mut code_spans = Vec::new();
+    for (event, range) in MdParser::new_ext(&masked, opts).into_offset_iter() {
+        match event {
+            MdEvent::Start(MdTag::CodeBlock(_)) => code_blocks.push(range),
+            MdEvent::Code(_) => code_spans.push(range),
+            _ => {}
+        }
+    }
+
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let in_code =
+        |offset| in_code_range(&code_blocks, offset) || in_code_range(&code_spans, offset);
+    let mut openers = input
+        .match_indices("<!--")
+        .filter(|&(open, _)| {
+            !in_code(open)
+                && input[..open]
+                    .bytes()
+                    .rev()
+                    .take_while(|&b| b == b'\\')
+                    .count()
+                    .is_multiple_of(2)
+        })
+        .peekable();
+    let mut closers = input
+        .match_indices("-->")
+        .filter(|(offset, _)| !in_code(*offset))
+        .peekable();
+    while let Some((open, marker)) = openers.next() {
+        output.push_str(&input[cursor..open]);
+        let after_open = open + marker.len();
+        while closers.next_if(|(close, _)| *close < after_open).is_some() {}
+        let next_open = openers.peek().map_or(input.len(), |(next, _)| *next);
+        cursor = closers
+            .next_if(|(close, _)| *close < next_open)
+            .map_or(after_open, |(close, marker)| close + marker.len());
+    }
+    output.push_str(&input[cursor..]);
+    Cow::Owned(output)
+}
+
+fn in_code_range(ranges: &[Range<usize>], offset: usize) -> bool {
+    ranges
+        .get(ranges.partition_point(|range| range.end <= offset))
+        .is_some_and(|range| range.start <= offset)
+}
+
+fn is_break_tag(tag: &str) -> bool {
+    ["br", "br/", "br /"]
+        .iter()
+        .any(|br| tag.eq_ignore_ascii_case(br))
+}
+
+fn html_event_text(mut raw: &str) -> String {
+    let mut text = String::new();
+    while let Some((before, after_open)) = raw.split_once('<') {
+        text.push_str(before);
+        raw = after_open;
+        if let Some(close) = after_open
+            .find(['<', '>'])
+            .filter(|&i| after_open.as_bytes()[i] == b'>')
+        {
+            let tag = &after_open[..close];
+            // A bare uppercase type parameter such as <T> is common in Markdown prose.
+            let type_param =
+                matches!(tag.as_bytes(), [param @ b'A'..=b'Z'] if !b"ABIPQSU".contains(param));
+            if !type_param
+                && tag.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!'))
+            {
+                if is_break_tag(tag) {
+                    text.push('\n');
+                }
+                raw = &after_open[close + 1..];
+                continue;
+            }
+        }
+        text.push('<');
+    }
+    text.push_str(raw);
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 enum ActiveList {
@@ -187,6 +286,28 @@ impl<Ext> MdIngressState<Ext> {
                     push_merged_span(buf, "\n", TextStyleFlags::NONE, None);
                 }
             }
+            MdEvent::Html(raw) | MdEvent::InlineHtml(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+                    return;
+                }
+                let text = if trimmed
+                    .strip_prefix('<')
+                    .and_then(|s| s.strip_suffix('>'))
+                    .is_some_and(is_break_tag)
+                {
+                    Cow::Borrowed("\n")
+                } else {
+                    let text = html_event_text(&raw);
+                    if text.trim().is_empty() {
+                        return;
+                    }
+                    Cow::Owned(text)
+                };
+                let (style, href) = self.current_style();
+                let href = href.map(str::to_string);
+                push_merged_span(self.active_span_buf(), &text, style, href.as_deref());
+            }
             MdEvent::TaskListMarker(checked) => {
                 if self.in_list_item && self.blockquote_depth == 0 {
                     self.cur_item_checked = Some(checked);
@@ -309,7 +430,7 @@ impl<Ext> MdIngressState<Ext> {
 
     fn handle_end(&mut self, tag_end: MdTagEnd) {
         match tag_end {
-            MdTagEnd::Paragraph => {
+            MdTagEnd::Paragraph | MdTagEnd::HtmlBlock => {
                 if self.blockquote_depth == 0 && !self.in_list_item && !self.in_table_cell {
                     self.flush_paragraph();
                 }
@@ -442,5 +563,63 @@ fn heading_level_u8(level: HeadingLevel) -> u8 {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_html_comment_preserves_following_markdown() {
+        let blocks = parse_markdown_to_blocks(
+            "<!-- note\n\nA paragraph.\n\n## A heading\n\nAnother paragraph.",
+        );
+        assert!(
+            matches!(blocks.as_slice(), [RichBlock::Paragraph(note), RichBlock::Paragraph(first), RichBlock::Heading { level: 2, spans }, RichBlock::Paragraph(last)]
+            if spans_to_plain(note) == "note"
+                && spans_to_plain(first) == "A paragraph."
+                && spans_to_plain(spans) == "A heading"
+                && spans_to_plain(last) == "Another paragraph.")
+        );
+    }
+
+    #[test]
+    fn strips_closed_comments_and_keeps_surrounding_text() {
+        let blocks = parse_markdown_to_blocks(
+            "<!-- a --> visible <!-- b -->\n\n<!-- `hidden`\n```\nhidden example\n```\ncomment -->tail",
+        );
+        assert!(
+            matches!(blocks.as_slice(), [RichBlock::Paragraph(first), RichBlock::Paragraph(last)]
+            if spans_to_plain(first) == "visible" && spans_to_plain(last) == "tail")
+        );
+    }
+
+    #[test]
+    fn html_comments_inside_fences_and_code_spans_stay_literal() {
+        let blocks = parse_markdown_to_blocks("<!-- note\n\n````text\n<!-- keep -->\n```\n<!-- keep too -->\n````\n\n~~~\n<!-- tilde -->\n~~~\n\n`<!-- inline -->`\n\n<!-- outside --> tail");
+        assert!(
+            matches!(blocks.as_slice(), [RichBlock::Paragraph(note), RichBlock::CodeBlock { lang, code }, RichBlock::CodeBlock { code: tilde, .. }, RichBlock::Paragraph(inline), RichBlock::Paragraph(tail)]
+            if spans_to_plain(note) == "note"
+                && lang.as_deref() == Some("text")
+                && code == "<!-- keep -->\n```\n<!-- keep too -->"
+                && tilde == "<!-- tilde -->"
+                && spans_to_plain(inline) == "<!-- inline -->"
+                && spans_to_plain(tail) == "tail")
+        );
+    }
+
+    #[test]
+    fn html_events_preserve_visible_text_and_line_breaks() {
+        let blocks = parse_markdown_to_blocks("<details><summary>More</summary>\nInner text\n</details>\n\n<div>Vec<T> &amp; &lt;X&gt; &quot;quote&quot; &#39;text&#39; &amp;lt;</div>\n\nline1<br>line2<BR/>line3<br />line4");
+        assert!(
+            matches!(blocks.as_slice(), [RichBlock::Paragraph(details), RichBlock::Paragraph(div), RichBlock::Paragraph(lines)]
+            if spans_to_plain(details) == "More\nInner text"
+                && spans_to_plain(div) == "Vec<T> & <X> \"quote\" 'text' &lt;"
+                && spans_to_plain(lines) == "line1\nline2\nline3\nline4")
+        );
+        let blocks = parse_markdown_to_blocks("Type: Vec<T>.");
+        assert!(matches!(blocks.as_slice(), [RichBlock::Paragraph(spans)]
+            if spans_to_plain(spans) == "Type: Vec<T>."));
     }
 }

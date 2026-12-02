@@ -32,7 +32,25 @@ pub fn truncate_width(s: &str, max_width: usize) -> String {
     if max_width == 1 {
         return "…".to_string();
     }
-    let budget = max_width - 1;
+    truncate_with_suffix(s, max_width - 1, "…")
+}
+
+/// Truncates to `max_width` terminal cells, using ASCII dots when `ascii` is set.
+#[must_use]
+pub fn truncate_width_ascii(s: &str, max_width: usize, ascii: bool) -> String {
+    if !ascii {
+        return truncate_width(s, max_width);
+    }
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width <= 3 {
+        return ".".repeat(max_width);
+    }
+    truncate_with_suffix(s, max_width - 3, "...")
+}
+
+fn truncate_with_suffix(s: &str, budget: usize, suffix: &str) -> String {
     let mut out = String::new();
     let mut used = 0usize;
     for ch in s.chars() {
@@ -43,7 +61,7 @@ pub fn truncate_width(s: &str, max_width: usize) -> String {
         out.push(ch);
         used += w;
     }
-    out.push('…');
+    out.push_str(suffix);
     out
 }
 
@@ -212,6 +230,21 @@ mod tests {
         assert_eq!(format_thousands(1_000), "1,000");
         assert_eq!(format_thousands(3_777), "3,777");
         assert_eq!(format_thousands(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn truncate_width_ascii_respects_display_cells() {
+        assert_eq!(truncate_width_ascii("hello", 5, true), "hello");
+        assert_eq!(truncate_width_ascii("hello world", 6, true), "hel...");
+        assert_eq!(truncate_width_ascii("hello world", 6, false), "hello…");
+        for width in 0..=3 {
+            assert_eq!(
+                truncate_width_ascii("hello", width, true),
+                ".".repeat(width)
+            );
+        }
+        assert_eq!(truncate_width_ascii("日本語の本", 8, true), "日本...");
+        assert_eq!(truncate_width_ascii("日", 2, true), "日");
     }
 
     #[test]

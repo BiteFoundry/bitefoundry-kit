@@ -201,7 +201,8 @@ pub use terminal::{
     TerminalGuard, TerminalOptions, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 pub use text::{
-    format_thousands, middle_truncate, selection_offset, truncate_width, wrap_plain_text,
+    format_thousands, middle_truncate, selection_offset, truncate_width, truncate_width_ascii,
+    wrap_plain_text,
 };
 pub use toast::{
     TaskBoard, TaskEntry, TaskState, Toast, ToastLevel, ToastQueue, DEFAULT_TOAST_TTL,
