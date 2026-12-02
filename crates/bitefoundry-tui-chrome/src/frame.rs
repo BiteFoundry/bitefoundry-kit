@@ -508,6 +508,89 @@ pub fn render_responsive_keycap_hints_with_ascii(
     left_x
 }
 
+/// Renders the widest fitting set of right-aligned keycap-highlighted shortcut hints
+/// (`key label · key label`) ending at exclusive column `right_edge_x` on row `y`, and
+/// registers clickable hit regions for every hint carrying `Some(button)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_responsive_keycap_hints_clickable<T, B, F>(
+    buf: &mut Buffer,
+    right_edge_x: u16,
+    y: u16,
+    max_width: u16,
+    hint_sets: &[&[(&str, &str, Option<B>)]],
+    keycap_style: Style,
+    label_style: Style,
+    rule_style: Style,
+    ascii: bool,
+    hitmap: &mut HitMap<T>,
+    mut map_btn: F,
+) -> u16
+where
+    T: Copy,
+    B: Copy,
+    F: FnMut(B) -> T,
+{
+    if y < buf.area.y || y >= buf.area.bottom() || max_width == 0 {
+        return right_edge_x;
+    }
+    let clamped_right = right_edge_x.min(buf.area.right());
+    let avail = max_width.min(clamped_right.saturating_sub(buf.area.x));
+    if avail == 0 {
+        return right_edge_x;
+    }
+
+    let measure = |items: &[(&str, &str, Option<B>)]| -> u16 {
+        let mut total = 0usize;
+        for (idx, (k, lbl, _)) in items.iter().enumerate() {
+            if idx > 0 {
+                total += 3;
+            }
+            total += UnicodeWidthStr::width(*k);
+            if !lbl.is_empty() {
+                total += 1 + UnicodeWidthStr::width(*lbl);
+            }
+        }
+        u16::try_from(total).unwrap_or(u16::MAX)
+    };
+
+    let Some(chosen) = hint_sets.iter().copied().find(|items| {
+        let w = measure(items);
+        w > 0 && w <= avail
+    }) else {
+        return right_edge_x;
+    };
+
+    let hw = measure(chosen);
+    let left_x = clamped_right.saturating_sub(hw);
+    let mut hx = left_x;
+    let separator = if ascii { " | " } else { " · " };
+    for (idx, (k, lbl, btn)) in chosen.iter().enumerate() {
+        if idx > 0 {
+            buf.set_stringn(hx, y, separator, 3, rule_style);
+            hx = hx.saturating_add(3);
+        }
+        let item_start = hx;
+        let kw = u16::try_from(UnicodeWidthStr::width(*k)).unwrap_or(0);
+        buf.set_stringn(hx, y, k, usize::from(kw), keycap_style);
+        hx = hx.saturating_add(kw);
+        if !lbl.is_empty() {
+            buf.set_stringn(hx, y, " ", 1, Style::default());
+            hx = hx.saturating_add(1);
+            let lw = u16::try_from(UnicodeWidthStr::width(*lbl)).unwrap_or(0);
+            buf.set_stringn(hx, y, lbl, usize::from(lw), label_style);
+            hx = hx.saturating_add(lw);
+        }
+        if let Some(b) = btn {
+            let item_w = hx.saturating_sub(item_start);
+            if item_w > 0 {
+                hitmap.push(Rect::new(item_start, y, item_w, 1), map_btn(*b));
+            }
+        }
+    }
+
+    left_x
+}
+
 #[cfg(test)]
 mod tests {
     use bitefoundry_theme::{discover_themes, editorial_light, no_color, SemanticStyles};
@@ -784,5 +867,38 @@ mod tests {
             styles.rule,
         );
         assert_eq!(left_none, 49);
+    }
+
+    #[test]
+    fn clickable_keycap_hints_register_exact_hit_regions() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 50, 2));
+        let styles = FrameStyles::from_semantic(&SemanticStyles::new(editorial_light()));
+        let mut hits = HitMap::new();
+        let hint_sets: &[&[(&str, &str, Option<Btn>)]] = &[&[
+            ("r", "Refresh", Some(Btn::Refresh)),
+            ("q", "Quit", Some(Btn::Quit)),
+            ("Tab", "Focus", None),
+        ]];
+        // "r Refresh · q Quit · Tab Focus" = 9 + 3 + 6 + 3 + 9 = 30
+        let left = render_responsive_keycap_hints_clickable(
+            &mut buf,
+            50,
+            1,
+            40,
+            hint_sets,
+            styles.keycap,
+            styles.muted,
+            styles.rule,
+            false,
+            &mut hits,
+            Target::Button,
+        );
+        assert_eq!(left, 20);
+        assert_eq!(hits.hit(20, 1), Some(Target::Button(Btn::Refresh)));
+        assert_eq!(hits.hit(28, 1), Some(Target::Button(Btn::Refresh)));
+        assert_eq!(hits.hit(30, 1), None); // separator
+        assert_eq!(hits.hit(32, 1), Some(Target::Button(Btn::Quit)));
+        assert_eq!(hits.hit(37, 1), Some(Target::Button(Btn::Quit)));
+        assert_eq!(hits.hit(41, 1), None); // None button
     }
 }
