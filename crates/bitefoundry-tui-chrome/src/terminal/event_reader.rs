@@ -10,6 +10,8 @@
 
 use std::fmt;
 use std::io;
+#[cfg(unix)]
+use std::io::IsTerminal;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -222,10 +224,16 @@ where
                 if shared.should_yield() {
                     continue;
                 }
-                if let Ok((w, h)) = ratatui::crossterm::terminal::size() {
-                    if !on_event(Event::Resize(w, h)) {
-                        break;
-                    }
+                let Ok((w, h)) = ratatui::crossterm::terminal::size() else {
+                    continue;
+                };
+                if !on_event(Event::Resize(w, h)) {
+                    break;
+                }
+                if io::stdin().is_terminal()
+                    && drain_crossterm_events(shared, &mut on_event) == DrainStatus::Stop
+                {
+                    break;
                 }
             }
             WaitOutcome::InputReady => match drain_crossterm_events(shared, &mut on_event) {
@@ -241,12 +249,18 @@ fn drain_crossterm_events<F>(shared: &Shared, on_event: &mut F) -> DrainStatus
 where
     F: FnMut(Event) -> bool,
 {
+    // Crossterm's Unix tty backend skips the OS poll entirely with a zero timeout.
+    #[cfg(unix)]
+    let timeout = Duration::from_millis(1);
+    #[cfg(not(unix))]
+    let timeout = Duration::ZERO;
+
     let mut drained_any = false;
     loop {
         if shared.should_yield() {
             return DrainStatus::Yielded;
         }
-        match event::poll(Duration::ZERO) {
+        match event::poll(timeout) {
             Ok(true) => match event::read() {
                 Ok(ev) => {
                     drained_any = true;
@@ -606,6 +620,135 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    mod pty {
+        use std::fs::File;
+        use std::io::Write;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::process::{Command, Stdio};
+        use std::ptr;
+
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::crossterm::terminal;
+
+        use super::*;
+
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const RESIZE: Event = Event::Resize(80, 24);
+        const KEY: Event = Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+
+        fn with_pty(test: &str, run: impl FnOnce(File)) {
+            const CHILD: &str = "BITEFOUNDRY_EVENT_READER_PTY_TEST";
+            if std::env::var_os(CHILD).is_none() {
+                let (_, module) = module_path!().split_once("::").unwrap();
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg(format!("{module}::{test}"))
+                    .arg("--nocapture")
+                    .env(CHILD, "1")
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            let mut master = -1;
+            let mut slave = -1;
+            let size = libc::winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: The isolated child owns both descriptors. A new session detaches
+            // the inherited controlling terminal so terminal::size() uses the PTY
+            // from stdout. The master stays open through test harness reporting.
+            let master = unsafe {
+                assert_ne!(libc::setsid(), -1);
+                assert_eq!(
+                    libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), &size),
+                    0
+                );
+                let master = File::from_raw_fd(master);
+                let _slave = File::from_raw_fd(slave);
+                assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
+                assert_eq!(
+                    libc::dup2(master.as_raw_fd(), libc::STDOUT_FILENO),
+                    libc::STDOUT_FILENO
+                );
+                master
+            };
+            terminal::enable_raw_mode().unwrap();
+            // Crossterm installs its SIGWINCH handler on the first poll.
+            assert!(!event::poll(Duration::ZERO).unwrap());
+            run(master);
+        }
+
+        fn send_single_key(master: &mut File) {
+            master.write_all(b"?").unwrap();
+            let mut stdin = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: stdin is the open PTY slave and the pollfd is valid for one entry.
+            assert_eq!(unsafe { libc::poll(&mut stdin, 1, 2000) }, 1);
+            assert_ne!(stdin.revents & libc::POLLIN, 0);
+        }
+
+        #[test]
+        fn single_key_after_sigwinch_reaches_event_reader() {
+            with_pty(
+                "single_key_after_sigwinch_reaches_event_reader",
+                |mut master| {
+                    let (tx, rx) = mpsc::channel();
+                    let (release, wait) = mpsc::channel();
+                    let _reader = EventReader::spawn(move |event| {
+                        let resized = matches!(event, Event::Resize(..));
+                        tx.send(event).is_ok() && (!resized || wait.recv_timeout(TIMEOUT).is_ok())
+                    })
+                    .unwrap();
+
+                    signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+                    assert_eq!(rx.recv_timeout(TIMEOUT), Ok(RESIZE));
+                    send_single_key(&mut master);
+                    release.send(()).unwrap();
+                    assert_eq!(rx.recv_timeout(TIMEOUT), Ok(KEY));
+                },
+            );
+        }
+
+        #[test]
+        fn drain_for_input_ready_forwards_key_with_stale_resize() {
+            with_pty(
+                "drain_for_input_ready_forwards_key_with_stale_resize",
+                |mut master| {
+                    let shared = Shared {
+                        state: Mutex::new(SharedState::default()),
+                        cvar: Condvar::new(),
+                        waker: OsWaker::new().unwrap(),
+                    };
+                    signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+                    send_single_key(&mut master);
+                    let mut received = Vec::new();
+                    assert_eq!(
+                        drain_crossterm_events(&shared, &mut |event| {
+                            received.push(event);
+                            true
+                        }),
+                        DrainStatus::Drained
+                    );
+                    assert_eq!(received, [KEY]);
+                },
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
