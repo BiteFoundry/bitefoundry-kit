@@ -66,7 +66,7 @@ pub fn is_corruption_error(err: &anyhow::Error) -> bool {
 }
 
 /// Moves a corrupt database to `<path>.corrupt-<unix_ms>` after its connections are closed.
-/// Attempts to move the WAL and shared-memory sidecars alongside it.
+/// Attempts to move the WAL, shared-memory, and rollback journal sidecars alongside it.
 pub fn quarantine_corrupt_db(path: &Path) -> std::io::Result<PathBuf> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -79,7 +79,7 @@ pub fn quarantine_corrupt_db(path: &Path) -> std::io::Result<PathBuf> {
     };
     let backup = with_suffix(path, &format!(".corrupt-{timestamp}"));
     std::fs::rename(path, &backup)?;
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let _ = std::fs::rename(with_suffix(path, suffix), with_suffix(&backup, suffix));
     }
     Ok(backup)
@@ -205,6 +205,7 @@ mod tests {
             ("", b"database".as_slice()),
             ("-wal", b"wal"),
             ("-shm", b"shm"),
+            ("-journal", b"journal"),
         ];
         for (suffix, contents) in files {
             std::fs::write(dir.path().join(format!("index.db{suffix}")), contents)?;

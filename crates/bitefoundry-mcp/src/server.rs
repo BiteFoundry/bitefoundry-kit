@@ -1,5 +1,6 @@
 //! Stdio JSON-RPC 2.0 MCP server loop, lazy backend support, policy guards, and output truncation.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Default maximum character budget for MCP tool text responses before truncation.
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 32_000;
+const TRUNCATION_HINT: &str = "narrow the request or raise --max-output-chars";
 
 /// Controls how `--read-only` mode behaves for `tools/list` and `tools/call`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,9 +45,9 @@ pub struct McpServerConfig {
     pub read_only: bool,
     /// Determines whether write tools are also hidden from `tools/list` in read-only mode.
     pub read_only_policy: ReadOnlyPolicy,
-    /// Character budget for `content[0].text`. Longer outputs shrink a top-level JSON array
-    /// when possible and use the same JSON for `structuredContent` if provided. Otherwise,
-    /// text is truncated with an omission marker and `structuredContent` is dropped.
+    /// Character budget for `content[0].text`. Longer JSON outputs shrink a top-level array
+    /// or string when possible and use the same JSON for `structuredContent` if provided.
+    /// A minimal JSON omission marker may exceed extremely small budgets.
     pub max_output_chars: usize,
     /// Maximum incoming JSON-RPC frame size in bytes (default: 8 MiB).
     pub max_line_bytes: usize,
@@ -350,12 +352,18 @@ fn format_tool_output(
     mut output: ToolCallOutput,
     max_output_chars: usize,
 ) -> crate::protocol::JsonRpcResponse {
-    if output.text.chars().count() > max_output_chars {
+    let original_chars = output.text.chars().count();
+    if original_chars > max_output_chars {
         let structured = output.structured_content.take();
         let had_structured = structured.is_some();
         let json = structured.or_else(|| serde_json::from_str(&output.text).ok());
-        if let Some((value, text)) = json.and_then(|v| truncate_json_array(v, max_output_chars)) {
-            output.text = text;
+        if let Some(mut value) = json {
+            if truncate_json_array(&mut value, max_output_chars).is_none() {
+                value = truncate_json_string(value, max_output_chars).unwrap_or_else(
+                    || json!({ "truncated": omitted_chars_marker(original_chars) }),
+                );
+            }
+            output.text = value.to_string();
             output.structured_content = had_structured.then_some(value);
         } else {
             output.text = truncate_output_chars(&output.text, max_output_chars);
@@ -373,10 +381,8 @@ fn format_tool_output(
     success_response(id, Value::Object(result))
 }
 
-fn truncate_json_array(value: Value, max_chars: usize) -> Option<(Value, String)> {
-    let Value::Object(mut object) = value else {
-        return None;
-    };
+fn truncate_json_array(value: &mut Value, max_chars: usize) -> Option<()> {
+    let object = value.as_object_mut()?;
     let (key, mut array_chars) = object
         .iter()
         .filter(|(key, v)| {
@@ -384,25 +390,72 @@ fn truncate_json_array(value: Value, max_chars: usize) -> Option<(Value, String)
         })
         .map(|(key, v)| (key.clone(), v.to_string().chars().count()))
         .max_by_key(|&(_, width)| width)?;
-    let mut items = std::mem::take(object.get_mut(&key)?.as_array_mut()?);
-    object.insert(
-        "truncated".into(),
-        json!({ "omitted_items": 0, "hint": "narrow the request or raise --max-output-chars" }),
-    );
-    // Count the surrounding object once, excluding the empty array brackets and placeholder digit.
-    let fixed_chars = serde_json::to_string(&object).ok()?.chars().count() - 3;
-    let mut omitted = 0usize;
-    while fixed_chars + array_chars + omitted.checked_ilog10().unwrap_or(0) as usize + 1 > max_chars
+    let mut marker = json!({ "omitted_items": 0, "hint": TRUNCATION_HINT });
+    let empty_array = Value::Array(Vec::new());
+    // Measure the surrounding object without changing the payload on failure.
+    let mut envelope: BTreeMap<_, _> = object.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    envelope.insert(&key, &empty_array);
+    envelope.insert("truncated", &marker);
+    let fixed_chars = serde_json::to_string(&envelope).ok()?.chars().count() - 3;
+    drop(envelope);
+
+    let items = object.get_mut(&key)?.as_array_mut()?;
+    let mut kept = items.len();
+    while fixed_chars
+        + array_chars
+        + (items.len() - kept).checked_ilog10().unwrap_or(0) as usize
+        + 1
+        > max_chars
     {
-        let item = items.pop()?;
-        array_chars -= item.to_string().chars().count() + usize::from(!items.is_empty());
-        omitted += 1;
+        kept = kept.checked_sub(1)?;
+        array_chars -= items[kept].to_string().chars().count() + usize::from(kept > 0);
     }
-    object.get_mut("truncated")?["omitted_items"] = json!(omitted);
-    object.insert(key, Value::Array(items));
-    let value = Value::Object(object);
-    let text = serde_json::to_string(&value).ok()?;
-    Some((value, text))
+    marker["omitted_items"] = json!(items.len() - kept);
+    items.truncate(kept);
+    object.insert("truncated".into(), marker);
+    Some(())
+}
+
+fn omitted_chars_marker(count: usize) -> Value {
+    json!({ "omitted_chars": count, "hint": TRUNCATION_HINT })
+}
+
+fn truncate_json_string(value: Value, max_chars: usize) -> Option<Value> {
+    let Value::Object(mut object) = value else {
+        return None;
+    };
+    let (key, total) = object
+        .iter()
+        .filter(|(key, _)| *key != "truncated")
+        .filter_map(|(key, v)| Some((key, v.as_str()?.chars().count())))
+        .max_by_key(|&(_, count)| count)?;
+    let key = key.clone();
+    let body = object.insert(key.clone(), Value::String(String::new()))?;
+    let body = body.as_str()?;
+    object.insert("truncated".into(), omitted_chars_marker(total));
+    if serde_json::to_string(&object).ok()?.chars().count() > max_chars {
+        for items in object.values_mut().filter_map(Value::as_array_mut) {
+            items.clear();
+        }
+    }
+
+    // Search character boundaries against the serialized width, including escapes and metadata.
+    let ends: Vec<_> = body
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([body.len()])
+        .take(max_chars.saturating_add(1))
+        .enumerate()
+        .collect();
+    let fits = ends.partition_point(|&(kept, end)| {
+        object[&key] = json!(&body[..end]);
+        object["truncated"]["omitted_chars"] = json!(total - kept);
+        serde_json::to_string(&object).is_ok_and(|text| text.chars().count() <= max_chars)
+    });
+    let (kept, end) = ends[fits.checked_sub(1)?];
+    object[&key] = json!(&body[..end]);
+    object["truncated"]["omitted_chars"] = json!(total - kept);
+    Some(Value::Object(object))
 }
 
 /// Runs the stdio MCP server over arbitrary async buffered reader and writer streams.

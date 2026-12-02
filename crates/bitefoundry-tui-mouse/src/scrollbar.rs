@@ -11,6 +11,8 @@ pub enum ScrollbarStyle {
     BareHairline,
     /// Paints the full track using a hairline bar (`│`) and the thumb using a bold bar (`┃`).
     TrackAndThumb,
+    /// Paints an ASCII track (`|`) and thumb (`#`).
+    BareAscii,
 }
 
 /// Semantic result of clicking a scrollbar track or thumb.
@@ -301,6 +303,7 @@ impl<Id: Copy + Eq> ScrollbarDrag<Id> {
 /// - In [`ScrollbarStyle::BareHairline`], paints `"│"` with `thumb_style` on thumb cells only.
 /// - In [`ScrollbarStyle::TrackAndThumb`], paints `"│"` with `track_style` on non-thumb track
 ///   cells and `"┃"` with `thumb_style` on thumb cells.
+/// - In [`ScrollbarStyle::BareAscii`], uses `"|"` for the track and `"#"` for the thumb.
 pub fn render_scrollbar(
     buf: &mut Buffer,
     geom: ScrollbarGeom,
@@ -319,21 +322,16 @@ pub fn render_scrollbar(
     let thumb_bottom = geom.thumb_top.saturating_add(geom.thumb_len);
     for row in clipped.y..clipped.bottom() {
         let is_thumb = row >= geom.thumb_top && row < thumb_bottom;
+        let (symbol, style) = match (mode, is_thumb) {
+            (ScrollbarStyle::BareHairline, false) => continue,
+            (ScrollbarStyle::BareHairline, true) => ("│", thumb_style),
+            (ScrollbarStyle::TrackAndThumb, false) => ("│", track_style),
+            (ScrollbarStyle::TrackAndThumb, true) => ("┃", thumb_style),
+            (ScrollbarStyle::BareAscii, false) => ("|", track_style),
+            (ScrollbarStyle::BareAscii, true) => ("#", thumb_style),
+        };
         for col in clipped.x..clipped.right() {
-            match mode {
-                ScrollbarStyle::BareHairline => {
-                    if is_thumb {
-                        buf[(col, row)].set_symbol("│").set_style(thumb_style);
-                    }
-                }
-                ScrollbarStyle::TrackAndThumb => {
-                    if is_thumb {
-                        buf[(col, row)].set_symbol("┃").set_style(thumb_style);
-                    } else {
-                        buf[(col, row)].set_symbol("│").set_style(track_style);
-                    }
-                }
-            }
+            buf[(col, row)].set_symbol(symbol).set_style(style);
         }
     }
 }
@@ -417,6 +415,24 @@ mod tests {
             assert_eq!(buf[(3, row)].symbol(), "x");
             assert_eq!(buf[(3, row)].fg, Color::Reset);
         }
+    }
+
+    #[test]
+    fn render_scrollbar_bare_ascii_uses_ascii_track_and_thumb() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 1, 4));
+        let geom = ScrollbarGeom::new(buf.area, 8, 4, 2);
+        render_scrollbar(
+            &mut buf,
+            geom,
+            Style::default().fg(Color::Cyan),
+            Style::default().fg(Color::DarkGray),
+            ScrollbarStyle::BareAscii,
+        );
+        assert!(buf.content.iter().all(|cell| cell.symbol().is_ascii()));
+        assert_eq!(buf[(0, 0)].symbol(), "|");
+        assert_eq!(buf[(0, 0)].fg, Color::DarkGray);
+        assert_eq!(buf[(0, 1)].symbol(), "#");
+        assert_eq!(buf[(0, 1)].fg, Color::Cyan);
     }
 
     #[test]

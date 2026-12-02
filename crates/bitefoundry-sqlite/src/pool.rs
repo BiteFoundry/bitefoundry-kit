@@ -123,8 +123,9 @@ impl Drop for ReadConnGuard<'_> {
 #[derive(Clone)]
 pub struct SqlitePool {
     path: PathBuf,
-    writer: Arc<Mutex<Connection>>,
+    // Fields drop in declaration order so the writer can checkpoint and remove WAL sidecars.
     readers: Option<Arc<Mutex<Vec<Connection>>>>,
+    writer: Arc<Mutex<Connection>>,
     config: SqlitePoolConfig,
     in_memory: bool,
     readonly: bool,
@@ -159,6 +160,9 @@ impl SqlitePool {
         let is_uri = path.as_os_str().as_encoded_bytes().starts_with(b"file:");
         #[cfg(not(unix))]
         let is_uri = false;
+        if !is_uri {
+            validate_db_header(path)?;
+        }
         if let Some(parent) = path
             .parent()
             .filter(|p| !is_uri && !p.as_os_str().is_empty())
@@ -248,6 +252,7 @@ impl SqlitePool {
         mut cfg: SqlitePoolConfig,
     ) -> Result<Self> {
         let path = path.as_ref();
+        validate_db_header(path)?;
         if is_network_filesystem(path) {
             cfg.mmap_size_bytes = 0;
             cfg.reader_pool_size = 0;
@@ -373,6 +378,51 @@ impl SqlitePool {
         }
         Ok(())
     }
+}
+
+fn validate_db_header(path: &Path) -> Result<()> {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if path == Path::new(":memory:") || !metadata.is_file() || metadata.len() == 0 {
+        return Ok(());
+    }
+    let mut journal = path.as_os_str().to_os_string();
+    journal.push("-journal");
+    if Path::new(&journal).try_exists()? {
+        return Ok(());
+    }
+
+    if metadata.len() < 16 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            Some("file is not a database".into()),
+        )
+        .into());
+    }
+
+    // SQLite owns the descriptor to preserve existing POSIX locks. The immutable
+    // connection reads page 1 from the main file without using the WAL.
+    let mut uri = String::from("file:");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.extend([
+                '%',
+                char::from(HEX[usize::from(byte >> 4)]),
+                char::from(HEX[usize::from(byte & 0x0f)]),
+            ]);
+        }
+    }
+    uri.push_str("?immutable=1");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let probe = Connection::open_with_flags(uri, flags)?;
+    probe.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+    Ok(())
 }
 
 #[cfg(unix)]

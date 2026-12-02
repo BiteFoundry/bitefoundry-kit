@@ -5,14 +5,54 @@ use bitefoundry_tui_mouse::HitMap;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use unicode_width::UnicodeWidthStr;
 
-use crate::text::truncate_width;
+use crate::text::truncate_width_ascii;
+
+/// Single-line borders for terminals limited to ASCII glyphs.
+pub const ASCII_BORDER_SET: border::Set<'static> = border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
+
+pub(crate) fn draw_frame_border(buf: &mut Buffer, area: Rect, style: Style, ascii: bool) {
+    let border = if ascii {
+        ASCII_BORDER_SET
+    } else {
+        border::ROUNDED
+    };
+    let (x0, y0) = (area.x, area.y);
+    let (x1, y1) = (area.right() - 1, area.bottom() - 1);
+    let mut paint = |x, y, symbol: &str| {
+        buf[(x, y)].set_symbol(symbol).set_style(style);
+    };
+    paint(x0, y0, border.top_left);
+    paint(x1, y0, border.top_right);
+    paint(x0, y1, border.bottom_left);
+    paint(x1, y1, border.bottom_right);
+    for x in (x0 + 1)..x1 {
+        paint(x, y0, border.horizontal_top);
+        paint(x, y1, border.horizontal_bottom);
+    }
+    for y in (y0 + 1)..y1 {
+        paint(x0, y, border.vertical_left);
+        paint(x1, y, border.vertical_right);
+    }
+}
 
 /// Semantic style bundle for [`draw_rounded_frame`], [`render_section_header`], and
 /// [`paint_vertical_divider`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStyles {
+    /// Use ASCII for chrome glyphs and truncation markers.
+    pub ascii: bool,
     pub rule: Style,
     pub rule_focused: Style,
     pub title: Style,
@@ -46,6 +86,7 @@ impl FrameStyles {
                 .add_modifier(Modifier::UNDERLINED)
         };
         Self {
+            ascii: false,
             rule: styles.rule_style(false),
             rule_focused: styles.rule_style(true),
             title: styles.title(true),
@@ -133,28 +174,10 @@ pub fn draw_rounded_frame<B: Copy, T: Copy>(
     let tabs = header.tabs;
     let hints = header.hints;
 
-    let rule = styles.rule;
+    draw_frame_border(buf, area, styles.rule, styles.ascii);
     let x0 = area.x;
     let y0 = area.y;
     let x1 = area.right() - 1;
-    let y1 = area.bottom() - 1;
-
-    // Corners
-    buf[(x0, y0)].set_symbol("╭").set_style(rule);
-    buf[(x1, y0)].set_symbol("╮").set_style(rule);
-    buf[(x0, y1)].set_symbol("╰").set_style(rule);
-    buf[(x1, y1)].set_symbol("╯").set_style(rule);
-
-    // Top & bottom horizontal hairlines
-    for x in (x0 + 1)..x1 {
-        buf[(x, y0)].set_symbol("─").set_style(rule);
-        buf[(x, y1)].set_symbol("─").set_style(rule);
-    }
-    // Left & right vertical hairlines
-    for y in (y0 + 1)..y1 {
-        buf[(x0, y)].set_symbol("│").set_style(rule);
-        buf[(x1, y)].set_symbol("│").set_style(rule);
-    }
 
     // Measure right-aligned clickable hints first so left title/tabs never collide with them.
     // Reserve 1 `─` and 1 `" "` before `╮`, plus `" "` between hints.
@@ -259,12 +282,13 @@ pub fn draw_rounded_frame<B: Copy, T: Copy>(
             .set_symbol(" ")
             .set_style(Style::default());
         let max_title = usize::from(left_limit.saturating_sub(cx));
-        let rendered_title = if tabs.len() > 1 {
+        let title_budget = if tabs.len() > 1 {
             let reserve = (max_title / 2).min(36).max(tabs_w + usize::from(badge_w));
-            truncate_width(title_prefix, max_title.saturating_sub(reserve).max(8))
+            max_title.saturating_sub(reserve).max(8)
         } else {
-            truncate_width(title_prefix, max_title)
+            max_title
         };
+        let rendered_title = truncate_width_ascii(title_prefix, title_budget, styles.ascii);
         let tw = u16::try_from(UnicodeWidthStr::width(rendered_title.as_str())).unwrap_or(0);
         buf.set_stringn(cx, y0, &rendered_title, usize::from(tw), styles.title);
         cx = cx.saturating_add(tw);
@@ -281,18 +305,19 @@ pub fn draw_rounded_frame<B: Copy, T: Copy>(
     }
 
     if tabs.len() > 1 {
+        let separator = if styles.ascii { " | " } else { " · " };
         for tab in tabs {
             if cx.saturating_add(4) >= left_limit {
                 break;
             }
-            buf.set_stringn(cx, y0, " · ", 3, styles.muted);
+            buf.set_stringn(cx, y0, separator, 3, styles.muted);
             cx = cx.saturating_add(3);
 
             let avail = usize::from(left_limit.saturating_sub(cx));
             if avail < 3 {
                 break;
             }
-            let label = truncate_width(&tab.label, avail.min(24));
+            let label = truncate_width_ascii(&tab.label, avail.min(24), styles.ascii);
             let lw = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(0);
             if lw == 0 {
                 break;
@@ -340,14 +365,19 @@ pub fn render_section_header(
         styles.rule
     };
     let label_style = if focused { styles.accent } else { styles.muted };
-    let lead_sym = if focused { "━" } else { "─" };
+    let hairline = if styles.ascii { "-" } else { "─" };
+    let lead_sym = match (focused, styles.ascii) {
+        (true, true) => "=",
+        (true, false) => "━",
+        (false, _) => hairline,
+    };
 
     buf[(area.x, y)].set_symbol(lead_sym).set_style(rule);
     buf[(area.x + 1, y)]
         .set_symbol(" ")
         .set_style(Style::default());
     let max_label = usize::from(area.width.saturating_sub(4));
-    let label = truncate_width(title, max_label);
+    let label = truncate_width_ascii(title, max_label, styles.ascii);
     let lw = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(0);
     buf.set_stringn(area.x + 2, y, &label, usize::from(lw), label_style);
 
@@ -355,7 +385,7 @@ pub fn render_section_header(
     if after < area.right() {
         buf[(after, y)].set_symbol(" ").set_style(Style::default());
         for x in (after + 1)..area.right() {
-            buf[(x, y)].set_symbol("─").set_style(rule);
+            buf[(x, y)].set_symbol(hairline).set_style(rule);
         }
     }
 }
@@ -374,9 +404,10 @@ pub fn paint_vertical_divider(
         return;
     }
     let style = if dragging { styles.accent } else { styles.rule };
+    let symbol = if styles.ascii { "|" } else { "│" };
     let y_end = y_start.saturating_add(height).min(buf.area.bottom());
     for y in y_start.max(buf.area.y)..y_end {
-        buf[(x, y)].set_symbol("│").set_style(style);
+        buf[(x, y)].set_symbol(symbol).set_style(style);
     }
 }
 
@@ -411,6 +442,32 @@ pub fn render_responsive_keycap_hints(
     label_style: Style,
     rule_style: Style,
 ) -> u16 {
+    render_responsive_keycap_hints_with_ascii(
+        buf,
+        right_edge_x,
+        y,
+        max_width,
+        hint_sets,
+        keycap_style,
+        label_style,
+        rule_style,
+        false,
+    )
+}
+
+/// Renders responsive keycap hints with ` | ` separators when `ascii` is enabled.
+#[allow(clippy::too_many_arguments)]
+pub fn render_responsive_keycap_hints_with_ascii(
+    buf: &mut Buffer,
+    right_edge_x: u16,
+    y: u16,
+    max_width: u16,
+    hint_sets: &[&[(&str, &str)]],
+    keycap_style: Style,
+    label_style: Style,
+    rule_style: Style,
+    ascii: bool,
+) -> u16 {
     if y < buf.area.y || y >= buf.area.bottom() || max_width == 0 {
         return right_edge_x;
     }
@@ -430,9 +487,10 @@ pub fn render_responsive_keycap_hints(
     let hw = measure_hint_set(chosen);
     let left_x = clamped_right.saturating_sub(hw);
     let mut hx = left_x;
+    let separator = if ascii { " | " } else { " · " };
     for (idx, (k, lbl)) in chosen.iter().enumerate() {
         if idx > 0 {
-            buf.set_stringn(hx, y, " · ", 3, rule_style);
+            buf.set_stringn(hx, y, separator, 3, rule_style);
             hx = hx.saturating_add(3);
         }
         let kw = u16::try_from(UnicodeWidthStr::width(*k)).unwrap_or(0);

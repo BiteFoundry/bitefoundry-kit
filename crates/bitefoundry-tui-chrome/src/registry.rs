@@ -12,8 +12,9 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+use crate::frame::draw_frame_border;
 use crate::guard::{centered_modal_rect, clear_box_area};
-use crate::text::truncate_width;
+use crate::text::{truncate_width, truncate_width_ascii};
 
 /// Default auto-dismiss timeout for pending leader chords (`which-key` popup).
 pub const WHICH_KEY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -473,6 +474,8 @@ pub struct HelpModalConfig<'a> {
     pub title: &'a str,
     pub scroll: usize,
     pub two_column: bool,
+    /// Use ASCII for the border and truncation markers.
+    pub ascii: bool,
 }
 
 impl Default for HelpModalConfig<'_> {
@@ -481,6 +484,7 @@ impl Default for HelpModalConfig<'_> {
             title: "Keyboard Shortcuts",
             scroll: 0,
             two_column: true,
+            ascii: false,
         }
     }
 }
@@ -611,23 +615,13 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
 
     let (x0, y0) = (rect.x, rect.y);
     let (x1, y1) = (rect.right() - 1, rect.bottom() - 1);
+    let truncate = |text: &str, width| truncate_width_ascii(text, width, cfg.ascii);
 
-    buf[(x0, y0)].set_symbol("╭").set_style(border_style);
-    buf[(x1, y0)].set_symbol("╮").set_style(border_style);
-    buf[(x0, y1)].set_symbol("╰").set_style(border_style);
-    buf[(x1, y1)].set_symbol("╯").set_style(border_style);
-    for px in (x0 + 1)..x1 {
-        buf[(px, y0)].set_symbol("─").set_style(border_style);
-        buf[(px, y1)].set_symbol("─").set_style(border_style);
-    }
-    for py in (y0 + 1)..y1 {
-        buf[(x0, py)].set_symbol("│").set_style(border_style);
-        buf[(x1, py)].set_style(border_style).set_symbol("│");
-    }
+    draw_frame_border(buf, rect, border_style, cfg.ascii);
 
     let max_title_w = usize::from(rect.width.saturating_sub(6));
     if max_title_w > 0 && !cfg.title.is_empty() {
-        let clipped = truncate_width(cfg.title, max_title_w);
+        let clipped = truncate(cfg.title, max_title_w);
         let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
         let tx = x0.saturating_add(2);
         buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
@@ -670,16 +664,16 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
                 match row {
                     HelpRow::Blank => {}
                     HelpRow::Group(name) => {
-                        let clipped = truncate_width(name, col_w);
+                        let clipped = truncate(name, col_w);
                         buf.set_stringn(cx, py, &clipped, col_w, group_style);
                     }
                     HelpRow::Action { key, label } => {
-                        let k_clip = truncate_width(key, key_w);
+                        let k_clip = truncate(key, key_w);
                         buf.set_stringn(cx, py, &k_clip, key_w, keycap_style);
                         let desc_off = key_w.saturating_add(2);
                         if desc_off < col_w {
                             let desc_w = col_w.saturating_sub(desc_off);
-                            let d_clip = truncate_width(label, desc_w);
+                            let d_clip = truncate(label, desc_w);
                             let dx = cx.saturating_add(u16::try_from(desc_off).unwrap_or(0));
                             buf.set_stringn(dx, py, &d_clip, desc_w, surface_style);
                         }
@@ -695,7 +689,7 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
         } else {
             "[Esc] Close"
         };
-        let clipped = truncate_width(footer, content_w);
+        let clipped = truncate(footer, content_w);
         buf.set_stringn(content_x, footer_y, &clipped, content_w, muted_style);
     }
 
@@ -1086,8 +1080,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let cfg = HelpModalConfig {
             title: "Workspace Help",
-            scroll: 0,
-            two_column: true,
+            ..Default::default()
         };
         let rect = render_help_modal(&mut buf, area, &REGISTRY, &cfg, &semantic);
         assert!(!rect.is_empty());
@@ -1105,6 +1098,7 @@ mod tests {
             title: "Help",
             scroll: 3,
             two_column: false,
+            ..Default::default()
         };
         let srect = render_help_modal(
             &mut short_buf,

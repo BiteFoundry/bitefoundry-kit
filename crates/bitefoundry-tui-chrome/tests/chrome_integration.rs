@@ -8,12 +8,14 @@ use bitefoundry_tui_chrome::{
     draw_synchronized, earliest_deadline, format_thousands, is_actionable_key,
     is_safe_terminal_area, lines_to_ansi_string, middle_truncate, normalize_ime_char,
     normalize_ime_key, paint_vertical_divider, printable_text_char, render_confirm_modal,
-    render_responsive_keycap_hints, render_section_header, render_which_key_for_leader,
-    render_which_key_popup, resolve_external_editor_from, selection_offset, truncate_width,
-    wrap_plain_text, write_lines_ansi, ActionDescriptor, ActionRegistry, ConfirmFriction,
-    ConfirmOutcome, ConfirmSpec, EventReader, FrameHeader, FrameHint, FramePacer, FrameStyles,
-    FrameTab, IconSet, LeaderState, PasteBurstDetector, SyncGuard, WhichKeyEntry, ASCII_ICONS,
-    BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL, UNICODE_ICONS, WHICH_KEY_TIMEOUT,
+    render_help_modal, render_responsive_keycap_hints, render_responsive_keycap_hints_with_ascii,
+    render_section_header, render_which_key_for_leader, render_which_key_popup,
+    resolve_external_editor_from, selection_offset, truncate_width, wrap_plain_text,
+    write_lines_ansi, ActionDescriptor, ActionRegistry, ConfirmFriction, ConfirmOutcome,
+    ConfirmSpec, EventReader, FrameHeader, FrameHint, FramePacer, FrameStyles, FrameTab,
+    HelpModalConfig, IconSet, LeaderState, PasteBurstDetector, SyncGuard, WhichKeyEntry,
+    ASCII_BORDER_SET, ASCII_ICONS, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
+    UNICODE_ICONS, WHICH_KEY_TIMEOUT,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::backend::TestBackend;
@@ -36,6 +38,91 @@ enum AppBtn {
 enum AppHit {
     Tab(usize),
     Btn(AppBtn),
+}
+
+#[test]
+fn ascii_chrome_paints_only_ascii_glyphs() {
+    let area = Rect::new(0, 0, 60, 9);
+    let mut buf = Buffer::empty(area);
+    let semantic = SemanticStyles::new(editorial_light());
+    let styles = FrameStyles {
+        ascii: true,
+        ..FrameStyles::from_semantic(&semantic)
+    };
+    let tabs = [
+        FrameTab {
+            index: 0,
+            label: "Overview".into(),
+            active: true,
+        },
+        FrameTab {
+            index: 1,
+            label: "Comments".into(),
+            active: false,
+        },
+    ];
+    let header: FrameHeader<'_, usize> = FrameHeader {
+        title_prefix: "A workspace title long enough to require truncation",
+        mode_badge: None,
+        tabs: &tabs,
+        hints: &[],
+    };
+    let inner = draw_rounded_frame(
+        &mut buf,
+        area,
+        &header,
+        &styles,
+        None,
+        &mut HitMap::new(),
+        |i| i,
+        |i| i,
+    );
+    assert_eq!(buf[(0, 0)].symbol(), ASCII_BORDER_SET.top_left);
+    assert_eq!(buf[(0, 1)].symbol(), "|");
+    assert_eq!(buf[(1, 8)].symbol(), "-");
+    let row_text =
+        |buf: &Buffer, y| -> String { (0..area.width).map(|x| buf[(x, y)].symbol()).collect() };
+    assert!(row_text(&buf, 0).contains("... | Overview | Comments"));
+
+    render_section_header(
+        &mut buf,
+        Rect::new(1, 1, 12, 1),
+        "Long section title",
+        true,
+        &styles,
+    );
+    assert!(row_text(&buf, 1).contains("= Long ..."));
+    paint_vertical_divider(&mut buf, 16, inner.y, inner.height, false, &styles);
+    assert_eq!(buf[(16, 2)].symbol(), "|");
+    render_responsive_keycap_hints_with_ascii(
+        &mut buf,
+        inner.right(),
+        7,
+        inner.width,
+        &[&[("q", "Quit"), ("?", "Help")]],
+        styles.keycap,
+        styles.muted,
+        styles.rule,
+        styles.ascii,
+    );
+    assert!(row_text(&buf, 7).contains("q Quit | ? Help"));
+    assert!(buf.content.iter().all(|cell| cell.symbol().is_ascii()));
+
+    let modal_area = Rect::new(0, 0, 22, 9);
+    let mut modal = Buffer::empty(modal_area);
+    let registry = ActionRegistry::<u8, ()>::new(&[]);
+    let cfg = HelpModalConfig {
+        ascii: true,
+        ..Default::default()
+    };
+    let rect = render_help_modal(&mut modal, modal_area, &registry, &cfg, &semantic);
+    assert_eq!(modal[(rect.x, rect.y)].symbol(), "+");
+    assert_eq!(modal[(rect.x, rect.y + 1)].symbol(), "|");
+    let modal_title: String = (rect.x..rect.right())
+        .map(|x| modal[(x, rect.y)].symbol())
+        .collect();
+    assert!(modal_title.contains("Keyboard Shor..."));
+    assert!(modal.content.iter().all(|cell| cell.symbol().is_ascii()));
 }
 
 #[test]

@@ -173,7 +173,8 @@ pub use confirm::{
 };
 pub use frame::{
     draw_rounded_frame, paint_vertical_divider, render_responsive_keycap_hints,
-    render_section_header, FrameHeader, FrameHint, FrameStyles, FrameTab,
+    render_responsive_keycap_hints_with_ascii, render_section_header, FrameHeader, FrameHint,
+    FrameStyles, FrameTab, ASCII_BORDER_SET,
 };
 pub use guard::{
     centered_modal_rect, clear_box_area, is_safe_terminal_area, mark_always_update_rects,
