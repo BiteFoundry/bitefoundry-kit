@@ -736,22 +736,14 @@ impl<'a> RenderCtx<'a> {
                 let heading_style = Style::default()
                     .fg(self.theme.heading)
                     .add_modifier(Modifier::BOLD);
-                let prefix = match level {
-                    1 => "",
-                    2 => "## ",
-                    3 => "### ",
-                    _ => "#### ",
-                };
-                if !prefix.is_empty() {
-                    self.push_inline_text(prefix, heading_style);
-                }
                 self.render_children(id, heading_style);
                 self.flush_line(false);
-                if level == 1 {
+                if level <= 2 {
                     let rule_w = self.width.saturating_sub(self.prefix_width()).min(48);
+                    let rule_ch = if level == 1 { "═" } else { "─" };
                     self.ensure_prefix();
                     self.cur_spans.push(Span::styled(
-                        "═".repeat(rule_w),
+                        rule_ch.repeat(rule_w),
                         Style::default().fg(self.theme.border),
                     ));
                     self.flush_line(false);
@@ -1903,5 +1895,19 @@ line3</textarea>
         assert!(!doc.visible_text_content(body).contains("<!--"));
         let r2 = render_dom(&doc, 80, &HtmlTheme::dark(), None, None, false);
         assert!(!rendered_text(&r2).contains("<!--"));
+    }
+
+    #[test]
+    fn html_headings_do_not_prepend_raw_markdown_hashes() {
+        let doc = DomDocument::parse("<h1>Title</h1><h2>Section</h2><h3>Sub</h3><h4>Leaf</h4>");
+        let rendered = render_dom(&doc, 60, &HtmlTheme::dark(), None, None, false);
+        let text = rendered_text(&rendered);
+        assert!(text.contains("Title"));
+        assert!(text.contains("Section"));
+        assert!(text.contains("Sub"));
+        assert!(text.contains("Leaf"));
+        assert!(!text.contains("## "));
+        assert!(!text.contains("### "));
+        assert!(!text.contains("#### "));
     }
 }

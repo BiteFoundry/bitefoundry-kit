@@ -1,4 +1,7 @@
-//! Buffer-based universal drag text selection, highlight overlay, and OSC 52 clipboard encoding.
+//! Buffer-based universal drag text selection, scroll-aware offscreen snapshot capture,
+//! persistent highlight overlay, and OSC 52 clipboard encoding.
+
+use std::collections::BTreeMap;
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Position, Rect};
@@ -9,113 +12,474 @@ use unicode_width::UnicodeWidthStr;
 /// active text selection, preventing normal clicks from triggering selection.
 pub const DRAG_ACTIVATION_THRESHOLD: u16 = 2;
 
-/// State machine for pane-clamped mouse drag text selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// State machine for pane-clamped, scroll-aware mouse drag text selection.
+///
+/// Releasing the mouse button after an active drag transitions into [`Self::Selected`]
+/// (keeping the highlight anchored to document lines) rather than clearing immediately.
+/// Callers copy via [`Self::selected_text`] on explicit user copy (`Ctrl+C` / `y`) and
+/// clear via [`Self::clear`] (on `Esc`, navigation, or a new click).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DragSelectionState {
-    /// No mouse drag in progress.
+    /// No mouse drag or selection active.
     #[default]
     Idle,
-    /// Left button pressed inside `pane`; waiting for movement >= 2 cells to activate.
+    /// Left button pressed inside `pane`; waiting for movement >= 2 cells (or scroll) to activate.
     Pending {
         /// Bounding pane rectangle that clamps the selection.
         pane: Rect,
-        /// Initial press position (clamped inside `pane`).
-        anchor: Position,
+        /// Initial press column relative to `pane.x`.
+        anchor_col: u16,
+        /// Initial press logical row (`scroll_offset + (y - pane.y)`).
+        anchor_row: usize,
+        /// Initial clamped screen position for drag-threshold distance calculation.
+        screen_anchor: Position,
+        /// Scroll offset when `Pending` was entered.
+        last_scroll_offset: usize,
+        /// Snapshot of viewport lines captured while the button is held.
+        lines: BTreeMap<usize, Vec<String>>,
     },
-    /// Actively selecting text from `anchor` to `cursor` inside `pane`.
+    /// Actively selecting text from `(anchor_row, anchor_col)` to `(cursor_row, cursor_col)`.
     Active {
         /// Bounding pane rectangle that clamps the selection.
         pane: Rect,
-        /// Initial press position (clamped inside `pane`).
-        anchor: Position,
-        /// Current cursor position (clamped inside `pane`).
-        cursor: Position,
+        /// Initial press column relative to `pane.x`.
+        anchor_col: u16,
+        /// Initial press logical row.
+        anchor_row: usize,
+        /// Current cursor column relative to `pane.x`.
+        cursor_col: u16,
+        /// Current cursor logical row.
+        cursor_row: usize,
+        /// Last clamped screen pointer position (used to track wheel scrolls while dragging).
+        last_screen_pos: Position,
+        /// Last observed scroll offset of `pane`.
+        last_scroll_offset: usize,
+        /// Snapshot of every logical line that passed through the viewport during selection.
+        lines: BTreeMap<usize, Vec<String>>,
+    },
+    /// Committed selection kept highlighted after mouse release until cleared or copied.
+    Selected {
+        /// Bounding pane rectangle that clamps the selection.
+        pane: Rect,
+        /// Anchor column relative to `pane.x`.
+        anchor_col: u16,
+        /// Anchor logical row.
+        anchor_row: usize,
+        /// End cursor column relative to `pane.x`.
+        cursor_col: u16,
+        /// End cursor logical row.
+        cursor_row: usize,
+        /// Snapshot of every logical line covered by the selection.
+        lines: BTreeMap<usize, Vec<String>>,
     },
 }
 
 impl DragSelectionState {
-    /// Records a left-button press inside `pane`.
-    ///
-    /// Empty panes (`width == 0 || height == 0`) keep the state [`DragSelectionState::Idle`].
+    /// Records a left-button press inside `pane` at `scroll_offset = 0`.
     pub fn on_down(&mut self, pane: Rect, pos: Position) {
+        self.on_down_at(pane, pos, 0);
+    }
+
+    /// Records a left-button press inside `pane` at the given logical `scroll_offset`.
+    ///
+    /// Replaces any existing [`Self::Selected`] state (so clicking anywhere clears a fixed
+    /// selection). Empty panes (`width == 0 || height == 0`) reset to [`Self::Idle`].
+    pub fn on_down_at(&mut self, pane: Rect, pos: Position, scroll_offset: usize) {
         if pane.width == 0 || pane.height == 0 {
             *self = Self::Idle;
             return;
         }
+        let clamped = clamp_to_rect(pos, pane);
         *self = Self::Pending {
             pane,
-            anchor: clamp_to_rect(pos, pane),
+            anchor_col: clamped.x.saturating_sub(pane.x),
+            anchor_row: scroll_offset.saturating_add(usize::from(clamped.y.saturating_sub(pane.y))),
+            screen_anchor: clamped,
+            last_scroll_offset: scroll_offset,
+            lines: BTreeMap::new(),
         };
     }
 
-    /// Updates the drag state with a new pointer position.
-    ///
-    /// Returns `true` if a text selection is active (either newly activated after moving
-    /// at least 2 cells in Manhattan distance from the anchor, or continuing an active drag).
+    /// Updates the drag state with a new pointer position using the last known scroll offset.
     pub fn on_drag(&mut self, pos: Position) -> bool {
-        match *self {
+        let scroll = self.last_scroll_offset();
+        self.on_drag_at(pos, scroll)
+    }
+
+    /// Updates the drag state with a new pointer position at `scroll_offset`.
+    ///
+    /// Returns `true` if text selection is active (newly activated after moving at least
+    /// [`DRAG_ACTIVATION_THRESHOLD`] cells or scrolling, or continuing an active drag).
+    pub fn on_drag_at(&mut self, pos: Position, scroll_offset: usize) -> bool {
+        match std::mem::take(self) {
             Self::Idle => false,
-            Self::Pending { pane, anchor } => {
+            state @ Self::Selected { .. } => {
+                *self = state;
+                false
+            }
+            Self::Pending {
+                pane,
+                anchor_col,
+                anchor_row,
+                screen_anchor,
+                last_scroll_offset,
+                lines,
+            } => {
                 let cursor = clamp_to_rect(pos, pane);
-                let dist = anchor
+                let cursor_col = cursor.x.saturating_sub(pane.x);
+                let cursor_row =
+                    scroll_offset.saturating_add(usize::from(cursor.y.saturating_sub(pane.y)));
+                let dist = screen_anchor
                     .x
                     .abs_diff(cursor.x)
-                    .saturating_add(anchor.y.abs_diff(cursor.y));
-                if dist >= DRAG_ACTIVATION_THRESHOLD {
+                    .saturating_add(screen_anchor.y.abs_diff(cursor.y));
+                if dist >= DRAG_ACTIVATION_THRESHOLD || scroll_offset != last_scroll_offset {
                     *self = Self::Active {
                         pane,
-                        anchor,
-                        cursor,
+                        anchor_col,
+                        anchor_row,
+                        cursor_col,
+                        cursor_row,
+                        last_screen_pos: cursor,
+                        last_scroll_offset: scroll_offset,
+                        lines,
                     };
                     true
                 } else {
+                    *self = Self::Pending {
+                        pane,
+                        anchor_col,
+                        anchor_row,
+                        screen_anchor,
+                        last_scroll_offset,
+                        lines,
+                    };
                     false
                 }
             }
-            Self::Active { pane, anchor, .. } => {
+            Self::Active {
+                pane,
+                anchor_col,
+                anchor_row,
+                lines,
+                ..
+            } => {
                 let cursor = clamp_to_rect(pos, pane);
+                let cursor_col = cursor.x.saturating_sub(pane.x);
+                let cursor_row =
+                    scroll_offset.saturating_add(usize::from(cursor.y.saturating_sub(pane.y)));
                 *self = Self::Active {
                     pane,
-                    anchor,
-                    cursor,
+                    anchor_col,
+                    anchor_row,
+                    cursor_col,
+                    cursor_row,
+                    last_screen_pos: cursor,
+                    last_scroll_offset: scroll_offset,
+                    lines,
                 };
                 true
             }
         }
     }
 
-    /// Completes the gesture on left-button release and resets the state to [`Self::Idle`].
+    /// Completes the gesture on left-button release using the last known scroll offset.
     ///
-    /// Returns `Some((pane, anchor, cursor))` only when the gesture had entered [`Self::Active`].
+    /// Transitions [`Self::Active`] to [`Self::Selected`] (preserving the highlight) and returns
+    /// `Some((pane, anchor_screen, cursor_screen))` for legacy callers. A normal click
+    /// ([`Self::Pending`]) transitions to [`Self::Idle`] and returns `None`.
     pub fn on_up(&mut self, pos: Position) -> Option<(Rect, Position, Position)> {
-        match std::mem::take(self) {
-            Self::Active { pane, anchor, .. } => {
-                let cursor = clamp_to_rect(pos, pane);
-                Some((pane, anchor, cursor))
-            }
-            Self::Idle | Self::Pending { .. } => None,
+        let scroll = self.last_scroll_offset();
+        if self.on_up_at(pos, scroll) {
+            self.visible_range(scroll)
+        } else {
+            None
         }
     }
 
-    /// Cancels any pending or active selection immediately.
+    /// Completes the gesture on left-button release at `scroll_offset`.
+    ///
+    /// Returns `true` when an active drag committed into [`Self::Selected`] (keeping the
+    /// highlight visible for explicit `Ctrl+C` / `y` copy). Returns `false` for a plain click
+    /// ([`Self::Pending`] -> [`Self::Idle`]) or when no drag was in progress.
+    pub fn on_up_at(&mut self, pos: Position, scroll_offset: usize) -> bool {
+        match std::mem::take(self) {
+            Self::Active {
+                pane,
+                anchor_col,
+                anchor_row,
+                lines,
+                ..
+            } => {
+                let cursor = clamp_to_rect(pos, pane);
+                let cursor_col = cursor.x.saturating_sub(pane.x);
+                let cursor_row =
+                    scroll_offset.saturating_add(usize::from(cursor.y.saturating_sub(pane.y)));
+                *self = Self::Selected {
+                    pane,
+                    anchor_col,
+                    anchor_row,
+                    cursor_col,
+                    cursor_row,
+                    lines,
+                };
+                true
+            }
+            state @ Self::Selected { .. } => {
+                *self = state;
+                false
+            }
+            Self::Idle | Self::Pending { .. } => false,
+        }
+    }
+
+    /// Captures all visible lines inside `pane` at `scroll_offset` into the selection snapshot.
+    ///
+    /// Also synchronizes the active drag cursor if the user scrolled via mouse wheel without
+    /// moving the pointer, and promotes a held [`Self::Pending`] press into [`Self::Active`]
+    /// if the pane scrolled while the mouse button is held.
+    pub fn record_viewport(&mut self, buf: &Buffer, scroll_offset: usize) {
+        match self {
+            Self::Idle => {}
+            Self::Pending {
+                pane,
+                anchor_col,
+                anchor_row,
+                screen_anchor,
+                last_scroll_offset,
+                lines,
+            } => {
+                capture_pane_lines(buf, *pane, scroll_offset, lines, true);
+                if scroll_offset != *last_scroll_offset {
+                    let pane_val = *pane;
+                    let a_col = *anchor_col;
+                    let a_row = *anchor_row;
+                    let screen_pos = *screen_anchor;
+                    let c_col = screen_pos.x.saturating_sub(pane_val.x);
+                    let c_row = scroll_offset
+                        .saturating_add(usize::from(screen_pos.y.saturating_sub(pane_val.y)));
+                    let captured = std::mem::take(lines);
+                    *self = Self::Active {
+                        pane: pane_val,
+                        anchor_col: a_col,
+                        anchor_row: a_row,
+                        cursor_col: c_col,
+                        cursor_row: c_row,
+                        last_screen_pos: screen_pos,
+                        last_scroll_offset: scroll_offset,
+                        lines: captured,
+                    };
+                }
+            }
+            Self::Active {
+                pane,
+                cursor_col,
+                cursor_row,
+                last_screen_pos,
+                last_scroll_offset,
+                lines,
+                ..
+            } => {
+                capture_pane_lines(buf, *pane, scroll_offset, lines, true);
+                if scroll_offset != *last_scroll_offset {
+                    *cursor_col = last_screen_pos.x.saturating_sub(pane.x);
+                    *cursor_row = scroll_offset
+                        .saturating_add(usize::from(last_screen_pos.y.saturating_sub(pane.y)));
+                    *last_scroll_offset = scroll_offset;
+                }
+            }
+            Self::Selected { pane, lines, .. } => {
+                capture_pane_lines(buf, *pane, scroll_offset, lines, false);
+            }
+        }
+    }
+
+    /// Records the visible pane lines at `scroll_offset` and overlays the highlight style for
+    /// any visible portion of an [`Self::Active`] or [`Self::Selected`] selection.
+    pub fn record_and_highlight(&mut self, buf: &mut Buffer, scroll_offset: usize, style: Style) {
+        self.record_viewport(buf, scroll_offset);
+        self.render_highlight(buf, scroll_offset, style);
+    }
+
+    /// Overlays `style` (or [`Modifier::REVERSED`] when `style == Style::default()`) on the
+    /// visible intersection of an [`Self::Active`] or [`Self::Selected`] selection at
+    /// `scroll_offset`.
+    pub fn render_highlight(&self, buf: &mut Buffer, scroll_offset: usize, style: Style) {
+        let Some((pane, (start_row, start_col), (end_row, end_col))) = self.logical_bounds() else {
+            return;
+        };
+        let effective = pane.intersection(buf.area);
+        if effective.width == 0 || effective.height == 0 {
+            return;
+        }
+        let effective_style = if style == Style::default() {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            style
+        };
+
+        let pane_vis_start =
+            scroll_offset.saturating_add(usize::from(effective.y.saturating_sub(pane.y)));
+        let pane_vis_end_excl = pane_vis_start.saturating_add(usize::from(effective.height));
+        if end_row < pane_vis_start || start_row >= pane_vis_end_excl {
+            return;
+        }
+
+        let row_lo = start_row.max(pane_vis_start);
+        let row_hi = end_row.min(pane_vis_end_excl.saturating_sub(1));
+        let max_rel_col = pane.width.saturating_sub(1);
+
+        for abs_row in row_lo..=row_hi {
+            let Ok(rel_y) = u16::try_from(abs_row.saturating_sub(scroll_offset)) else {
+                continue;
+            };
+            let screen_y = pane.y.saturating_add(rel_y);
+            if screen_y < effective.y || screen_y >= effective.bottom() {
+                continue;
+            }
+            let rel_start = if abs_row == start_row {
+                start_col.min(max_rel_col)
+            } else {
+                0
+            };
+            let rel_end = if abs_row == end_row {
+                end_col.min(max_rel_col)
+            } else {
+                max_rel_col
+            };
+            for rel_col in rel_start..=rel_end {
+                let screen_x = pane.x.saturating_add(rel_col);
+                if screen_x >= effective.x && screen_x < effective.right() {
+                    buf[(screen_x, screen_y)].set_style(effective_style);
+                }
+            }
+        }
+    }
+
+    /// Returns `-1` when dragging above the pane's top edge, `+1` when dragging below its
+    /// bottom edge, and `0` otherwise.
+    #[must_use]
+    pub fn edge_scroll_delta(&self, raw_row: u16) -> isize {
+        let pane = match *self {
+            Self::Active { pane, .. } => pane,
+            Self::Idle | Self::Pending { .. } | Self::Selected { .. } => return 0,
+        };
+        if pane.height == 0 {
+            return 0;
+        }
+        if raw_row < pane.y {
+            -1
+        } else if raw_row >= pane.bottom() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Extracts the full selected text across all captured logical lines (including lines
+    /// that scrolled off-screen during the drag).
+    ///
+    /// Returns `None` if there is no active/committed selection or if the extracted text is empty.
+    #[must_use]
+    pub fn selected_text(&self) -> Option<String> {
+        let (lines, (start_row, start_col), (end_row, end_col)) = match self {
+            Self::Active {
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                lines,
+                ..
+            }
+            | Self::Selected {
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                lines,
+                ..
+            } => {
+                let (s, e) =
+                    normalize_logical((*anchor_row, *anchor_col), (*cursor_row, *cursor_col));
+                (lines, s, e)
+            }
+            Self::Idle | Self::Pending { .. } => return None,
+        };
+
+        let mut out_lines = Vec::with_capacity(end_row.saturating_sub(start_row) + 1);
+        for abs_row in start_row..=end_row {
+            let Some(cells) = lines.get(&abs_row) else {
+                continue;
+            };
+            if cells.is_empty() {
+                out_lines.push(String::new());
+                continue;
+            }
+            let max_col = cells.len().saturating_sub(1);
+            let mut col = if abs_row == start_row {
+                usize::from(start_col).min(max_col)
+            } else {
+                0
+            };
+            let col_end = if abs_row == end_row {
+                usize::from(end_col).min(max_col)
+            } else {
+                max_col
+            };
+            if col > 0 && is_wide_continuation_slice(cells, col) {
+                col = col.saturating_add(1);
+            }
+            let mut line = String::new();
+            while col <= col_end {
+                let sym = cells[col].as_str();
+                if sym.is_empty() {
+                    col = col.saturating_add(1);
+                    continue;
+                }
+                let width = UnicodeWidthStr::width(sym);
+                if width == 0 {
+                    col = col.saturating_add(1);
+                    continue;
+                }
+                line.push_str(sym);
+                col = col.saturating_add(width.max(1));
+            }
+            out_lines.push(line.trim_end_matches(' ').to_owned());
+        }
+
+        let joined = out_lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+
+    /// Cancels any pending, active, or committed selection immediately.
     pub fn clear(&mut self) {
         *self = Self::Idle;
     }
 
-    /// Returns `(pane, anchor, cursor)` while a selection is [`Self::Active`].
+    /// Returns the pane rectangle for any non-idle state.
     #[must_use]
-    pub const fn active_range(&self) -> Option<(Rect, Position, Position)> {
+    pub const fn pane(&self) -> Option<Rect> {
         match *self {
-            Self::Active {
-                pane,
-                anchor,
-                cursor,
-            } => Some((pane, anchor, cursor)),
-            Self::Idle | Self::Pending { .. } => None,
+            Self::Pending { pane, .. }
+            | Self::Active { pane, .. }
+            | Self::Selected { pane, .. } => Some(pane),
+            Self::Idle => None,
         }
     }
 
-    /// Returns `true` when actively selecting text.
+    /// Returns screen-space `(pane, anchor, cursor)` while [`Self::Active`] or [`Self::Selected`],
+    /// projecting from `scroll_offset = 0` (legacy helper; prefer [`Self::render_highlight`] /
+    /// [`Self::record_and_highlight`] for scrollable panes).
+    #[must_use]
+    pub fn active_range(&self) -> Option<(Rect, Position, Position)> {
+        self.visible_range(self.last_scroll_offset())
+    }
+
+    /// Returns `true` when actively dragging to select text.
     #[must_use]
     pub const fn is_active(&self) -> bool {
         matches!(self, Self::Active { .. })
@@ -126,6 +490,145 @@ impl DragSelectionState {
     pub const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
     }
+
+    /// Returns `true` when a selection is committed and kept highlighted after mouse release.
+    #[must_use]
+    pub const fn has_selection(&self) -> bool {
+        matches!(self, Self::Selected { .. })
+    }
+
+    /// Returns `true` when either actively dragging or holding a committed selection.
+    #[must_use]
+    pub const fn is_active_or_selected(&self) -> bool {
+        matches!(self, Self::Active { .. } | Self::Selected { .. })
+    }
+
+    const fn last_scroll_offset(&self) -> usize {
+        match *self {
+            Self::Pending {
+                last_scroll_offset, ..
+            }
+            | Self::Active {
+                last_scroll_offset, ..
+            } => last_scroll_offset,
+            Self::Idle | Self::Selected { .. } => 0,
+        }
+    }
+
+    fn logical_bounds(&self) -> Option<LogicalBounds> {
+        match *self {
+            Self::Active {
+                pane,
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                ..
+            }
+            | Self::Selected {
+                pane,
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                ..
+            } => {
+                let (start, end) =
+                    normalize_logical((anchor_row, anchor_col), (cursor_row, cursor_col));
+                Some((pane, start, end))
+            }
+            Self::Idle | Self::Pending { .. } => None,
+        }
+    }
+
+    fn visible_range(&self, scroll_offset: usize) -> Option<(Rect, Position, Position)> {
+        let (pane, (a_row, a_col), (c_row, c_col)) = match *self {
+            Self::Active {
+                pane,
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                ..
+            }
+            | Self::Selected {
+                pane,
+                anchor_col,
+                anchor_row,
+                cursor_col,
+                cursor_row,
+                ..
+            } => (pane, (anchor_row, anchor_col), (cursor_row, cursor_col)),
+            Self::Idle | Self::Pending { .. } => return None,
+        };
+        let to_pos = |row: usize, col: u16| -> Position {
+            let max_y = pane.height.saturating_sub(1);
+            let rel_y = if row < scroll_offset {
+                0
+            } else {
+                u16::try_from(row - scroll_offset)
+                    .unwrap_or(max_y)
+                    .min(max_y)
+            };
+            let max_x = pane.width.saturating_sub(1);
+            Position::new(
+                pane.x.saturating_add(col.min(max_x)),
+                pane.y.saturating_add(rel_y),
+            )
+        };
+        Some((pane, to_pos(a_row, a_col), to_pos(c_row, c_col)))
+    }
+}
+
+type LogicalPoint = (usize, u16);
+type LogicalBounds = (Rect, LogicalPoint, LogicalPoint);
+
+const fn normalize_logical(a: LogicalPoint, b: LogicalPoint) -> (LogicalPoint, LogicalPoint) {
+    if a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn capture_pane_lines(
+    buf: &Buffer,
+    pane: Rect,
+    scroll_offset: usize,
+    lines: &mut BTreeMap<usize, Vec<String>>,
+    overwrite: bool,
+) {
+    let effective = pane.intersection(buf.area);
+    if effective.width == 0 || effective.height == 0 {
+        return;
+    }
+    let width = usize::from(pane.width);
+    for screen_y in effective.y..effective.bottom() {
+        let rel_y = usize::from(screen_y.saturating_sub(pane.y));
+        let abs_row = scroll_offset.saturating_add(rel_y);
+        if !overwrite && lines.contains_key(&abs_row) {
+            continue;
+        }
+        let mut row_cells = Vec::with_capacity(width);
+        for rel_x in 0..pane.width {
+            let screen_x = pane.x.saturating_add(rel_x);
+            if screen_x >= effective.x && screen_x < effective.right() {
+                row_cells.push(buf[(screen_x, screen_y)].symbol().to_owned());
+            } else {
+                row_cells.push(String::new());
+            }
+        }
+        lines.insert(abs_row, row_cells);
+    }
+}
+
+fn is_wide_continuation_slice(cells: &[String], col: usize) -> bool {
+    let cur = cells[col].as_str();
+    if cur != " " && !cur.is_empty() {
+        return false;
+    }
+    let prev = cells[col - 1].as_str();
+    UnicodeWidthStr::width(prev) >= 2
 }
 
 /// Orders two positions in reading order (top-left to bottom-right).
@@ -340,7 +843,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drag_threshold_and_clamping() {
+    fn drag_threshold_clamping_and_persistent_selection() {
         let pane = Rect::new(2, 1, 20, 5);
         let mut sel = DragSelectionState::default();
 
@@ -348,6 +851,7 @@ mod tests {
         assert!(sel.is_pending());
         assert!(!sel.on_drag(Position::new(6, 2)));
         assert_eq!(sel.on_up(Position::new(6, 2)), None);
+        assert_eq!(sel, DragSelectionState::Idle);
 
         sel.on_down(pane, Position::new(5, 2));
         assert!(sel.on_drag(Position::new(6, 3)));
@@ -361,7 +865,86 @@ mod tests {
             sel.on_up(Position::new(10, 3)),
             Some((pane, Position::new(5, 2), Position::new(10, 3)))
         );
+        // Mouse-up keeps the selection committed (Selected) until explicitly cleared or clicked.
+        assert!(sel.has_selection());
+        assert!(!sel.is_active());
+        assert_eq!(
+            sel.active_range(),
+            Some((pane, Position::new(5, 2), Position::new(10, 3)))
+        );
+
+        // Plain click clears the previous selection on release.
+        sel.on_down(pane, Position::new(3, 1));
+        assert!(sel.is_pending());
+        assert!(!sel.on_up_at(Position::new(3, 1), 0));
         assert_eq!(sel, DragSelectionState::Idle);
+    }
+
+    #[test]
+    fn scroll_aware_offscreen_drag_copy_and_persistent_highlight() {
+        let pane = Rect::new(2, 1, 24, 5);
+        let doc: Vec<String> = (0..30)
+            .map(|i| {
+                if i == 2 {
+                    "항목 02 한글 시작".to_string()
+                } else {
+                    format!("Line {i:02} body text")
+                }
+            })
+            .collect();
+        let draw_viewport = |scroll: usize| -> Buffer {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 30, 8));
+            for rel_y in 0..pane.height {
+                let idx = scroll + usize::from(rel_y);
+                if let Some(text) = doc.get(idx) {
+                    buf.set_string(pane.x, pane.y + rel_y, text, Style::default());
+                }
+            }
+            buf
+        };
+
+        let mut sel = DragSelectionState::default();
+        // Start drag at scroll=0, row 2 ("항목 02 한글 시작"), col 0.
+        sel.on_down_at(pane, Position::new(pane.x, pane.y + 2), 0);
+        let mut buf0 = draw_viewport(0);
+        sel.record_and_highlight(&mut buf0, 0, Style::default());
+
+        // Drag down to bottom of viewport and scroll smoothly down in steps of 3.
+        assert!(sel.on_drag_at(Position::new(pane.x + 10, pane.y + 4), 0));
+        assert_eq!(sel.edge_scroll_delta(pane.y - 1), -1);
+        assert_eq!(sel.edge_scroll_delta(pane.bottom()), 1);
+        assert_eq!(sel.edge_scroll_delta(pane.y + 2), 0);
+
+        for scroll in (3..=12).step_by(3) {
+            let mut buf = draw_viewport(scroll);
+            sel.record_and_highlight(&mut buf, scroll, Style::default());
+        }
+        // Release at scroll=12, row 14 ("Line 14 body text"), col 6 ("Line 14").
+        assert!(sel.on_up_at(Position::new(pane.x + 6, pane.y + 2), 12));
+        assert!(sel.has_selection());
+
+        let copied = sel
+            .selected_text()
+            .expect("expected offscreen + onscreen text");
+        let lines: Vec<&str> = copied.lines().collect();
+        assert_eq!(lines.len(), 13);
+        assert_eq!(lines[0], "항목 02 한글 시작");
+        assert_eq!(lines[1], "Line 03 body text");
+        assert_eq!(lines[11], "Line 13 body text");
+        assert_eq!(lines[12], "Line 14");
+
+        // Scrolling back up while Selected projects the highlight onto row 2 again.
+        let mut buf_back = draw_viewport(0);
+        sel.record_and_highlight(&mut buf_back, 0, Style::default());
+        assert!(!buf_back[(pane.x, pane.y + 1)]
+            .modifier
+            .contains(Modifier::REVERSED));
+        assert!(buf_back[(pane.x, pane.y + 2)]
+            .modifier
+            .contains(Modifier::REVERSED));
+        assert!(buf_back[(pane.x, pane.y + 4)]
+            .modifier
+            .contains(Modifier::REVERSED));
     }
 
     #[test]

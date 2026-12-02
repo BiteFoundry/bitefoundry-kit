@@ -357,7 +357,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bitefoundry-auth"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-html"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-mcp"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-media"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -419,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-runtime"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-serve"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "axum",
  "rand 0.8.8",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-skeleton"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-sqlite"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-theme"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "crossterm",
  "dirs",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-chrome"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-mouse"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "ratatui-core",
  "unicode-width",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "bitefoundry-tui-preview"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "bitefoundry-html",
  "bitefoundry-media",

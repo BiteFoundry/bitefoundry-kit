@@ -48,15 +48,18 @@
 //!     ClickKind::Double
 //! );
 //!
-//! // 2. Buffer-based drag selection with CJK wide-char safety.
+//! // 2. Scroll-aware persistent drag selection with CJK wide-char safety.
 //! let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
 //! buf.set_string(0, 0, "안녕 TUI!", Style::default());
 //! let pane = Rect::new(0, 0, 20, 2);
 //! let mut sel = DragSelectionState::default();
-//! sel.on_down(pane, Position::new(0, 0));
-//! assert!(sel.on_drag(Position::new(8, 0)));
-//! let (p, a, c) = sel.on_up(Position::new(8, 0)).unwrap();
-//! assert_eq!(extract_selection_text(&buf, p, a, c), "안녕 TUI!");
+//! sel.on_down_at(pane, Position::new(0, 0), 0);
+//! sel.record_viewport(&buf, 0);
+//! assert!(sel.on_drag_at(Position::new(8, 0), 0));
+//! assert!(sel.on_up_at(Position::new(8, 0), 0));
+//! assert!(sel.has_selection());
+//! assert_eq!(sel.selected_text().as_deref(), Some("안녕 TUI!"));
+//! assert_eq!(extract_selection_text(&buf, pane, Position::new(0, 0), Position::new(8, 0)), "안녕 TUI!");
 //!
 //! // 3. Generic z-order hit map, hover coalescing, and inline link lookup.
 //! let mut hits = HitMap::new();
