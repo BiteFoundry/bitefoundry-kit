@@ -25,3 +25,7 @@ windows-sys = { version = "0.60", features = [
 crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 libc = "0.2"
 signal-hook = { version = "0.3", default-features = false }
+
+[package.metadata.cargo-machete]
+# Direct Unix dependency enables `use-dev-tty` feature unification for `ratatui::crossterm`.
+ignored = ["crossterm"]
