@@ -163,11 +163,22 @@ pub fn draw_rounded_frame<B: Copy, T: Copy>(
     let badge_w = header.mode_badge.map_or(0u16, |(b, _)| {
         u16::try_from(UnicodeWidthStr::width(b)).unwrap_or(0) + 1
     });
+    let tabs_w = if tabs.len() > 1 {
+        tabs.iter()
+            .map(|tab| UnicodeWidthStr::width(tab.label.as_str()).min(24) + 3)
+            .sum()
+    } else {
+        0
+    };
     let title_min = u16::try_from(UnicodeWidthStr::width(title_prefix))
         .unwrap_or(10)
         .min(18)
         .saturating_add(badge_w);
-    let min_left_reserve = x0.saturating_add(5).saturating_add(title_min).min(x1);
+    let min_left_reserve = x0
+        .saturating_add(5)
+        .saturating_add(title_min)
+        .saturating_add(u16::try_from(tabs_w).unwrap_or(u16::MAX))
+        .min(x1);
     for hint in hints.iter().rev() {
         let w = hint.display_width();
         if w == 0 {
@@ -249,7 +260,7 @@ pub fn draw_rounded_frame<B: Copy, T: Copy>(
             .set_style(Style::default());
         let max_title = usize::from(left_limit.saturating_sub(cx));
         let rendered_title = if tabs.len() > 1 {
-            let reserve = (max_title / 2).min(36);
+            let reserve = (max_title / 2).min(36).max(tabs_w + usize::from(badge_w));
             truncate_width(title_prefix, max_title.saturating_sub(reserve).max(8))
         } else {
             truncate_width(title_prefix, max_title)
@@ -577,6 +588,52 @@ mod tests {
             hits.hit(quit_rect.x, quit_rect.y),
             Some(Target::Button(Btn::Quit))
         );
+    }
+
+    #[test]
+    fn draw_rounded_frame_keeps_both_tabs_visible_at_sixty_columns() {
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let styles = FrameStyles::from_semantic(&SemanticStyles::new(editorial_light()));
+        let tabs = [(0, "1 List"), (1, "2 Board")].map(|(index, label)| FrameTab {
+            index,
+            label: label.into(),
+            active: index == 0,
+        });
+        let hints =
+            [("r", "Refresh"), ("/", "Search"), ("q", "Quit")].map(|(key, label)| FrameHint {
+                key: key.into(),
+                label: label.into(),
+                button: (),
+                active: false,
+            });
+        let header = FrameHeader {
+            title_prefix: "Workspace App",
+            mode_badge: None,
+            tabs: &tabs,
+            hints: &hints,
+        };
+
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_rounded_frame(
+                    frame.buffer_mut(),
+                    area,
+                    &header,
+                    &styles,
+                    None,
+                    &mut HitMap::new(),
+                    Target::Tab,
+                    |()| Target::Button(Btn::Quit),
+                );
+            })
+            .unwrap();
+        let top = row_text(terminal.backend().buffer(), 0);
+        assert!(
+            top.contains("1 List") && top.contains("2 Board"),
+            "top row: {top}"
+        );
+        assert!(top.contains("[q Quit]"), "top row: {top}");
     }
 
     #[test]

@@ -22,3 +22,4 @@ windows-sys = { version = "0.60", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+signal-hook = { version = "0.3", default-features = false }

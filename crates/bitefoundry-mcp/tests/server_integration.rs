@@ -100,11 +100,29 @@ impl McpHandler for DemoHandler {
                     parsed.reject_unknown(&["id", "limit"])?;
                     let id = parsed.required_str("id")?;
                     let limit = parsed.bounded_usize("limit", 10, 1, 100)?;
-                    ToolCallOutput::json_structured(&json!({
-                        "id": id,
-                        "limit": limit,
-                        "status": "ok"
-                    }))
+                    match id.as_str() {
+                        "structured-items" | "text-items" => {
+                            let payload = json!({
+                                "items": vec!["한🚀\"\n".repeat(20); 100],
+                                "rankings": vec![0; 101],
+                            });
+                            if id == "structured-items" {
+                                ToolCallOutput::json_structured(&payload)
+                            } else {
+                                ToolCallOutput::json(&payload)
+                            }
+                        }
+                        "long-string" => {
+                            ToolCallOutput::json_structured(&json!({ "name": "한🚀".repeat(100) }))
+                        }
+                        "not-found" => Err(McpError::coded("not_found", "X missing")),
+                        "internal-error" => Err(McpError::internal("backend failed")),
+                        _ => ToolCallOutput::json_structured(&json!({
+                            "id": id,
+                            "limit": limit,
+                            "status": "ok"
+                        })),
+                    }
                 }
                 "get_cjk" => Ok(ToolCallOutput::text("한글테스트🚀✨가나다라마바사")),
                 "create_item" => {
@@ -415,6 +433,102 @@ async fn truncates_utf8_cjk_and_emoji_output_safely() {
 
     assert_eq!(truncate_output_chars("abc", 10), "abc");
     assert_eq!(truncate_output_chars("한글", 0), "");
+}
+
+#[tokio::test]
+async fn truncates_largest_json_array_and_preserves_structured_content_presence() {
+    for (id, had_structured) in [("structured-items", true), ("text-items", false)] {
+        let response = call_demo_tool("get_item", json!({ "id": id }), 2_000).await;
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.chars().count() <= 2_000);
+        let payload: Value = serde_json::from_str(text).unwrap();
+        let kept = payload["items"].as_array().unwrap();
+        assert!(!kept.is_empty());
+        assert!(kept.len() < 100);
+        assert_eq!(payload["truncated"]["omitted_items"], 100 - kept.len());
+        assert_eq!(
+            payload["truncated"]["hint"],
+            "narrow the request or raise --max-output-chars"
+        );
+        let mut untrimmed = payload.clone();
+        let omitted = 99 - kept.len();
+        untrimmed["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(kept[0].clone());
+        untrimmed["truncated"]["omitted_items"] = json!(omitted);
+        assert!(untrimmed.to_string().chars().count() > 2_000);
+        assert_eq!(payload["rankings"], json!(vec![0; 101]));
+        assert_eq!(
+            result.get("structuredContent"),
+            had_structured.then_some(&payload)
+        );
+    }
+}
+
+#[tokio::test]
+async fn falls_back_to_utf8_text_for_an_object_without_an_array() {
+    let response = call_demo_tool("get_item", json!({ "id": "long-string" }), 32).await;
+    let result = &response["result"];
+    let full = json!({ "name": "한🚀".repeat(100) }).to_string();
+    assert_eq!(
+        result["content"][0]["text"],
+        truncate_output_chars(&full, 32)
+    );
+    assert!(result.get("structuredContent").is_none());
+}
+
+#[tokio::test]
+async fn preserves_structured_output_at_unicode_character_limit_and_drops_it_at_zero() {
+    let args = json!({ "id": "한🚀" });
+    let payload = json!({ "id": "한🚀", "limit": 10, "status": "ok" });
+    let expected = payload.to_string();
+    let at_limit = call_demo_tool("get_item", args.clone(), expected.chars().count()).await;
+    assert_eq!(at_limit["result"]["content"][0]["text"], expected);
+    assert_eq!(at_limit["result"]["structuredContent"], payload);
+
+    let at_zero = call_demo_tool("get_item", args, 0).await;
+    assert_eq!(at_zero["result"]["content"][0]["text"], "");
+    assert!(at_zero["result"].get("structuredContent").is_none());
+    let array_at_zero = call_demo_tool("get_item", json!({ "id": "structured-items" }), 0).await;
+    assert_eq!(array_at_zero["result"]["content"][0]["text"], "");
+    assert!(array_at_zero["result"].get("structuredContent").is_none());
+}
+
+#[tokio::test]
+async fn coded_tool_errors_preserve_codes_and_legacy_errors_keep_their_format() {
+    let response = call_demo_tool("get_item", json!({ "id": "not-found" }), 2_000).await;
+    let result = &response["result"];
+    let error = json!({ "ok": false, "error": { "code": "not_found", "message": "X missing" } });
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["structuredContent"], error);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), error);
+
+    let response = call_demo_tool("get_item", json!({ "id": "internal-error" }), 2_000).await;
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "internal error: backend failed"
+    );
+    assert!(response["result"].get("structuredContent").is_none());
+
+    let response = call_demo_tool("unknown", json!({}), 2_000).await;
+    assert_eq!(response["error"]["code"], -32602);
+}
+
+async fn call_demo_tool(name: &str, arguments: Value, max_output_chars: usize) -> Value {
+    let handler = DemoHandler::new(Arc::new(AtomicUsize::new(0)));
+    let config = McpServerConfig::new("demo-mcp", "0.1.0").with_max_output_chars(max_output_chars);
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    });
+    let response = handle_json_line(&request.to_string(), &config, &handler)
+        .await
+        .unwrap();
+    serde_json::from_str(&response).unwrap()
 }
 
 #[tokio::test]

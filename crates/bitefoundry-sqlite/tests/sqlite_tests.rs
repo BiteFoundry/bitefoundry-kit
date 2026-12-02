@@ -15,6 +15,77 @@ use bitefoundry_sqlite::{
 use rusqlite::params;
 use tempfile::tempdir;
 
+#[cfg(unix)]
+fn unix_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_creates_private_database_sidecars_and_parent() {
+    let dir = tempdir().unwrap();
+    let parent = dir.path().join("nested");
+    let pool = SqlitePool::open(parent.join("app.db")).unwrap();
+    pool.write_conn()
+        .execute_batch("CREATE TABLE entries (id INTEGER); INSERT INTO entries VALUES (1);")
+        .unwrap();
+    assert_eq!(unix_mode(&parent), 0o700);
+    for name in ["app.db", "app.db-wal", "app.db-shm"] {
+        assert_eq!(unix_mode(&parent.join(name)), 0o600, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_restricts_existing_database_and_sidecars_but_preserves_parent_and_data() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+    let path = dir.path().join("app.db");
+    let existing = rusqlite::Connection::open(&path).unwrap();
+    existing
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE entries (id INTEGER); INSERT INTO entries VALUES (7);")
+        .unwrap();
+    for name in ["app.db", "app.db-wal", "app.db-shm"] {
+        fs::set_permissions(dir.path().join(name), Permissions::from_mode(0o644)).unwrap();
+    }
+    let reader = SqlitePool::open_readonly(&path).unwrap();
+    assert_eq!(unix_mode(&path), 0o644);
+    let pool = SqlitePool::open(&path).unwrap();
+
+    let id: i64 = pool
+        .write_conn()
+        .query_row("SELECT id FROM entries", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(id, 7);
+    assert_eq!(unix_mode(dir.path()), 0o755);
+    for name in ["app.db", "app.db-wal", "app.db-shm"] {
+        assert_eq!(unix_mode(&dir.path().join(name)), 0o600, "{name}");
+    }
+    drop(reader);
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_resolves_uri_paths_through_sqlite() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("app.db");
+    let uri = format!("file:{}?mode=rwc", path.display());
+    let pool = SqlitePool::open(uri).unwrap();
+    pool.write_conn()
+        .execute_batch("CREATE TABLE entries (id INTEGER);")
+        .unwrap();
+    assert_eq!(unix_mode(&path), 0o600);
+
+    let in_memory_uri = format!("file:{}/memory.db?mode=memory", dir.path().display());
+    SqlitePool::open(in_memory_uri).unwrap();
+    assert!(!dir.path().join("memory.db").exists());
+}
+
 #[test]
 fn file_backed_pool_pragmas_concurrent_readers_and_raii_return() {
     let dir = tempdir().unwrap();

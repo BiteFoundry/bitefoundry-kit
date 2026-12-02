@@ -43,7 +43,9 @@ pub struct McpServerConfig {
     pub read_only: bool,
     /// Determines whether write tools are also hidden from `tools/list` in read-only mode.
     pub read_only_policy: ReadOnlyPolicy,
-    /// Maximum characters permitted in `content[0].text` before UTF-8 safe truncation.
+    /// Character budget for `content[0].text`. Longer outputs shrink a top-level JSON array
+    /// when possible and use the same JSON for `structuredContent` if provided. Otherwise,
+    /// text is truncated with an omission marker and `structuredContent` is dropped.
     pub max_output_chars: usize,
     /// Maximum incoming JSON-RPC frame size in bytes (default: 8 MiB).
     pub max_line_bytes: usize,
@@ -335,32 +337,72 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
         }
     }
 
-    match handler.call_tool(name, arguments).await {
-        Ok(output) => format_tool_output(id, output, config.max_output_chars),
-        Err(err) => format_tool_output(
-            id,
-            ToolCallOutput::error(err.to_string()),
-            config.max_output_chars,
-        ),
-    }
+    let output = match handler.call_tool(name, arguments).await {
+        Ok(output) => output,
+        Err(McpError::Coded { code, message }) => ToolCallOutput::coded_error(&code, &message),
+        Err(err) => ToolCallOutput::error(err.to_string()),
+    };
+    format_tool_output(id, output, config.max_output_chars)
 }
 
 fn format_tool_output(
     id: Value,
-    output: ToolCallOutput,
+    mut output: ToolCallOutput,
     max_output_chars: usize,
 ) -> crate::protocol::JsonRpcResponse {
-    let truncated = truncate_output_chars(&output.text, max_output_chars);
+    if output.text.chars().count() > max_output_chars {
+        let structured = output.structured_content.take();
+        let had_structured = structured.is_some();
+        let json = structured.or_else(|| serde_json::from_str(&output.text).ok());
+        if let Some((value, text)) = json.and_then(|v| truncate_json_array(v, max_output_chars)) {
+            output.text = text;
+            output.structured_content = had_structured.then_some(value);
+        } else {
+            output.text = truncate_output_chars(&output.text, max_output_chars);
+        }
+    }
     let mut result = Map::new();
     result.insert(
         "content".to_string(),
-        json!([{ "type": "text", "text": truncated }]),
+        json!([{ "type": "text", "text": output.text }]),
     );
     if let Some(structured) = output.structured_content {
         result.insert("structuredContent".to_string(), structured);
     }
     result.insert("isError".to_string(), Value::Bool(output.is_error));
     success_response(id, Value::Object(result))
+}
+
+fn truncate_json_array(value: Value, max_chars: usize) -> Option<(Value, String)> {
+    let Value::Object(mut object) = value else {
+        return None;
+    };
+    let (key, mut array_chars) = object
+        .iter()
+        .filter(|(key, v)| {
+            *key != "truncated" && v.as_array().is_some_and(|items| !items.is_empty())
+        })
+        .map(|(key, v)| (key.clone(), v.to_string().chars().count()))
+        .max_by_key(|&(_, width)| width)?;
+    let mut items = std::mem::take(object.get_mut(&key)?.as_array_mut()?);
+    object.insert(
+        "truncated".into(),
+        json!({ "omitted_items": 0, "hint": "narrow the request or raise --max-output-chars" }),
+    );
+    // Count the surrounding object once, excluding the empty array brackets and placeholder digit.
+    let fixed_chars = serde_json::to_string(&object).ok()?.chars().count() - 3;
+    let mut omitted = 0usize;
+    while fixed_chars + array_chars + omitted.checked_ilog10().unwrap_or(0) as usize + 1 > max_chars
+    {
+        let item = items.pop()?;
+        array_chars -= item.to_string().chars().count() + usize::from(!items.is_empty());
+        omitted += 1;
+    }
+    object.get_mut("truncated")?["omitted_items"] = json!(omitted);
+    object.insert(key, Value::Array(items));
+    let value = Value::Object(object);
+    let text = serde_json::to_string(&value).ok()?;
+    Some((value, text))
 }
 
 /// Runs the stdio MCP server over arbitrary async buffered reader and writer streams.

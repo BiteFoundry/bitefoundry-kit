@@ -214,6 +214,12 @@ impl ToolCallOutput {
         }
     }
 
+    /// Constructs a coded tool error with JSON text and matching structured content.
+    pub fn coded_error(code: &str, message: &str) -> Self {
+        let structured = json!({ "ok": false, "error": { "code": code, "message": message } });
+        Self::error(structured.to_string()).with_structured_content(structured)
+    }
+
     /// Serializes `value` as compact JSON text (`isError: false`, no `structuredContent`).
     pub fn json<T: Serialize>(value: &T) -> Result<Self, McpError> {
         let text = serde_json::to_string(value)
