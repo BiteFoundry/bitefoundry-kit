@@ -42,16 +42,18 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod fs_probe;
 pub mod fts;
 pub mod pool;
 pub mod pragma;
 
+pub use fs_probe::is_network_filesystem;
 pub use fts::{
     build_contextual_snippet, build_fts5_query, contains_cjk, ensure_fts5_table, escape_like,
     should_use_like_fallback, FtsTokenizer,
 };
 pub use pool::{ReadConnGuard, SqlitePool, SqlitePoolConfig, DEFAULT_READER_POOL_SIZE};
 pub use pragma::{
-    apply_reader_pragmas, apply_writer_pragmas, column_exists, run_migrations, set_user_version,
-    table_exists, user_version, MigrationFn,
+    apply_reader_pragmas, apply_writer_pragmas, column_exists, is_corruption_error, run_migrations,
+    set_user_version, table_exists, user_version, MigrationFn,
 };
