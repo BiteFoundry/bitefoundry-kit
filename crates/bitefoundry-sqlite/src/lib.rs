@@ -54,6 +54,7 @@ pub use fts::{
 };
 pub use pool::{ReadConnGuard, SqlitePool, SqlitePoolConfig, DEFAULT_READER_POOL_SIZE};
 pub use pragma::{
-    apply_reader_pragmas, apply_writer_pragmas, column_exists, is_corruption_error, run_migrations,
-    set_user_version, table_exists, user_version, MigrationFn,
+    apply_reader_pragmas, apply_writer_pragmas, column_exists, is_corruption_error,
+    quarantine_corrupt_db, run_migrations, set_user_version, table_exists, user_version,
+    MigrationFn,
 };
