@@ -1,7 +1,7 @@
 //! SQLite PRAGMA configuration, schema introspection, and transactional `user_version` migrations.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Error, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::pool::SqlitePoolConfig;
 
@@ -21,17 +21,30 @@ pub type MigrationFn = fn(&Transaction<'_>) -> Result<()>;
 /// - `PRAGMA mmap_size`
 /// - `set_prepared_statement_cache_capacity`
 pub fn apply_writer_pragmas(conn: &Connection, cfg: &SqlitePoolConfig) -> rusqlite::Result<()> {
+    apply_writer_pragmas_with_journal(conn, cfg, false)
+}
+
+pub(crate) fn apply_writer_pragmas_with_journal(
+    conn: &Connection,
+    cfg: &SqlitePoolConfig,
+    delete_journal: bool,
+) -> rusqlite::Result<()> {
     conn.set_prepared_statement_cache_capacity(cfg.stmt_cache_capacity);
     let busy_timeout = i64::try_from(cfg.busy_timeout_ms).unwrap_or(i64::MAX);
     let journal_limit = i64::try_from(cfg.journal_size_limit_bytes).unwrap_or(i64::MAX);
     let mmap_size = i64::try_from(cfg.mmap_size_bytes).unwrap_or(i64::MAX);
     let cache_size = cfg.cache_size_kib;
+    let (journal_mode, synchronous) = if delete_journal {
+        ("DELETE", "FULL")
+    } else {
+        ("WAL", "NORMAL")
+    };
 
     conn.execute_batch(&format!(
         "
-        PRAGMA journal_mode = WAL;
+        PRAGMA journal_mode = {journal_mode};
         PRAGMA journal_size_limit = {journal_limit};
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = {synchronous};
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = {busy_timeout};
         PRAGMA temp_store = MEMORY;
@@ -39,6 +52,14 @@ pub fn apply_writer_pragmas(conn: &Connection, cfg: &SqlitePoolConfig) -> rusqli
         PRAGMA mmap_size = {mmap_size};
         "
     ))
+}
+
+/// Returns whether the error chain reports SQLite corruption or an invalid database file.
+pub fn is_corruption_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(cause.downcast_ref::<Error>(), Some(Error::SqliteFailure(ffi, _))
+            if matches!(ffi.code, ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt))
+    })
 }
 
 /// Configures read-only WAL reader PRAGMAs and prepared-statement cache capacity on `conn`.
@@ -142,4 +163,63 @@ pub fn run_migrations(conn: &mut Connection, migrations: &[(i64, MigrationFn)]) 
     }
 
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::OpenOptions, io::Write};
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::SqlitePool;
+
+    #[test]
+    fn network_writer_pragmas_use_delete_journal_full_sync_and_no_mmap() {
+        let dir = tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("network.db")).unwrap();
+        apply_writer_pragmas(&conn, &SqlitePoolConfig::default()).unwrap();
+        let cfg = SqlitePoolConfig {
+            mmap_size_bytes: 0,
+            ..SqlitePoolConfig::default()
+        };
+        apply_writer_pragmas_with_journal(&conn, &cfg, true).unwrap();
+
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let synchronous: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        let mmap_size: i64 = conn
+            .pragma_query_value(None, "mmap_size", |row| row.get(0))
+            .unwrap();
+        assert_eq!((journal.as_str(), synchronous, mmap_size), ("delete", 2, 0));
+
+        conn.execute_batch("CREATE TABLE entries (id INTEGER); INSERT INTO entries VALUES (42);")
+            .unwrap();
+        let id: i64 = conn
+            .query_row("SELECT id FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(id, 42);
+    }
+
+    #[test]
+    fn corrupted_database_open_error_is_detected() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("corrupted.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE entries (id INTEGER);")
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&[0; 4096])
+            .unwrap();
+
+        let err = SqlitePool::open(&path).unwrap_err();
+        assert!(is_corruption_error(&err), "{err:#}");
+    }
 }

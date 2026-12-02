@@ -13,7 +13,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use anyhow::{anyhow, Context, Result};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::pragma::{apply_reader_pragmas, apply_writer_pragmas};
+use crate::is_network_filesystem;
+use crate::pragma::{
+    apply_reader_pragmas, apply_writer_pragmas, apply_writer_pragmas_with_journal,
+};
 
 /// Default maximum number of idle read-only WAL connections retained by [`SqlitePool`].
 pub const DEFAULT_READER_POOL_SIZE: usize = 4;
@@ -139,17 +142,18 @@ impl std::fmt::Debug for SqlitePool {
 }
 
 impl SqlitePool {
-    /// Opens (or creates) a WAL-mode SQLite database at `path` using [`SqlitePoolConfig::default`].
+    /// Opens (or creates) a SQLite database at `path` using [`SqlitePoolConfig::default`].
     ///
     /// Creates missing parent directories automatically.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_config(path, SqlitePoolConfig::default())
     }
 
-    /// Opens (or creates) a WAL-mode SQLite database at `path` with custom [`SqlitePoolConfig`].
+    /// Opens (or creates) a SQLite database at `path` with custom [`SqlitePoolConfig`].
     ///
-    /// Creates missing parent directories automatically.
-    pub fn open_with_config(path: impl AsRef<Path>, cfg: SqlitePoolConfig) -> Result<Self> {
+    /// Creates missing parent directories automatically. Uses WAL by default. On supported
+    /// Linux network filesystems, uses a rollback journal, disables mmap, and shares one connection.
+    pub fn open_with_config(path: impl AsRef<Path>, mut cfg: SqlitePoolConfig) -> Result<Self> {
         let path = path.as_ref();
         #[cfg(unix)]
         let is_uri = path.as_os_str().as_encoded_bytes().starts_with(b"file:");
@@ -167,6 +171,12 @@ impl SqlitePool {
                 format!("Failed to create SQLite directory: {}", parent.display())
             })?;
         }
+        let delete_journal =
+            !is_uri && path != Path::new(":memory:") && is_network_filesystem(path);
+        if delete_journal {
+            cfg.mmap_size_bytes = 0;
+            cfg.reader_pool_size = 0;
+        }
         #[cfg(unix)]
         if !is_uri && !path.as_os_str().is_empty() && path != Path::new(":memory:") {
             restrict_db_files(path)?;
@@ -181,7 +191,7 @@ impl SqlitePool {
                 restrict_db_files(Path::new(filename))?;
             }
         }
-        apply_writer_pragmas(&conn, &cfg).with_context(|| {
+        apply_writer_pragmas_with_journal(&conn, &cfg, delete_journal).with_context(|| {
             format!("Failed to apply SQLite writer PRAGMAs: {}", path.display())
         })?;
 
@@ -232,11 +242,16 @@ impl SqlitePool {
     }
 
     /// Opens an existing SQLite database in read-only mode with custom [`SqlitePoolConfig`].
+    /// On supported Linux network filesystems, disables mmap and shares one connection.
     pub fn open_readonly_with_config(
         path: impl AsRef<Path>,
-        cfg: SqlitePoolConfig,
+        mut cfg: SqlitePoolConfig,
     ) -> Result<Self> {
         let path = path.as_ref();
+        if is_network_filesystem(path) {
+            cfg.mmap_size_bytes = 0;
+            cfg.reader_pool_size = 0;
+        }
         let conn = open_reader_connection(path, &cfg)?;
         let readers = if cfg.reader_pool_size > 0 {
             Some(Arc::new(Mutex::new(Vec::with_capacity(
