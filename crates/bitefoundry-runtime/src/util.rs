@@ -199,7 +199,12 @@ pub fn write_atomic_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
+    let (file, tmp_path) = tmp.keep().map_err(|err| err.error)?;
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -286,6 +291,18 @@ mod tests {
         write_atomic_no_follow(&file, b"two").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"two");
         assert!(write_atomic_no_follow(&root, b"no").is_err());
+    }
+
+    #[test]
+    fn write_atomic_no_follow_replaces_file_held_open() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?.join("note");
+        fs::write(&path, b"initial")?;
+        let reader = fs::File::open(&path)?;
+        write_atomic_no_follow(&path, b"updated")?;
+        drop(reader);
+        assert_eq!(fs::read(&path)?, b"updated");
+        Ok(())
     }
 
     #[test]
