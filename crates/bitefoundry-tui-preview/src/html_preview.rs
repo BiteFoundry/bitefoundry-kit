@@ -10,21 +10,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use bitefoundry_html::{ContentKind, HtmlEffect, HtmlTheme, HtmlViewSession, SourceKind};
+use bitefoundry_html::{ContentKind, HtmlEffect, HtmlViewSession, SourceKind};
 use bitefoundry_media::{RenderedTerminalImage, TerminalImageProtocol};
-use bitefoundry_theme::{SemanticStyles, ThemeTokens};
 use bitefoundry_tui_chrome::{
     centered_modal_rect, is_actionable_key, normalize_ime_key, printable_text_char,
 };
 use bitefoundry_tui_mouse::{ScrollbarDrag, ScrollbarGeom};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::Color;
 
 use crate::pixel::rect_contains;
 
 pub use crate::html_preview_render::{
-    draw_html_preview_modal, render_html_preview_modal, HtmlRenderContext,
+    draw_html_preview_modal, html_theme_from_semantic, html_theme_from_tokens,
+    render_html_preview_modal, HtmlRenderContext, HtmlThemeExt,
 };
 
 /// Display mode of [`HtmlPreviewState`] (Rich/Rendered DOM vs. Raw source view).
@@ -129,70 +128,16 @@ pub struct CachedHtmlGraphic {
     pub rendered: RenderedTerminalImage,
 }
 
-/// Maps [`ThemeTokens`] onto a [`bitefoundry_html::HtmlTheme`] render palette.
-#[must_use]
-pub fn html_theme_from_tokens(tokens: &ThemeTokens) -> HtmlTheme {
-    if tokens.no_color {
-        return HtmlTheme::no_color();
-    }
-    let focus_fg = if tokens.ansi16_only {
-        Color::Black
-    } else if tokens.bg_elevated != Color::Reset {
-        tokens.bg_elevated
-    } else if tokens.is_light() {
-        Color::White
-    } else {
-        Color::Black
-    };
-    HtmlTheme {
-        text: tokens.fg_primary,
-        muted: tokens.fg_muted,
-        heading: tokens.accent_soft,
-        accent: tokens.accent,
-        link: tokens.accent,
-        code_fg: tokens.code_fg,
-        code_bg: tokens.bg_code,
-        quote_border: tokens.fg_subtle,
-        border: tokens.border,
-        control_fg: tokens.fg_primary,
-        control_bg: tokens.bg_selected,
-        focus_fg,
-        focus_bg: tokens.accent,
-        raw_tag: tokens.accent_soft,
-        raw_attr: tokens.code_fg,
-    }
-}
-
-/// Maps [`SemanticStyles`] onto a [`bitefoundry_html::HtmlTheme`] render palette.
-#[must_use]
-pub fn html_theme_from_semantic(semantic: &SemanticStyles) -> HtmlTheme {
-    html_theme_from_tokens(semantic.tokens())
-}
-
-/// Extension trait enabling `HtmlTheme::from_semantic(&semantic)` and `HtmlTheme::from_tokens(&tokens)`.
-pub trait HtmlThemeExt {
-    /// Builds an [`HtmlTheme`] from a [`SemanticStyles`] palette.
-    fn from_semantic(semantic: &SemanticStyles) -> HtmlTheme;
-    /// Builds an [`HtmlTheme`] from a [`ThemeTokens`] palette.
-    fn from_tokens(tokens: &ThemeTokens) -> HtmlTheme;
-}
-
-impl HtmlThemeExt for HtmlTheme {
-    fn from_semantic(semantic: &SemanticStyles) -> HtmlTheme {
-        html_theme_from_semantic(semantic)
-    }
-
-    fn from_tokens(tokens: &ThemeTokens) -> HtmlTheme {
-        html_theme_from_tokens(tokens)
-    }
-}
-
 /// Stateful HTML/Markdown preview modal bridging [`HtmlViewSession`], inline graphic caching,
 /// scrollbar dragging, and keyboard/mouse interaction.
 pub struct HtmlPreviewState {
     pub session: HtmlViewSession,
     pub last_served_url: Option<String>,
     pub show_link_urls: bool,
+    /// Show the browser shortcut in the footer (default `true`).
+    pub show_browser_hint: bool,
+    /// Show the copy shortcut in the footer (default `true`).
+    pub show_copy_hint: bool,
     pub last_layout: HtmlPreviewLayout,
     pub scrollbar_drag: ScrollbarDrag<u8>,
     pub(crate) ensure_focus_visible: bool,
@@ -234,11 +179,27 @@ impl HtmlPreviewState {
             session,
             last_served_url: None,
             show_link_urls: false,
+            show_browser_hint: true,
+            show_copy_hint: true,
             last_layout: HtmlPreviewLayout::default(),
             scrollbar_drag: ScrollbarDrag::new(),
             ensure_focus_visible: false,
             graphic_cache: HashMap::new(),
         }
+    }
+
+    /// Sets the visibility of the browser shortcut in the footer.
+    #[must_use]
+    pub const fn with_browser_hint(mut self, show: bool) -> Self {
+        self.show_browser_hint = show;
+        self
+    }
+
+    /// Sets the visibility of the copy shortcut in the footer.
+    #[must_use]
+    pub const fn with_copy_hint(mut self, show: bool) -> Self {
+        self.show_copy_hint = show;
+        self
     }
 
     /// Creates an HTML preview modal state from raw HTML source.

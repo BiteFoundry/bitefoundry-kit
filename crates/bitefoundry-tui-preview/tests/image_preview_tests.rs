@@ -69,6 +69,26 @@ fn draw_img(
 }
 
 #[test]
+fn footer_shortcuts_can_be_hidden_independently() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = ImageRenderContext::new(&semantic, "note", None);
+    let new_state = || ImagePreviewState::new("note", 0, 1);
+    for (mut state, shortcuts) in [
+        (new_state(), " · o: Open · d: Save"),
+        (new_state().with_open_hint(false), " · d: Save"),
+        (new_state().with_save_hint(false), " · o: Open"),
+        (new_state().with_open_hint(false).with_save_hint(false), ""),
+    ] {
+        let (term, _, _) = draw_img(&mut state, Rect::new(0, 0, 140, 24), &ctx);
+        let expected = format!("  ↑↓/Wheel: Scroll{shortcuts} · Esc/q/v: Close ");
+        assert!(
+            buffer_text(term.backend().buffer()).contains(&expected),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
 fn zoom_clamping_fit_mode_and_crop_key_generation() {
     assert_eq!(clamp_zoom_pct(0), MIN_ZOOM_PCT);
     assert_eq!(clamp_zoom_pct(24), MIN_ZOOM_PCT);

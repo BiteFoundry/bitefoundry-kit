@@ -280,7 +280,14 @@ pub fn render_image_preview_modal(
         Paragraph::new(Span::styled(" Loading image…", styles.muted)).render(img_area, buf);
     }
 
-    render_image_toolbar(buf, footer_area, ctx.hovered_pos, &styles, &mut layout);
+    render_image_toolbar(
+        buf,
+        footer_area,
+        ctx.hovered_pos,
+        &styles,
+        state,
+        &mut layout,
+    );
     state.last_layout = layout;
     layout
 }
@@ -332,11 +339,28 @@ enum ToolbarPill {
     Protocol,
 }
 
+impl ImagePreviewState {
+    /// Sets the visibility of the open shortcut in the footer.
+    #[must_use]
+    pub const fn with_open_hint(mut self, show: bool) -> Self {
+        self.show_open_hint = show;
+        self
+    }
+
+    /// Sets the visibility of the save shortcut in the footer.
+    #[must_use]
+    pub const fn with_save_hint(mut self, show: bool) -> Self {
+        self.show_save_hint = show;
+        self
+    }
+}
+
 fn render_image_toolbar(
     buf: &mut Buffer,
     area: Rect,
     hovered_pos: Option<(u16, u16)>,
     styles: &PreviewStyles,
+    state: &ImagePreviewState,
     layout: &mut ImagePreviewLayout,
 ) {
     if area.width == 0 || area.height == 0 {
@@ -380,9 +404,19 @@ fn render_image_toolbar(
 
     let rem = area.right().saturating_sub(x);
     if rem >= 4 {
-        let hint = "  ↑↓/Wheel: Scroll · o: Open · d: Save · Esc/q/v: Close ";
+        let open = if state.show_open_hint {
+            " · o: Open"
+        } else {
+            ""
+        };
+        let save = if state.show_save_hint {
+            " · d: Save"
+        } else {
+            ""
+        };
+        let hint = format!("  ↑↓/Wheel: Scroll{open}{save} · Esc/q/v: Close ");
         Paragraph::new(Span::styled(
-            truncate_width(hint, usize::from(rem)),
+            truncate_width(&hint, usize::from(rem)),
             styles.muted,
         ))
         .render(Rect::new(x, area.y, rem, 1), buf);

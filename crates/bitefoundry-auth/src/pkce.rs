@@ -127,10 +127,13 @@ pub fn should_open_browser(no_browser_env: Option<&str>) -> bool {
 /// Opens `url` in the system browser if [`should_open_browser`] permits it.
 /// Returns `true` if a browser launch was attempted and reported success.
 pub fn open_browser_if_allowed(url: &str, no_browser_env: Option<&str>) -> bool {
-    if !should_open_browser(no_browser_env) {
-        return false;
-    }
-    open::that(url).is_ok()
+    open_if_safe(url, |url| {
+        should_open_browser(no_browser_env) && open::that(url).is_ok()
+    })
+}
+
+fn open_if_safe(url: &str, open: impl FnOnce(&str) -> bool) -> bool {
+    bitefoundry_runtime::is_openable_url(url) && open(url.trim())
 }
 
 /// Verified authorization code and state returned by [`await_loopback_callback`].
@@ -318,6 +321,21 @@ fn html_escape(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_browser_targets_never_reach_the_opener() {
+        for url in [
+            "file:///note",
+            r"\\server\share",
+            "javascript:void(0)",
+            "ms-msdt:test",
+            "https://example.com\n",
+        ] {
+            assert!(!open_if_safe(url, |_| panic!("opener called for {url:?}")));
+            assert!(!open_browser_if_allowed(url, None));
+        }
+        assert!(open_if_safe("https://example.com", |_| true));
+    }
 
     #[test]
     fn pkce_s256_matches_rfc7636_appendix_b_vector() {

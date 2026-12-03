@@ -113,33 +113,38 @@ pub fn escape_like(input: &str) -> String {
 /// Returns `true` for the only link kinds a TUI/CLI should hand to the OS opener:
 /// `http`, `https`, and `mailto` with a non-empty target and no control characters.
 pub fn is_openable_url(raw: &str) -> bool {
+    if is_http_url(raw) {
+        return true;
+    }
+    let Some((scheme, rest)) = raw.trim().split_once(':') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("mailto") || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let recipients = rest.split(['?', '#']).next().unwrap_or_default();
+    recipients.split(',').all(|address| {
+        let Some((local, domain)) = address.split_once('@') else {
+            return false;
+        };
+        !local.is_empty()
+            && !address.contains(['/', '\\'])
+            && !address.chars().any(char::is_whitespace)
+            && url::Host::parse(domain).is_ok()
+    })
+}
+
+/// Accepts HTTP and HTTPS URLs with an explicit authority and no control characters.
+pub fn is_http_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    // Check both the literal prefix and the parsed scheme: URL parsing strips
-    // embedded tabs/newlines, whereas the OS opener receives the raw string.
-    let Some(scheme) = ["https", "http", "mailto"].into_iter().find(|s| {
-        lower
-            .strip_prefix(s)
-            .is_some_and(|rest| rest.starts_with(':'))
-    }) else {
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
-    if trimmed.chars().any(char::is_control) {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
-        return false;
-    };
-    if parsed.scheme() != scheme {
-        return false;
-    }
-    match scheme {
-        "mailto" => !parsed.path().trim().is_empty(),
-        _ => {
-            lower[scheme.len()..].starts_with("://")
-                && parsed.host_str().is_some_and(|h| !h.is_empty())
-        }
-    }
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.is_empty()
+        && !rest.starts_with(['/', '\\', '?', '#'])
+        && !raw.chars().any(char::is_control)
+        && url::Url::parse(trimmed).is_ok_and(|url| url.has_host())
 }
 
 /// Returns `true` if `ch` is a Unicode Bidi override/isolate control character.
@@ -364,6 +369,32 @@ mod tests {
             sanitize_terminal_inline("\x1b[31mTitle\x1b[0m\r\nForged: Approved\t\u{202E}ok"),
             "Title Forged: Approved ok"
         );
+    }
+
+    #[test]
+    fn http_urls_require_a_host_and_reject_controls_before_trimming() {
+        for url in [
+            "http://localhost:80",
+            "HtTpS://[::1]/a?b=c",
+            "https://example.com",
+        ] {
+            assert!(is_http_url(url), "{url:?}");
+        }
+        assert!(!is_http_url("mailto:alice@example.com"));
+        for url in [
+            "https:///path",
+            "https://?q",
+            "https://",
+            "https:no-host",
+            "\thttps://example.com",
+            "https://example.com\n",
+            "file:///a",
+            "mailto:no-domain",
+            "mailto:@example.com",
+            "mailto:a@",
+        ] {
+            assert!(!is_http_url(url) && !is_openable_url(url), "{url:?}");
+        }
     }
 
     #[test]
