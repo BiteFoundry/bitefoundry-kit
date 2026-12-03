@@ -14,11 +14,11 @@ pub type MigrationFn = fn(&Transaction<'_>) -> Result<()>;
 /// Configures standard WAL writer PRAGMAs and prepared-statement cache capacity on `conn`.
 ///
 /// Applies:
-/// - `PRAGMA journal_mode = WAL`
+/// - `PRAGMA busy_timeout` (first, so later locking PRAGMAs wait on concurrent openers)
+/// - `PRAGMA journal_mode = WAL` (only when the database is not already in WAL mode)
 /// - `PRAGMA journal_size_limit`
 /// - `PRAGMA synchronous = NORMAL`
 /// - `PRAGMA foreign_keys = ON`
-/// - `PRAGMA busy_timeout`
 /// - `PRAGMA temp_store = MEMORY`
 /// - `PRAGMA cache_size`
 /// - `PRAGMA mmap_size`
@@ -43,13 +43,30 @@ pub(crate) fn apply_writer_pragmas_with_journal(
         ("WAL", "NORMAL")
     };
 
+    conn.execute_batch(&format!("PRAGMA busy_timeout = {busy_timeout};"))?;
+    let in_target_mode = || {
+        conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .map(|mode| mode.eq_ignore_ascii_case(journal_mode))
+    };
+    // Switching journal_mode needs a write lock SQLite does not busy-wait for, so skip it when
+    // already set. A concurrent opener mid-switch makes it fail fast with SQLITE_BUSY: wait for
+    // that opener's write lock (BEGIN IMMEDIATE honours busy_timeout), then accept its switch.
+    if !in_target_mode()? {
+        match conn.execute_batch(&format!("PRAGMA journal_mode = {journal_mode};")) {
+            Err(err) if err.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")?;
+                if !in_target_mode()? {
+                    return Err(err);
+                }
+            }
+            other => other?,
+        }
+    }
     conn.execute_batch(&format!(
         "
-        PRAGMA journal_mode = {journal_mode};
         PRAGMA journal_size_limit = {journal_limit};
         PRAGMA synchronous = {synchronous};
         PRAGMA foreign_keys = ON;
-        PRAGMA busy_timeout = {busy_timeout};
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = {cache_size};
         PRAGMA mmap_size = {mmap_size};

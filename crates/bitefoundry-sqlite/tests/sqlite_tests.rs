@@ -284,6 +284,55 @@ fn file_backed_pool_pragmas_concurrent_readers_and_raii_return() {
 }
 
 #[test]
+fn concurrent_opens_while_writing_never_return_sqlite_busy() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 20;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shared.db");
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let busy = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|tid| {
+            let (path, barrier, busy) = (path.clone(), Arc::clone(&barrier), Arc::clone(&busy));
+            thread::spawn(move || {
+                barrier.wait();
+                for round in 0..ROUNDS {
+                    let written = SqlitePool::open(&path).and_then(|pool| {
+                        pool.write_conn().execute_batch(&format!(
+                            "CREATE TABLE IF NOT EXISTS hits (tid INTEGER, round INTEGER);
+                             INSERT INTO hits VALUES ({tid}, {round});"
+                        ))?;
+                        Ok(())
+                    });
+                    match written {
+                        Err(err)
+                            if err
+                                .downcast_ref::<rusqlite::Error>()
+                                .and_then(rusqlite::Error::sqlite_error_code)
+                                == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                        {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                        }
+                        other => other.unwrap(),
+                    }
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    assert_eq!(busy.load(Ordering::SeqCst), 0, "SQLITE_BUSY failures");
+    let rows: i64 = SqlitePool::open(&path)
+        .unwrap()
+        .write_conn()
+        .query_row("SELECT COUNT(*) FROM hits", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, (THREADS * ROUNDS) as i64);
+}
+
+#[test]
 fn in_memory_pool_falls_back_to_shared_writer() {
     let pool = SqlitePool::open_in_memory().unwrap();
     assert!(pool.is_in_memory());
