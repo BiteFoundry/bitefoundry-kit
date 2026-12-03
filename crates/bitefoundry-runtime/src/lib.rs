@@ -68,10 +68,10 @@ pub mod sync;
 pub mod cli;
 
 pub use safe_text::{
-    compose_hangul_nfd, escape_like, is_openable_url, sanitize_terminal_inline,
+    compose_hangul_nfd, escape_like, is_http_url, is_openable_url, sanitize_terminal_inline,
     sanitize_terminal_text,
 };
 pub use util::{
     canonicalize_existing_ancestor, constant_time_eq, hex_encode, strip_verbatim_prefix,
-    write_atomic_config,
+    write_atomic_config, write_atomic_no_follow,
 };

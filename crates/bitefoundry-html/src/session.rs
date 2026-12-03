@@ -503,8 +503,12 @@ impl HtmlViewSession {
         match kind {
             ControlKind::Link { href } => {
                 let prevented = self.dispatch_js_click(node_id);
-                if !prevented && !href.is_empty() {
-                    if let Some(js_code) = href.strip_prefix("javascript:") {
+                if !prevented {
+                    if let Some((_, js_code)) = href
+                        .trim()
+                        .split_once(':')
+                        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("javascript"))
+                    {
                         #[cfg(feature = "js")]
                         if let Some(ref mut js) = self.js {
                             let _ = js.eval_script(js_code);
@@ -512,7 +516,7 @@ impl HtmlViewSession {
                         #[cfg(not(feature = "js"))]
                         let _ = js_code;
                     } else {
-                        effects.push(HtmlEffect::OpenUrl(href));
+                        push_open_url(&mut effects, &href);
                     }
                 }
             }
@@ -650,7 +654,7 @@ impl HtmlViewSession {
                 effects.push(HtmlEffect::Toast(msg));
             }
             for url in st.open_urls.drain(..) {
-                effects.push(HtmlEffect::OpenUrl(url));
+                push_open_url(&mut effects, &url);
             }
         }
         effects
@@ -672,6 +676,12 @@ impl HtmlViewSession {
     }
 }
 
+fn push_open_url(effects: &mut Vec<HtmlEffect>, url: &str) {
+    if bitefoundry_runtime::is_openable_url(url) {
+        effects.push(HtmlEffect::OpenUrl(url.trim().to_owned()));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +697,45 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn link_activation_and_queued_urls_use_the_same_allowlist() {
+        for (url, allowed) in [
+            ("https://example.com", true),
+            ("mailto:a@example.com", true),
+            ("file:///note", false),
+            (r"\\evil\share", false),
+            ("  JAVASCRIPT:void(0)  ", false),
+            ("data:text/plain,test", false),
+            ("vbscript:test", false),
+            ("ms-msdt:test", false),
+            ("mailto:missing-address", false),
+            ("https://example.com\t", false),
+        ] {
+            let mut session = HtmlViewSession::new(None, format!(r#"<a href="{url}">link</a>"#));
+            session.focus_next_control();
+            let expected = if allowed {
+                vec![HtmlEffect::OpenUrl(url.into())]
+            } else {
+                vec![]
+            };
+            assert_eq!(session.activate_focused(), expected, "href {url:?}");
+            session.shared.lock().unwrap().open_urls.push(url.into());
+            assert_eq!(session.drain_shared_effects(), expected, "queued {url:?}");
+        }
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn mixed_case_javascript_link_executes_in_the_session() {
+        let html = r#"<script>var note = 'MixedCase';</script><a href="  JaVaScRiPt:alert(note)  ">link</a>"#;
+        let mut session = HtmlViewSession::new(None, html.into());
+        session.focus_next_control();
+        assert_eq!(
+            session.activate_focused(),
+            vec![HtmlEffect::Toast("MixedCase".into())]
+        );
     }
 
     #[test]

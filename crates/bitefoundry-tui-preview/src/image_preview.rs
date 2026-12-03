@@ -214,6 +214,10 @@ pub struct ImagePreviewState {
     pub protocol: TerminalImageProtocol,
     /// Whether `prev_image()` / `next_image()` wrap around gallery ends (default `true`).
     pub wrap_gallery: bool,
+    /// Show the open shortcut in the footer (default `true`).
+    pub show_open_hint: bool,
+    /// Show the save shortcut in the footer (default `true`).
+    pub show_save_hint: bool,
     /// Whether the current image is currently loading/decoding.
     pub loading: bool,
     /// Optional load/decode error message displayed in the viewport.
@@ -243,6 +247,8 @@ impl ImagePreviewState {
             pan_y: 0,
             protocol: TerminalImageProtocol::Halfblock,
             wrap_gallery: true,
+            show_open_hint: true,
+            show_save_hint: true,
             loading: false,
             error: None,
             last_layout: ImagePreviewLayout::default(),

@@ -52,6 +52,31 @@ fn draw_html(
 }
 
 #[test]
+fn footer_shortcuts_can_be_hidden_independently() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let new_state = || HtmlPreviewState::new(None, String::new());
+    for (mut state, shortcuts) in [
+        (new_state(), " · o: Browser · y: Copy"),
+        (new_state().with_browser_hint(false), " · y: Copy"),
+        (new_state().with_copy_hint(false), " · o: Browser"),
+        (
+            new_state().with_browser_hint(false).with_copy_hint(false),
+            "",
+        ),
+    ] {
+        let (term, _, _) = draw_html(&mut state, Rect::new(0, 0, 140, 24), &ctx);
+        let expected = format!(
+            " Tab/⇧Tab: Focus · Enter/Click: Activate · m: Raw/Rich{shortcuts} · Esc/q: Close "
+        );
+        assert!(
+            buffer_text(term.backend().buffer()).contains(&expected),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
 fn html_theme_maps_semantic_dark_light_ansi16_and_no_color() {
     let dark = SemanticStyles::new(midnight_dark());
     let dark_html = HtmlTheme::from_semantic(&dark);

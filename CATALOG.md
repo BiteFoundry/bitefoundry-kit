@@ -24,6 +24,9 @@ Before creating a local module in an app, reuse these existing primitives:
 
 - **Self-updater** — `bitefoundry_runtime::updater` (`UpdaterConfig`, `check_or_apply_update`, `verify_sha256_sums`, atomic Windows/Unix binary replacement).
 - **Atomic config & credential persistence** — `bitefoundry_runtime::write_atomic_config` for non-secret `config.toml` (preserves valid dotfiles symlinks, rejects broken/directory links) and `bitefoundry_auth::write_atomic_0600` for credentials (refuses symlinks, enforces `0600` on Unix).
+- **URL validation** — `bitefoundry_runtime::is_http_url` checks HTTP(S) URLs. `is_openable_url` also accepts addressed `mailto:` links for OS opening.
+- **Atomic file replacement** — `bitefoundry_runtime::write_atomic_no_follow` syncs and replaces a file while rejecting existing symlinks in the path. Use it in directories you control.
+- **Preview footer shortcuts** — `ImagePreviewState` exposes `show_open_hint` and `show_save_hint`. `HtmlPreviewState` exposes `show_browser_hint` and `show_copy_hint`. All default to `true` and have corresponding `with_*_hint(bool)` builders.
 - **Destructive confirmation modal** — `bitefoundry_tui_chrome::confirm` (`ConfirmSpec`, `ConfirmFriction::DestructiveUppercaseY` requiring `Shift+Y`, `render_confirm_modal`).
 - **Toast queue & background task tracker** — `bitefoundry_tui_chrome::toast` (`ToastQueue`, `Toast`, `ToastLevel`, `TaskBoard`, `STALE_TASK_AFTER`).
 - **Theme engine & live-preview picker** — `bitefoundry_theme::picker` (`ThemePickerState`, `draw_theme_picker`), `SemanticStyles`, and `BrandAccent`.

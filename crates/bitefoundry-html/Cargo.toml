@@ -16,6 +16,7 @@ graphics = ["dep:resvg", "dep:base64"]
 anyhow = "1"
 axum = { version = "0.8", optional = true }
 base64 = { version = "0.22", optional = true }
+bitefoundry-runtime = { workspace = true, default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rand = { version = "0.8", optional = true }
 ratatui-core = "0.1"

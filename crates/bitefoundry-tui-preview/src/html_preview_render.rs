@@ -4,28 +4,87 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use bitefoundry_html::HtmlTheme;
 use bitefoundry_media::{
     color_to_rgb, decode_and_render_for_protocol, rewrite_kitty_image_id, ActivePixelGraphic,
     FitBox, TerminalGraphicsCaps, TerminalImageProtocol, DEFAULT_PREVIEW_BG_RGB,
 };
-use bitefoundry_theme::SemanticStyles;
+use bitefoundry_theme::{SemanticStyles, ThemeTokens};
 use bitefoundry_tui_chrome::truncate_width;
 use bitefoundry_tui_mouse::{render_scrollbar, ScrollbarGeom, ScrollbarStyle};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use crate::html_preview::{
-    html_theme_from_semantic, CachedHtmlGraphic, HtmlPreviewLayout, HtmlPreviewMode,
-    HtmlPreviewState,
+    CachedHtmlGraphic, HtmlPreviewLayout, HtmlPreviewMode, HtmlPreviewState,
 };
 use crate::pixel::{
     mask_pixel_cells, rect_contains, render_modal_frame, render_pill, PixelLayerPlacement,
     PreviewStyles,
 };
+
+/// Maps [`ThemeTokens`] onto a [`bitefoundry_html::HtmlTheme`] render palette.
+#[must_use]
+pub fn html_theme_from_tokens(tokens: &ThemeTokens) -> HtmlTheme {
+    if tokens.no_color {
+        return HtmlTheme::no_color();
+    }
+    let focus_fg = if tokens.ansi16_only {
+        Color::Black
+    } else if tokens.bg_elevated != Color::Reset {
+        tokens.bg_elevated
+    } else if tokens.is_light() {
+        Color::White
+    } else {
+        Color::Black
+    };
+    HtmlTheme {
+        text: tokens.fg_primary,
+        muted: tokens.fg_muted,
+        heading: tokens.accent_soft,
+        accent: tokens.accent,
+        link: tokens.accent,
+        code_fg: tokens.code_fg,
+        code_bg: tokens.bg_code,
+        quote_border: tokens.fg_subtle,
+        border: tokens.border,
+        control_fg: tokens.fg_primary,
+        control_bg: tokens.bg_selected,
+        focus_fg,
+        focus_bg: tokens.accent,
+        raw_tag: tokens.accent_soft,
+        raw_attr: tokens.code_fg,
+    }
+}
+
+/// Maps [`SemanticStyles`] onto a [`bitefoundry_html::HtmlTheme`] render palette.
+#[must_use]
+pub fn html_theme_from_semantic(semantic: &SemanticStyles) -> HtmlTheme {
+    html_theme_from_tokens(semantic.tokens())
+}
+
+/// Extension trait enabling `HtmlTheme::from_semantic(&semantic)` and `HtmlTheme::from_tokens(&tokens)`.
+pub trait HtmlThemeExt {
+    /// Builds an [`HtmlTheme`] from a [`SemanticStyles`] palette.
+    fn from_semantic(semantic: &SemanticStyles) -> HtmlTheme;
+    /// Builds an [`HtmlTheme`] from a [`ThemeTokens`] palette.
+    fn from_tokens(tokens: &ThemeTokens) -> HtmlTheme;
+}
+
+impl HtmlThemeExt for HtmlTheme {
+    fn from_semantic(semantic: &SemanticStyles) -> HtmlTheme {
+        html_theme_from_semantic(semantic)
+    }
+
+    fn from_tokens(tokens: &ThemeTokens) -> HtmlTheme {
+        html_theme_from_tokens(tokens)
+    }
+}
 
 /// Borrowed rendering environment for [`render_html_preview_modal`].
 #[derive(Debug, Clone, Copy)]
@@ -420,12 +479,24 @@ pub fn render_html_preview_modal(
         1,
     );
     let footer = if state.is_editing_input() {
-        " Editing input · Type text · Backspace: Delete · Enter/Esc: Finish · Tab: Next "
+        " Editing input · Type text · Backspace: Delete · Enter/Esc: Finish · Tab: Next ".to_owned()
     } else {
-        " Tab/⇧Tab: Focus · Enter/Click: Activate · m: Raw/Rich · o: Browser · y: Copy · Esc/q: Close "
+        let browser = if state.show_browser_hint {
+            " · o: Browser"
+        } else {
+            ""
+        };
+        let copy = if state.show_copy_hint {
+            " · y: Copy"
+        } else {
+            ""
+        };
+        format!(
+            " Tab/⇧Tab: Focus · Enter/Click: Activate · m: Raw/Rich{browser}{copy} · Esc/q: Close "
+        )
     };
     Paragraph::new(Span::styled(
-        truncate_width(footer, usize::from(footer_area.width)),
+        truncate_width(&footer, usize::from(footer_area.width)),
         styles.muted,
     ))
     .render(footer_area, buf);

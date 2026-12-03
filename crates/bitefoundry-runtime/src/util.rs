@@ -148,6 +148,61 @@ pub fn write_atomic_config(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes a sibling temporary file, syncs it, and atomically replaces a regular file.
+/// Refuses existing symlinks in the supplied path, including Windows reparse points.
+/// Callers must control the parent directories throughout the write.
+pub fn write_atomic_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
+    let ancestors: Vec<_> = path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for component in ancestors.into_iter().rev() {
+        let meta = match fs::symlink_metadata(component) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if component == path {
+                    break;
+                }
+                match fs::create_dir(component) {
+                    Ok(()) => continue,
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        fs::symlink_metadata(component)?
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(windows)]
+        let is_link = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        };
+        #[cfg(not(windows))]
+        let is_link = meta.file_type().is_symlink();
+        if is_link || (component == path && !meta.is_file()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing linked or non-regular destination: {}",
+                    component.display()
+                ),
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +274,40 @@ mod tests {
                 Err(err) => panic!("unexpected symlink_dir error: {err}"),
             }
         }
+    }
+
+    #[test]
+    fn no_follow_creates_and_replaces_files_and_rejects_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let file = root.join("new").join("note");
+        write_atomic_no_follow(&file, b"one").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+        write_atomic_no_follow(&file, b"two").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"two");
+        assert!(write_atomic_no_follow(&root, b"no").is_err());
+    }
+
+    #[test]
+    fn no_follow_rejects_linked_leaf_and_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let file = root.join("original");
+        fs::write(&file, b"original").unwrap();
+        let link = root.join("link");
+        if !try_symlink_file(&file, &link) {
+            return;
+        }
+        assert!(write_atomic_no_follow(&link, b"no").is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+        fs::remove_file(&file).unwrap();
+        assert!(write_atomic_no_follow(&link, b"no").is_err());
+        assert!(!file.exists());
+
+        let dir_link = root.join("linked_dir");
+        assert!(try_symlink_dir(&root, &dir_link));
+        assert!(write_atomic_no_follow(&dir_link.join("new").join("note"), b"no").is_err());
+        assert!(!root.join("new").exists());
     }
 
     #[test]
