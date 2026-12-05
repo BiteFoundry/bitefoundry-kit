@@ -43,6 +43,23 @@ pub fn shared_fontdb() -> Arc<fontdb::Database> {
     }))
 }
 
+static EMPTY_FONTDB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+
+/// `true` when `bytes` may draw text: gzip or non-UTF-8 input, a `<text` / `:text` element,
+/// or a nested `data:image/svg` document. Other SVGs render without scanning system fonts.
+fn svg_needs_fonts(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1F, 0x8B]) || std::str::from_utf8(bytes).is_err() {
+        return true;
+    }
+    [&b"<text"[..], b":text", b"data:image/svg"]
+        .iter()
+        .any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        })
+}
+
 /// Ensures an HTML5 inline `<svg ...>` has an XML SVG namespace (`xmlns`) so `usvg` parses it cleanly.
 fn ensure_svg_xmlns(svg_bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     // Gzip-compressed `.svgz` starts with 0x1F 0x8B; pass straight through to `usvg`.
@@ -101,8 +118,13 @@ pub fn rasterize_svg_to_png(
     }
     let normalized = ensure_svg_xmlns(svg_bytes);
 
+    let fontdb = if svg_needs_fonts(svg_bytes) {
+        shared_fontdb()
+    } else {
+        Arc::clone(EMPTY_FONTDB.get_or_init(|| Arc::new(fontdb::Database::new())))
+    };
     let opts = usvg::Options {
-        fontdb: shared_fontdb(),
+        fontdb,
         font_family: "sans-serif".to_string(),
         ..usvg::Options::default()
     };
@@ -379,5 +401,46 @@ mod tests {
         // Spoofed HTML disguised as PNG must be rejected
         let spoofed = "data:image/png;base64,PGh0bWw+PGJvZHk+SGk8L2JvZHk+PC9odG1sPg==";
         assert!(decode_data_image_uri(spoofed).is_err());
+    }
+
+    #[test]
+    fn svg_needs_fonts_only_for_text_gzip_nested_svg_or_non_utf8() {
+        assert!(!svg_needs_fonts(
+            br#"<svg width="10" height="10"><rect width="10" height="10"/><circle r="2"/></svg>"#
+        ));
+        for svg in [
+            &br#"<svg><text x="1" y="9">Hi</text></svg>"#[..],
+            br#"<svg><TEXT x="1" y="9">Hi</TEXT></svg>"#,
+            br#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:text>Hi</svg:text></svg:svg>"#,
+            br#"<svg><image href="data:image/svg+xml;base64,PHN2Zz48dGV4dD5IaTwvdGV4dD48L3N2Zz4="/></svg>"#,
+            &[0x1F, 0x8B, 0x08, 0x00],
+            b"<svg>\xFF</svg>",
+        ] {
+            assert!(svg_needs_fonts(svg), "{}", String::from_utf8_lossy(svg));
+        }
+    }
+
+    #[test]
+    fn shapes_only_svg_renders_same_pixels_with_empty_fontdb() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#e11d48"/><circle cx="16" cy="16" r="10" fill="blue"/><path d="M40 4 L60 28 L40 28 Z" stroke="#00ff00" stroke-width="2"/></svg>"##;
+        assert!(!svg_needs_fonts(svg));
+        let render = |fontdb| {
+            let opts = usvg::Options {
+                fontdb,
+                font_family: "sans-serif".to_string(),
+                ..usvg::Options::default()
+            };
+            let tree = usvg::Tree::from_data(svg, &opts).unwrap();
+            let mut pixmap = Pixmap::new(64, 32).unwrap();
+            resvg::render(&tree, Transform::default(), &mut pixmap.as_mut());
+            pixmap
+        };
+        let full = render(shared_fontdb());
+        assert_eq!(
+            render(Arc::new(fontdb::Database::new())).data(),
+            full.data()
+        );
+        let png = rasterize_svg_to_png(svg, 64, 32, None).unwrap().png_bytes;
+        assert_eq!(&png[..], &full.encode_png().unwrap()[..]);
     }
 }

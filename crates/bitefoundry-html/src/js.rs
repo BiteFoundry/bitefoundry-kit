@@ -1174,6 +1174,9 @@ impl JsSession {
                             return false;
                         };
                         let (w, h) = canvas_attrs_dims(&s.doc, nid);
+                        if !s.canvases.contains_key(&nid) && !canvas_bytes_fit(&s, nid, w, h) {
+                            return false;
+                        }
                         s.canvases
                             .entry(nid)
                             .or_insert_with(|| crate::canvas::CanvasSurface::new(w, h));
@@ -1196,9 +1199,13 @@ impl JsSession {
                             return;
                         }
                         let nid = DomNodeId(id as usize);
+                        let (w, h) = (w.max(1) as u32, h.max(1) as u32);
                         if let Ok(mut s) = st.lock() {
+                            if !canvas_bytes_fit(&s, nid, w, h) {
+                                return;
+                            }
                             if let Some(surface) = s.canvases.get_mut(&nid) {
-                                surface.resize(w.max(1) as u32, h.max(1) as u32);
+                                surface.resize(w, h);
                                 s.dirty = true;
                             }
                         }
@@ -1674,6 +1681,29 @@ impl JsSession {
     }
 }
 
+/// Upper bound on the summed RGBA backing bytes of every `<canvas>` in one document.
+#[cfg(feature = "graphics")]
+const MAX_TOTAL_CANVAS_BYTES: usize = 32 * 1024 * 1024;
+
+/// `true` when giving canvas `id` a `w`×`h` backing store (clamped like [`CanvasSurface::new`])
+/// keeps every canvas together within [`MAX_TOTAL_CANVAS_BYTES`].
+///
+/// [`CanvasSurface::new`]: crate::canvas::CanvasSurface::new
+#[cfg(feature = "graphics")]
+fn canvas_bytes_fit(s: &crate::session::DomSharedState, id: DomNodeId, w: u32, h: u32) -> bool {
+    let bytes = |w: u32, h: u32| {
+        let clamp = |v: u32| v.clamp(1, crate::graphics::MAX_RASTER_DIM_PX) as usize;
+        clamp(w) * clamp(h) * 4
+    };
+    let others: usize = s
+        .canvases
+        .iter()
+        .filter(|(other, _)| **other != id)
+        .map(|(_, c)| bytes(c.width(), c.height()))
+        .sum();
+    others + bytes(w, h) <= MAX_TOTAL_CANVAS_BYTES
+}
+
 #[cfg(feature = "graphics")]
 fn canvas_attrs_dims(doc: &crate::dom::DomDocument, id: DomNodeId) -> (u32, u32) {
     let w = doc
@@ -1803,6 +1833,39 @@ mod tests {
 
         let effects = session.click_at(btn.line, btn.col_start);
         assert!(effects.contains(&HtmlEffect::Toast("Hello".to_string())));
+    }
+
+    #[cfg(feature = "graphics")]
+    #[test]
+    fn canvas_backing_stores_share_a_32_mib_budget() {
+        let big = r#"<canvas id="a" width="2048" height="2048"></canvas>
+            <canvas id="b" width="2048" height="2048"></canvas>
+            <canvas id="c" width="2048" height="2048"></canvas><div id="out"></div>
+            <script>
+              var got = ['a', 'b', 'c'].map(function(id) {
+                return document.getElementById(id).getContext('2d') !== null;
+              });
+              document.getElementById('out').textContent = 'ctx=' + got.join(',');
+            </script>"#;
+        let mut session = HtmlViewSession::new(None, big.into());
+        let text = rendered_text(session.render(80, &HtmlTheme::dark(), false));
+        assert!(text.contains("ctx=true,true,false"), "{text}");
+
+        let canvases: String = (0..20)
+            .map(|i| format!(r#"<canvas id="s{i}" width="64" height="64"></canvas>"#))
+            .collect();
+        let small = format!(
+            r#"{canvases}<div id="out"></div><script>
+              var ok = 0;
+              for (var i = 0; i < 20; i++) {{
+                if (document.getElementById('s' + i).getContext('2d')) ok++;
+              }}
+              document.getElementById('out').textContent = 'ok=' + ok;
+            </script>"#
+        );
+        let mut session = HtmlViewSession::new(None, small);
+        let text = rendered_text(session.render(80, &HtmlTheme::dark(), false));
+        assert!(text.contains("ok=20"), "{text}");
     }
 
     #[test]

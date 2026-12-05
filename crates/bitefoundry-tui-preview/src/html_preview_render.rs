@@ -446,25 +446,29 @@ pub fn render_html_preview_modal(
                 .flatten();
             let payload = if let Some(idx) = memo_idx {
                 let entry = prev_cropped.swap_remove(idx);
-                let payload = entry.2.clone();
+                let payload = Arc::clone(&entry.2);
                 state.cropped_payloads.push(entry);
                 payload
             } else {
-                let Some((raw_payload, _, _)) =
+                let Some((raw, _, _)) =
                     rendered_img.viewport_pixel_payload(0, crop_y, content_w, vis_rows)
                 else {
                     continue;
                 };
-                let payload = if rendered_img.protocol == TerminalImageProtocol::Kitty {
-                    rewrite_kitty_image_id(Cow::Owned(raw_payload), kitty_slot_index).into_owned()
+                let rewritten = if rendered_img.protocol == TerminalImageProtocol::Kitty {
+                    match rewrite_kitty_image_id(Cow::Borrowed(&raw), kitty_slot_index) {
+                        Cow::Owned(rewritten) => Some(Arc::from(rewritten)),
+                        Cow::Borrowed(_) => None,
+                    }
                 } else {
-                    raw_payload
+                    None
                 };
+                let payload = rewritten.unwrap_or(raw);
                 if is_crop {
                     state.cropped_payloads.push((
                         pixel_key.clone(),
                         kitty_slot_index,
-                        payload.clone(),
+                        Arc::clone(&payload),
                     ));
                 }
                 payload
