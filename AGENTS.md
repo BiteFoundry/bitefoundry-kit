@@ -15,6 +15,10 @@ cargo check --workspace --locked --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace --all-targets -j 2
 cargo test --workspace --doc
+cargo check --workspace --locked --all-features --all-targets
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo nextest run --workspace --all-features --all-targets -j 2
+cargo test --workspace --all-features --doc
 node scripts/sync-catalog.mjs --check
 cargo deny check
 ```
