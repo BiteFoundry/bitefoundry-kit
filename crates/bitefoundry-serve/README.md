@@ -2,7 +2,7 @@
 
 Hardened loopback-first Axum (`0.8`) HTTP server security middleware shared across BiteFoundry applications.
 
-Enforces `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` with **zero `bitefoundry-*` dependencies** so downstream apps never hit git-revision diamond conflicts.
+Enforces `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` with **zero `bitefoundry-*` dependencies in the default build** (the opt-in `mcp` feature depends on `bitefoundry-mcp`) so downstream apps never hit git-revision diamond conflicts.
 
 ## Security Model
 
@@ -23,6 +23,7 @@ Enforces `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwr
 | [`auth`](src/auth.rs) | `AuthConfig`, `auth_middleware`, `constant_time_eq` | Constant-time Bearer & optional `x-api-key` authentication middleware |
 | [`error`](src/error.rs) | `ApiError`, `ErrorEnvelope`, `ErrorBody`, `require_json_content_type`, `require_json_content_type_for_body` | Structured JSON error responses and JSON `Content-Type` validation |
 | [`server`](src/server.rs) | `HardenedServeConfig`, `harden_router`, `BoundServer`, `ServeError`, `bind_and_serve`, `shutdown_signal` | Deterministic middleware layering, TCP binding, and graceful shutdown |
+| [`mcp`](src/mcp.rs) (feature `mcp`) | `mcp_router`, `default_http_mcp_config` | Stateless Streamable HTTP `POST /mcp` transport for `bitefoundry-mcp` handlers: MCP `2025-03-26` (incl. batches) and `2025-06-18`, `MCP-Protocol-Version` / `Accept` / `Content-Type` checks, body cap, read-only by default |
 
 ## License
 

@@ -1,5 +1,8 @@
 //! Hardened loopback-first Axum (`0.8`) HTTP server security middleware for BiteFoundry apps.
 //!
+//! The opt-in `mcp` feature adds [`mcp_router`], a stateless Streamable HTTP `POST /mcp`
+//! transport for `bitefoundry-mcp` handlers.
+//!
 //! # Example
 //!
 //! ```rust
@@ -34,6 +37,8 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod guard;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod server;
 
 pub use auth::{auth_middleware, constant_time_eq, AuthConfig};
@@ -49,6 +54,8 @@ pub use guard::{
     cors_layer, is_loopback_host_header, normalize_origin, origin_allowed,
     request_guard_middleware, RequestGuardConfig,
 };
+#[cfg(feature = "mcp")]
+pub use mcp::{default_http_mcp_config, mcp_router};
 pub use server::{
     bind_and_serve, harden_router, shutdown_signal, BoundServer, HardenedServeConfig, ServeError,
 };

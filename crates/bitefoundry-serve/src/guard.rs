@@ -234,6 +234,9 @@ pub async fn request_guard_middleware(
 
 /// Builds an exact-origin [`CorsLayer`] that never emits wildcard `*` headers.
 ///
+/// Allowed origins may send `Accept`, `MCP-Protocol-Version` and `Mcp-Session-Id` (for
+/// Streamable HTTP MCP clients) and read the `MCP-Protocol-Version` response header.
+///
 /// When `allowed_origins` is empty (or contains no valid origins), returns a bare
 /// [`CorsLayer::new()`] that emits no `Access-Control-Allow-*` headers at all.
 pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
@@ -259,8 +262,12 @@ pub fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
             .allow_headers([
                 header::CONTENT_TYPE,
                 header::AUTHORIZATION,
+                header::ACCEPT,
                 HeaderName::from_static("x-api-key"),
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderName::from_static("mcp-session-id"),
             ])
+            .expose_headers([HeaderName::from_static("mcp-protocol-version")])
     }
 }
 
