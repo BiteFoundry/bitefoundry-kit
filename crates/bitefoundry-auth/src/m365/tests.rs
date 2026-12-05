@@ -124,6 +124,42 @@ async fn client_credentials_login_stores_tokens() {
 }
 
 #[test]
+fn with_store_fails_on_malformed_required_extra_ca() {
+    let mut spec = test_spec();
+    spec.extra_ca_env = "TEST_M365_MALFORMED_EXTRA_CA_PEM".into();
+    std::env::set_var(
+        &spec.extra_ca_env,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    );
+    let store = Arc::new(MemoryTokenStore::<M365Tokens>::new());
+    let err = M365AuthManager::with_store(spec, store)
+        .err()
+        .expect("malformed required extra CA must fail construction");
+    assert!(
+        err.to_string().contains("TEST_M365_MALFORMED_EXTRA_CA_PEM"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn reading_cached_valid_token_does_not_build_http_client() {
+    let valid = M365Tokens {
+        access_token: "cached-access".into(),
+        refresh_token: Some("rt-1".into()),
+        expires_at_unix: chrono::Utc::now().timestamp() + 3600,
+        scope: Some("User.Read".into()),
+        tenant_id: "tenant-abc".into(),
+        client_id: "client-123".into(),
+        account_hint: None,
+    };
+    let store = Arc::new(MemoryTokenStore::with_value(valid));
+    let mgr = M365AuthManager::with_store(test_spec(), store).unwrap();
+
+    assert_eq!(mgr.valid_access_token().await.unwrap(), "cached-access");
+    assert!(mgr.http.get().is_none());
+}
+
+#[test]
 fn m365_tokens_is_expired_within_and_redacts_debug() {
     let now = chrono::Utc::now().timestamp();
     let tok = M365Tokens {

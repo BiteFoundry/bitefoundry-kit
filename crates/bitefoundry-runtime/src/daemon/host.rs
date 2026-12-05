@@ -6,7 +6,7 @@ use std::{
     marker::PhantomData,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -55,6 +55,9 @@ pub struct DaemonHostConfig {
     pub max_frame_bytes: usize,
     /// Whether [`DaemonHost::serve`] installs `Ctrl+C` / `SIGTERM` shutdown listeners (default `true`).
     pub enable_signals: bool,
+    /// Exits [`DaemonHost::serve`] after this long with no attached clients and no new
+    /// connections (default `None`: never).
+    pub idle_shutdown_after: Option<Duration>,
 }
 
 impl DaemonHostConfig {
@@ -73,6 +76,7 @@ impl DaemonHostConfig {
             broadcast_capacity: DEFAULT_BROADCAST_CAPACITY,
             max_frame_bytes: DEFAULT_MAX_IPC_FRAME_BYTES,
             enable_signals: true,
+            idle_shutdown_after: None,
         }
     }
 
@@ -103,6 +107,12 @@ impl DaemonHostConfig {
     /// Enables or disables `Ctrl+C` / `SIGTERM` handling (set to `false` in unit/integration tests).
     pub fn with_signals(mut self, enable_signals: bool) -> Self {
         self.enable_signals = enable_signals;
+        self
+    }
+
+    /// Sets the idle period after which the daemon exits (e.g. [`super::auto_spawn_idle_shutdown`]).
+    pub fn with_idle_shutdown_after(mut self, after: Option<Duration>) -> Self {
+        self.idle_shutdown_after = after;
         self
     }
 }
@@ -238,6 +248,9 @@ pub(super) struct SharedHostState {
     pub(super) attached_clients: Arc<AtomicUsize>,
     pub(super) next_client_id: AtomicU64,
     sync_status: Mutex<SyncStatusSnapshot>,
+    /// Milliseconds since `started_instant` at the last accepted connection or detach.
+    last_activity_ms: AtomicU64,
+    pub(super) idle_exit_disabled: AtomicBool,
 }
 
 impl SharedHostState {
@@ -254,7 +267,23 @@ impl SharedHostState {
             attached_clients: Arc::new(AtomicUsize::new(0)),
             next_client_id: AtomicU64::new(1),
             sync_status: Mutex::new(SyncStatusSnapshot::default()),
+            last_activity_ms: AtomicU64::new(0),
+            idle_exit_disabled: AtomicBool::new(false),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started_instant.elapsed().as_millis() as u64
+    }
+
+    pub(super) fn touch(&self) {
+        self.last_activity_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
+    }
+
+    pub(super) fn idle_for(&self) -> Duration {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        Duration::from_millis(self.elapsed_ms().saturating_sub(last))
     }
 
     pub(super) fn snapshot_status(&self) -> DaemonStatus {
@@ -385,6 +414,7 @@ where
     shutdown_rx: watch::Receiver<bool>,
     max_frame_bytes: usize,
     enable_signals: bool,
+    idle_shutdown_after: Option<Duration>,
     _runtime_guard: OwnedRuntimeGuard,
     _types: PhantomData<fn(Cmd, Focus)>,
 }
@@ -461,6 +491,7 @@ where
             shutdown_rx,
             max_frame_bytes: config.max_frame_bytes.max(64),
             enable_signals: config.enable_signals,
+            idle_shutdown_after: config.idle_shutdown_after,
             _runtime_guard: runtime_guard,
             _types: PhantomData,
         })))
@@ -546,10 +577,12 @@ where
             None
         };
 
+        let idle_after = self.idle_shutdown_after;
         loop {
             if *self.shutdown_rx.borrow() {
                 break;
             }
+            let idle_wait = idle_after.map(|t| t.saturating_sub(self.shared.idle_for()).max(t / 4));
             tokio::select! {
                 _ = self.shutdown_rx.changed() => {
                     if *self.shutdown_rx.borrow() {
@@ -566,9 +599,19 @@ where
                     let _ = self.shutdown_tx.send(true);
                     break;
                 }
+                _ = tokio::time::sleep(idle_wait.unwrap_or_default()), if idle_wait.is_some() => {
+                    if self.shared.attached_clients.load(Ordering::SeqCst) == 0
+                        && !self.shared.idle_exit_disabled.load(Ordering::SeqCst)
+                        && idle_after.is_some_and(|t| self.shared.idle_for() >= t)
+                    {
+                        let _ = self.shutdown_tx.send(true);
+                        break;
+                    }
+                }
                 accept_res = self.listener.accept() => {
                     match accept_res {
                         Ok(stream) => {
+                            self.shared.touch();
                             let ctx = ConnectionContext {
                                 shared: Arc::clone(&self.shared),
                                 backend: Arc::clone(&self.backend),

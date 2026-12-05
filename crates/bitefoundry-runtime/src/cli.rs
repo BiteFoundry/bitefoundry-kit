@@ -9,8 +9,7 @@ use serde_json::{json, Value};
 
 /// Standard BiteFoundry long-running subcommands that require a multi-threaded Tokio runtime.
 /// Two-word entries like `"daemon run"` match consecutive positional tokens.
-pub const DEFAULT_MULTI_THREAD_CMDS: &[&str] =
-    &["tui", "serve", "api", "mcp", "mcp-server", "daemon run"];
+pub const DEFAULT_MULTI_THREAD_CMDS: &[&str] = &["tui", "serve", "api", "daemon run"];
 
 /// Determines whether `args` (typically `std::env::args_os()`) requires a multi-threaded Tokio
 /// runtime rather than a lightweight `current_thread` runtime.
@@ -319,7 +318,7 @@ mod tests {
             TEST_FLAGS,
             DEFAULT_MULTI_THREAD_CMDS
         ));
-        assert!(needs_multi_thread_runtime(
+        assert!(!needs_multi_thread_runtime(
             ["obsidian", "--vault=work", "mcp"],
             TEST_FLAGS,
             DEFAULT_MULTI_THREAD_CMDS

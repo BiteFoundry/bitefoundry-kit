@@ -289,6 +289,11 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
     config: &McpServerConfig,
     handler: &H,
 ) -> crate::protocol::JsonRpcResponse {
+    let mut params = match params {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    let arguments = params.remove("arguments");
     let Some(name) = params
         .get("name")
         .and_then(Value::as_str)
@@ -301,9 +306,9 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
         );
     };
 
-    let arguments = match params.get("arguments") {
+    let arguments = match arguments {
         None | Some(Value::Null) => json!({}),
-        Some(v) if v.is_object() => v.clone(),
+        Some(v @ Value::Object(_)) => v,
         Some(_) => {
             return error_response(
                 id,

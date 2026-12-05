@@ -16,7 +16,7 @@ use bitefoundry_runtime::daemon::{
     AuthenticatedRequest, ChannelDaemonBackend, DaemonBackend, DaemonBindOutcome, DaemonHost,
     DaemonHostConfig, DaemonPaths, DaemonRequest, DaemonResponse, DaemonRuntimeInfo,
     DaemonStartConfig, DaemonStatus, IpcTransportConfig, ScopeMatchPolicy, SyncStatusSnapshot,
-    TuiConnectOptions, DEFAULT_IPC_CONNECT_TIMEOUT,
+    TuiConnectOptions, AUTO_SPAWN_ENV, DEFAULT_IPC_CONNECT_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -694,5 +694,106 @@ async fn scope_mismatch_stop_and_ensure_daemon_started_reuse_and_early_exit() {
     assert!(
         err.to_string().contains("Not logged in (code=Some(7))"),
         "unexpected error: {err}"
+    );
+}
+
+const IDLE_AFTER: Duration = Duration::from_millis(80);
+
+async fn spawn_idle_host(
+    prefix: &str,
+    idle_after: Option<Duration>,
+) -> (
+    tempfile::TempDir,
+    DaemonPaths,
+    IpcTransportConfig,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = DaemonPaths::prefixed(tmp.path(), prefix);
+    let transport = test_transport(true);
+    let host_cfg = DaemonHostConfig::new(paths.clone(), transport.clone(), "0.9.0")
+        .with_idle_shutdown_after(idle_after)
+        .with_signals(false);
+    let host = DaemonHost::<TestCmd, TestFocus, TestEvent, _>::bind(
+        host_cfg,
+        Arc::new(RecordingBackend::default()),
+    )
+    .await
+    .unwrap();
+    let server_task = tokio::spawn(host.serve());
+    (tmp, paths, transport, server_task)
+}
+
+#[tokio::test]
+async fn idle_daemon_without_clients_exits_and_removes_state_file() {
+    let (_tmp, paths, _transport, server_task) =
+        spawn_idle_host("idle-exit", Some(IDLE_AFTER)).await;
+    assert!(paths.state_file.exists());
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("idle daemon should exit within 2 s")
+        .unwrap()
+        .unwrap();
+    assert!(!paths.state_file.exists());
+}
+
+#[tokio::test]
+async fn idle_daemon_stays_alive_while_subscriber_attached_then_exits() {
+    let (_tmp, paths, transport, server_task) = spawn_idle_host("idle-sub", Some(IDLE_AFTER)).await;
+    let client = try_connect_tui_at::<TestCmd, TestFocus, TestEvent>(
+        &paths,
+        &transport,
+        &TuiConnectOptions::new(),
+    )
+    .await
+    .expect("subscriber should attach");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!server_task.is_finished());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(2), server_task)
+        .await
+        .expect("daemon should exit after the last subscriber detaches")
+        .unwrap()
+        .unwrap();
+    assert!(!paths.state_file.exists());
+}
+
+#[tokio::test]
+async fn daemon_without_idle_timeout_keeps_running() {
+    let (_tmp, paths, transport, server_task) = spawn_idle_host("idle-none", None).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!server_task.is_finished());
+    assert!(stop_daemon_at(&paths, &transport).await.unwrap());
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn disable_idle_shutdown_keeps_idle_daemon_running() {
+    let (_tmp, paths, transport, server_task) = spawn_idle_host("idle-off", Some(IDLE_AFTER)).await;
+    let reply = ipc_roundtrip::<(), (), ()>(
+        &paths,
+        &transport,
+        DaemonRequest::DisableIdleShutdown,
+        DEFAULT_IPC_CONNECT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reply, Some(DaemonResponse::Ack { ok: true, .. })));
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!server_task.is_finished());
+    assert!(stop_daemon_at(&paths, &transport).await.unwrap());
+    server_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn auto_spawned_start_config_sets_env_marker() {
+    assert!(DaemonStartConfig::new().env.is_empty());
+    assert_eq!(
+        DaemonStartConfig::new().auto_spawned().env,
+        vec![(AUTO_SPAWN_ENV.to_string(), "1".to_string())]
     );
 }

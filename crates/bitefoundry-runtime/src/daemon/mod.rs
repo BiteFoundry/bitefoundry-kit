@@ -59,10 +59,11 @@ pub use ipc::{
     DEFAULT_IPC_CONNECT_TIMEOUT, DEFAULT_TUI_CONNECT_TIMEOUT,
 };
 pub use lifecycle::{
-    ensure_daemon_started_at, ensure_daemon_started_with_exit_handler, is_daemon_alive_fast_at,
-    nudge_daemon_at, ping_daemon_at, query_daemon_status_at, query_daemon_status_with_timeout,
-    stop_daemon_at, stop_daemon_if_incompatible_scope_at, stop_daemon_with_timeout,
-    DaemonStartConfig, DEFAULT_MAX_STARTUP_POLL_INTERVAL,
+    auto_spawn_idle_shutdown, ensure_daemon_started_at, ensure_daemon_started_with_exit_handler,
+    is_daemon_alive_fast_at, nudge_daemon_at, ping_daemon_at, query_daemon_status_at,
+    query_daemon_status_with_timeout, stop_daemon_at, stop_daemon_if_incompatible_scope_at,
+    stop_daemon_with_timeout, DaemonStartConfig, AUTO_SPAWN_ENV, AUTO_SPAWN_IDLE_SHUTDOWN,
+    DEFAULT_MAX_STARTUP_POLL_INTERVAL,
 };
 pub use process::{
     configure_detached_command, spawn_detached, spawn_detached_self, wait_for_file_removal,

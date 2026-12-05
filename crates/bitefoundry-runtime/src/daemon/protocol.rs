@@ -159,6 +159,9 @@ pub enum DaemonRequest<Cmd, Focus = ()> {
         #[serde(default = "none_default", skip_serializing_if = "Option::is_none")]
         focus: Option<Focus>,
     },
+    /// Keeps the daemon running until an explicit shutdown by disabling its idle exit; daemon
+    /// replies with [`DaemonResponse::Ack`].
+    DisableIdleShutdown,
 }
 
 /// Daemon-to-client response and streaming event frame.

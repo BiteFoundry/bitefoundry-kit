@@ -21,8 +21,8 @@ daemon = [
     "tokio/signal",
     "tokio/sync",
 ]
-tls = ["dep:anyhow", "dep:reqwest", "reqwest/rustls-tls-native-roots", "dep:rustls", "dep:serde"]
-tls-ws = ["tls", "dep:rustls-native-certs", "dep:webpki-roots"]
+tls = ["dep:anyhow", "dep:reqwest", "reqwest/rustls-tls-native-roots", "dep:rustls", "dep:rustls-native-certs", "dep:serde"]
+tls-ws = ["tls", "dep:webpki-roots"]
 sync = ["dep:rand"]
 cli = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:tokio", "tokio/rt", "tokio/rt-multi-thread"]
 

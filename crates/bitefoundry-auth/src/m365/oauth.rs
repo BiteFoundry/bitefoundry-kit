@@ -1,9 +1,12 @@
 //! Microsoft Entra ID `/oauth2/v2.0/{authorize,token,devicecode}` flows and single-flight refresh.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bitefoundry_runtime::tls::client_builder;
+use bitefoundry_runtime::tls::{load_extra_cas, LoadedExtraCas};
 use tokio::{net::TcpListener, sync::RwLock};
 use url::Url;
 
@@ -45,7 +48,9 @@ pub struct M365LoginOptions {
 pub struct M365AuthManager {
     spec: M365AppSpec,
     auth_base_url: String,
-    http: reqwest::Client,
+    /// Built on first network use so token reads never pay for TLS client setup.
+    pub(super) http: Arc<OnceLock<reqwest::Client>>,
+    extra_cas: LoadedExtraCas,
     store: Arc<dyn TokenStore<M365Tokens>>,
     external: ExternalTokenBroker,
     tokens: Arc<RwLock<Option<M365Tokens>>>,
@@ -69,14 +74,12 @@ impl M365AuthManager {
         } else {
             store.load()?
         };
-        let http = client_builder(&spec.extra_ca_config())?
-            .timeout(DEFAULT_HTTP_TIMEOUT)
-            .build()
-            .context("Failed to initialize Entra ID HTTP client")?;
+        let extra_cas = load_extra_cas(&spec.extra_ca_config())?;
         Ok(Self {
             spec,
             auth_base_url: DEFAULT_ENTRA_AUTH_BASE_URL.to_string(),
-            http,
+            http: Arc::new(OnceLock::new()),
+            extra_cas,
             store,
             external,
             tokens: Arc::new(RwLock::new(loaded)),
@@ -209,7 +212,7 @@ impl M365AuthManager {
             ("code_verifier", pkce.verifier.as_str()),
             ("scope", scope.as_str()),
         ];
-        let resp = post_token_form(&self.http, &self.spec, &token_url, &params).await?;
+        let resp = post_token_form(self.http()?, &self.spec, &token_url, &params).await?;
         let tokens = build_m365_tokens(resp, &client_id, &tenant_id, Some(&scope), None);
         self.store_tokens(tokens).await
     }
@@ -231,7 +234,7 @@ impl M365AuthManager {
         let token_url = self.token_endpoint(&tenant_id);
 
         let dc =
-            request_device_code(&self.http, &self.spec, &device_url, &client_id, &scope).await?;
+            request_device_code(self.http()?, &self.spec, &device_url, &client_id, &scope).await?;
         let interval_secs = dc.interval.unwrap_or(5).max(1);
         let expires_in_secs = dc.expires_in.max(30) as u64;
         let prompt = DeviceCodePrompt {
@@ -247,7 +250,7 @@ impl M365AuthManager {
         let _ = open_browser_if_allowed(&dc.verification_uri, Some(&no_browser_env));
 
         let resp = poll_device_code_token(
-            &self.http,
+            self.http()?,
             &self.spec,
             &token_url,
             &client_id,
@@ -276,7 +279,7 @@ impl M365AuthManager {
             ("grant_type", "client_credentials"),
             ("scope", DEFAULT_GRAPH_CLIENT_SCOPE),
         ];
-        let resp = post_token_form(&self.http, &self.spec, &token_url, &params).await?;
+        let resp = post_token_form(self.http()?, &self.spec, &token_url, &params).await?;
         let tokens = build_m365_tokens(
             resp,
             &client_id,
@@ -436,12 +439,28 @@ impl M365AuthManager {
             ("scope", scope.as_str()),
         ];
 
-        let resp = post_token_form(&self.http, &self.spec, &token_url, &params).await?;
+        let resp = post_token_form(self.http()?, &self.spec, &token_url, &params).await?;
         let updated = build_m365_tokens(resp, client_id, tenant_id, Some(&scope), Some(&current));
         let mut guard = self.tokens.write().await;
         self.store.save(&updated)?;
         *guard = Some(updated.clone());
         Ok(updated)
+    }
+
+    fn http(&self) -> Result<&reqwest::Client> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        let mut builder = reqwest::Client::builder().timeout(DEFAULT_HTTP_TIMEOUT);
+        if let Some(user_agent) = self.spec.extra_ca_config().user_agent {
+            builder = builder.user_agent(user_agent);
+        }
+        let built = self
+            .extra_cas
+            .apply_to_builder(builder)?
+            .build()
+            .context("Failed to initialize Entra ID HTTP client")?;
+        Ok(self.http.get_or_init(|| built))
     }
 
     fn resolve_client_id(&self, override_id: Option<&str>) -> String {

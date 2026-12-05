@@ -3,10 +3,7 @@
 use std::{
     io,
     marker::PhantomData,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
 };
 
 use anyhow::Result;
@@ -46,7 +43,7 @@ where
     B: DaemonBackend<Cmd, Focus, Ev>,
 {
     client_id: u64,
-    counter: Arc<AtomicUsize>,
+    shared: Arc<SharedHostState>,
     backend: Arc<B>,
     _inner: Option<AttachedClientGuard<fn()>>,
     _types: PhantomData<fn(Cmd, Focus, Ev)>,
@@ -59,12 +56,12 @@ where
     Ev: Clone + Send + 'static,
     B: DaemonBackend<Cmd, Focus, Ev>,
 {
-    fn acquire(shared: &SharedHostState, backend: Arc<B>) -> Self {
+    fn acquire(shared: &Arc<SharedHostState>, backend: Arc<B>) -> Self {
         let client_id = shared.next_client_id.fetch_add(1, Ordering::Relaxed);
         let inner = AttachedClientGuard::acquire(&shared.attached_clients);
         Self {
             client_id,
-            counter: Arc::clone(&shared.attached_clients),
+            shared: Arc::clone(shared),
             backend,
             _inner: Some(inner),
             _types: PhantomData,
@@ -83,7 +80,8 @@ where
         // Drop the RAII counter guard first so `attached_clients` is already decremented when
         // `on_client_detached` observes it.
         self._inner.take();
-        let remaining = self.counter.load(Ordering::SeqCst);
+        self.shared.touch();
+        let remaining = self.shared.attached_clients.load(Ordering::SeqCst);
         self.backend.on_client_detached(self.client_id, remaining);
     }
 }
@@ -211,6 +209,14 @@ where
             }
             let _ = ctx.shutdown_tx.send(true);
         }
+        DaemonRequest::DisableIdleShutdown => {
+            ctx.shared.idle_exit_disabled.store(true, Ordering::SeqCst);
+            let bytes = encode_response(&DaemonResponse::<Ev>::Ack {
+                ok: true,
+                error: None,
+            })?;
+            write_frame_bytes(&mut write_half, bytes).await?;
+        }
         DaemonRequest::Subscribe => {
             run_subscriber_session::<Cmd, Focus, Ev, B>(&mut reader, &mut write_half, &mut ctx)
                 .await?;
@@ -304,7 +310,11 @@ where
                                     break;
                                 }
                             }
-                            Ok(DaemonRequest::Shutdown | DaemonRequest::Subscribe) => {}
+                            Ok(
+                                DaemonRequest::Shutdown
+                                | DaemonRequest::Subscribe
+                                | DaemonRequest::DisableIdleShutdown,
+                            ) => {}
                             Err(_) => {
                                 if let Ok(bytes) = encode_response(&DaemonResponse::<Ev>::Error {
                                     message: "invalid_frame".into(),
