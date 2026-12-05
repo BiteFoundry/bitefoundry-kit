@@ -155,24 +155,22 @@ pub fn clamp_pixel_rect_above_status(rect: Rect, term_cols: u16, term_rows: u16)
 }
 
 /// Marks every non-`Skip` cell inside `rects` (expanding 1 column left for wide/CJK glyph edge
-/// safety) with [`CellDiffOption::AlwaysUpdate`] so Ratatui repaints erased pixel-graphic regions
-/// without a full `terminal.clear()`.
+/// safety, plus +2 columns right and +2 rows bottom to cover [`erase_pixel_rect_sequence`])
+/// with [`CellDiffOption::AlwaysUpdate`] so Ratatui repaints every erased cell without a full
+/// `terminal.clear()`.
 pub fn mark_always_update_rects(buf: &mut Buffer, rects: &[Rect]) {
     let area = buf.area;
     for rect in rects {
-        let mut clipped = rect.intersection(area);
+        let clipped = rect.intersection(area);
         if clipped.width == 0 || clipped.height == 0 {
             continue;
         }
-        if clipped.x > area.x {
-            clipped.x -= 1;
-            clipped.width = clipped
-                .width
-                .saturating_add(1)
-                .min(area.right() - clipped.x);
-        }
-        for y in clipped.top()..clipped.bottom() {
-            for x in clipped.left()..clipped.right() {
+        let x0 = clipped.x.saturating_sub(1).max(area.x);
+        let x1 = clipped.right().saturating_add(2).min(area.right());
+        let y0 = clipped.y;
+        let y1 = clipped.bottom().saturating_add(2).min(area.bottom());
+        for y in y0..y1 {
+            for x in x0..x1 {
                 if let Some(cell) = buf.cell_mut((x, y)) {
                     if cell.diff_option != CellDiffOption::Skip {
                         cell.set_diff_option(CellDiffOption::AlwaysUpdate);
@@ -825,10 +823,11 @@ mod tests {
 
     #[test]
     fn test_mark_always_update_rects_expands_left_and_preserves_skip() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 4));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
         buf[(5, 1)].set_diff_option(CellDiffOption::Skip);
 
-        mark_always_update_rects(&mut buf, &[Rect::new(4, 1, 3, 2)]);
+        let rect = Rect::new(4, 1, 3, 2);
+        mark_always_update_rects(&mut buf, &[rect]);
 
         // Expanded 1 column left (x = 3) for wide-glyph boundary safety
         assert_eq!(buf[(3, 1)].diff_option, CellDiffOption::AlwaysUpdate);
@@ -837,10 +836,23 @@ mod tests {
         assert_eq!(buf[(5, 1)].diff_option, CellDiffOption::Skip);
         assert_eq!(buf[(6, 1)].diff_option, CellDiffOption::AlwaysUpdate);
         assert_eq!(buf[(6, 2)].diff_option, CellDiffOption::AlwaysUpdate);
-        // Outside rect untouched
+        // Matches erase_pixel_rect_sequence's +2 cols right (x = 7, 8) and +2 rows bottom (y = 3, 4)
+        for y in 1..5 {
+            for x in 4..9 {
+                if (x, y) != (5, 1) {
+                    assert_eq!(
+                        buf[(x, y)].diff_option,
+                        CellDiffOption::AlwaysUpdate,
+                        "erased cell ({x}, {y}) must be marked AlwaysUpdate"
+                    );
+                }
+            }
+        }
+        // Outside expanded rect untouched
         assert_eq!(buf[(2, 1)].diff_option, CellDiffOption::None);
-        assert_eq!(buf[(7, 1)].diff_option, CellDiffOption::None);
+        assert_eq!(buf[(9, 1)].diff_option, CellDiffOption::None);
         assert_eq!(buf[(4, 0)].diff_option, CellDiffOption::None);
+        assert_eq!(buf[(4, 5)].diff_option, CellDiffOption::None);
     }
 
     #[test]
