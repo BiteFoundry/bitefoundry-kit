@@ -29,7 +29,8 @@ Before creating a local module in an app, reuse these existing primitives:
 - **Preview footer shortcuts** — `ImagePreviewState` exposes `show_open_hint` and `show_save_hint`. `HtmlPreviewState` exposes `show_browser_hint` and `show_copy_hint`. All default to `true` and have corresponding `with_*_hint(bool)` builders.
 - **Destructive confirmation modal** — `bitefoundry_tui_chrome::confirm` (`ConfirmSpec`, `ConfirmFriction::DestructiveUppercaseY` requiring `Shift+Y`, `render_confirm_modal`).
 - **Toast queue & background task tracker** — `bitefoundry_tui_chrome::toast` (`ToastQueue`, `Toast`, `ToastLevel`, `TaskBoard`, `STALE_TASK_AFTER`).
-- **Theme engine & live-preview picker** — `bitefoundry_theme::picker` (`ThemePickerState`, `draw_theme_picker`), `SemanticStyles`, and `BrandAccent`.
+- **Theme engine & live-preview picker** — `bitefoundry_theme::picker` (`ThemePickerState`, `draw_theme_picker`), `SemanticStyles`, `BrandAccent`, and hybrid tonal surface helpers (`supports_tonal_surfaces`, `sidebar_surface_bg`, `bar_surface_bg`, `elevated_surface_bg`, `pill_surface_bg`, `scrim_colors`, `app_dot_color`, `surface_pill_style`, `accent_rail_style`).
+- **Modern TUI v2 borderless chrome & modal cards** — `bitefoundry_tui_chrome::frame` (`draw_surface_frame`, `draw_borderless_top_bar`, `draw_pane_header`, `draw_surface_pill`, `draw_surface_chip`, `draw_elevated_card`, `apply_backdrop_scrim`, `paint_accent_row`, `fill_surface`).
 - **HTTP security middleware** — `bitefoundry_serve` (`harden_router`, DNS-rebinding `Host` guard, `Origin`/`Sec-Fetch-Site` CSRF guard, constant-time Bearer/`x-api-key` auth, exact-origin CORS).
 - **MCP server safety gates** — `bitefoundry_mcp` (8 MiB bounded stdio framing via `MAX_RPC_LINE_BYTES`, `--read-only` via `ReadOnlyPolicy`, and `"confirm": true` via `Args::required_true`).
 

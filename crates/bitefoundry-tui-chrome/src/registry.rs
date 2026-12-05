@@ -12,7 +12,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
-use crate::frame::draw_frame_border;
+use crate::frame::{apply_backdrop_scrim, draw_frame_border};
 use crate::guard::{centered_modal_rect, clear_box_area};
 use crate::text::{truncate_width, truncate_width_ascii};
 
@@ -283,7 +283,10 @@ pub fn render_which_key_popup(
     clear_box_area(buf, rect);
 
     let t = semantic.tokens();
-    let surface_bg = if t.no_color {
+    let tonal = t.supports_tonal_surfaces();
+    let surface_bg = if tonal {
+        t.elevated_surface_bg()
+    } else if t.no_color {
         Color::Reset
     } else if t.bg_elevated != Color::Reset {
         t.bg_elevated
@@ -308,6 +311,11 @@ pub fn render_which_key_popup(
     };
     let title_style = if t.no_color {
         Style::default().add_modifier(Modifier::BOLD)
+    } else if tonal {
+        Style::default()
+            .fg(t.fg_primary)
+            .bg(surface_bg)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(t.accent)
@@ -329,42 +337,58 @@ pub fn render_which_key_popup(
         Style::default().fg(t.fg_muted).bg(surface_bg)
     };
 
-    // Rounded hairline border
     let x0 = rect.x;
     let y0 = rect.y;
     let x1 = rect.right() - 1;
     let y1 = rect.bottom() - 1;
 
-    buf[(x0, y0)].set_symbol("╭").set_style(border_style);
-    buf[(x1, y0)].set_symbol("╮").set_style(border_style);
-    buf[(x0, y1)].set_symbol("╰").set_style(border_style);
-    buf[(x1, y1)].set_symbol("╯").set_style(border_style);
-    for px in (x0 + 1)..x1 {
-        buf[(px, y0)].set_symbol("─").set_style(border_style);
-        buf[(px, y1)].set_symbol("─").set_style(border_style);
-    }
-    for py in (y0 + 1)..y1 {
-        buf[(x0, py)].set_symbol("│").set_style(border_style);
-        buf[(x1, py)].set_symbol("│").set_style(border_style);
-    }
+    if tonal {
+        buf[(x0, y0)].set_symbol("▎").set_style(keycap_style);
+        let max_title_w = usize::from(rect.width.saturating_sub(4));
+        if max_title_w > 0 && !title.is_empty() {
+            let clipped = truncate_width(title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            buf.set_stringn(
+                x0.saturating_add(2),
+                y0,
+                &clipped,
+                usize::from(tw),
+                title_style,
+            );
+        }
+    } else {
+        // Rounded hairline border fallback on non-tonal terminals
+        buf[(x0, y0)].set_symbol("╭").set_style(border_style);
+        buf[(x1, y0)].set_symbol("╮").set_style(border_style);
+        buf[(x0, y1)].set_symbol("╰").set_style(border_style);
+        buf[(x1, y1)].set_symbol("╯").set_style(border_style);
+        for px in (x0 + 1)..x1 {
+            buf[(px, y0)].set_symbol("─").set_style(border_style);
+            buf[(px, y1)].set_symbol("─").set_style(border_style);
+        }
+        for py in (y0 + 1)..y1 {
+            buf[(x0, py)].set_symbol("│").set_style(border_style);
+            buf[(x1, py)].set_symbol("│").set_style(border_style);
+        }
 
-    // Embedded title on top border
-    let max_title_w = usize::from(rect.width.saturating_sub(6));
-    if max_title_w > 0 && !title.is_empty() {
-        let clipped = truncate_width(title, max_title_w);
-        let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
-        let tx = x0.saturating_add(2);
-        buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
-        buf.set_stringn(
-            tx.saturating_add(1),
-            y0,
-            &clipped,
-            usize::from(tw),
-            title_style,
-        );
-        let after = tx.saturating_add(1).saturating_add(tw);
-        if after < x1 {
-            buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+        // Embedded title on top border
+        let max_title_w = usize::from(rect.width.saturating_sub(6));
+        if max_title_w > 0 && !title.is_empty() {
+            let clipped = truncate_width(title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            let tx = x0.saturating_add(2);
+            buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
+            buf.set_stringn(
+                tx.saturating_add(1),
+                y0,
+                &clipped,
+                usize::from(tw),
+                title_style,
+            );
+            let after = tx.saturating_add(1).saturating_add(tw);
+            if after < x1 {
+                buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+            }
         }
     }
 
@@ -406,10 +430,11 @@ pub fn render_which_key_popup(
         }
     }
 
-    // Footer hint `[Esc] Cancel`
+    // Footer hint (`Esc Cancel` on tonal, `[Esc] Cancel` on non-tonal)
     if content_w > 0 && footer_y > y0 && footer_y < y1 {
+        let esc = if tonal { "Esc" } else { "[Esc]" };
+        let footer_text = if tonal { "Esc Cancel" } else { footer };
         if content_w >= footer_w {
-            let esc = "[Esc]";
             let esc_w = u16::try_from(UnicodeWidthStr::width(esc)).unwrap_or(0);
             buf.set_stringn(content_x, footer_y, esc, usize::from(esc_w), keycap_style);
             buf.set_stringn(
@@ -420,7 +445,7 @@ pub fn render_which_key_popup(
                 muted_style,
             );
         } else {
-            let clipped = truncate_width(footer, content_w);
+            let clipped = truncate_width(footer_text, content_w);
             buf.set_stringn(content_x, footer_y, &clipped, content_w, muted_style);
         }
     }
@@ -571,10 +596,16 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
         return Rect::ZERO;
     }
 
+    let t = semantic.tokens();
+    let tonal = t.supports_tonal_surfaces() && !cfg.ascii;
+    if tonal {
+        apply_backdrop_scrim(buf, area, t);
+    }
     clear_box_area(buf, rect);
 
-    let t = semantic.tokens();
-    let surface_bg = if t.no_color {
+    let surface_bg = if tonal {
+        t.elevated_surface_bg()
+    } else if t.no_color {
         Color::Reset
     } else if t.bg_elevated != Color::Reset {
         t.bg_elevated
@@ -599,13 +630,25 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     };
     let title_style = if t.no_color {
         Style::default().add_modifier(Modifier::BOLD)
+    } else if tonal {
+        Style::default()
+            .fg(t.fg_primary)
+            .bg(surface_bg)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
             .fg(t.accent)
             .bg(surface_bg)
             .add_modifier(Modifier::BOLD)
     };
-    let group_style = title_style;
+    let group_style = if t.no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(t.accent)
+            .bg(surface_bg)
+            .add_modifier(Modifier::BOLD)
+    };
     let keycap_style = semantic.keycap_style().bg(surface_bg);
     let muted_style = if t.no_color {
         Style::default()
@@ -617,24 +660,46 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     let (x1, y1) = (rect.right() - 1, rect.bottom() - 1);
     let truncate = |text: &str, width| truncate_width_ascii(text, width, cfg.ascii);
 
-    draw_frame_border(buf, rect, border_style, cfg.ascii);
+    if tonal {
+        buf[(x0, y0)].set_symbol("▎").set_style(group_style);
+        let esc = "Esc";
+        let esc_w = u16::try_from(esc.len()).unwrap_or(3);
+        let max_title_w = usize::from(rect.width.saturating_sub(esc_w + 5));
+        if max_title_w > 0 && !cfg.title.is_empty() {
+            let clipped = truncate(cfg.title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            buf.set_stringn(
+                x0.saturating_add(2),
+                y0,
+                &clipped,
+                usize::from(tw),
+                title_style,
+            );
+        }
+        if rect.width > esc_w + 4 {
+            let ex = rect.right().saturating_sub(esc_w + 2);
+            buf.set_stringn(ex, y0, esc, usize::from(esc_w), muted_style);
+        }
+    } else {
+        draw_frame_border(buf, rect, border_style, cfg.ascii);
 
-    let max_title_w = usize::from(rect.width.saturating_sub(6));
-    if max_title_w > 0 && !cfg.title.is_empty() {
-        let clipped = truncate(cfg.title, max_title_w);
-        let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
-        let tx = x0.saturating_add(2);
-        buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
-        buf.set_stringn(
-            tx.saturating_add(1),
-            y0,
-            &clipped,
-            usize::from(tw),
-            title_style,
-        );
-        let after = tx.saturating_add(1).saturating_add(tw);
-        if after < x1 {
-            buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+        let max_title_w = usize::from(rect.width.saturating_sub(6));
+        if max_title_w > 0 && !cfg.title.is_empty() {
+            let clipped = truncate(cfg.title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            let tx = x0.saturating_add(2);
+            buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
+            buf.set_stringn(
+                tx.saturating_add(1),
+                y0,
+                &clipped,
+                usize::from(tw),
+                title_style,
+            );
+            let after = tx.saturating_add(1).saturating_add(tw);
+            if after < x1 {
+                buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+            }
         }
     }
 
@@ -684,10 +749,11 @@ pub fn render_help_modal<Id: Copy + Eq + 'static, Scope: Copy + Eq + 'static>(
     }
 
     if content_w > 0 && footer_y > y0 && footer_y < y1 {
-        let footer = if max_col_rows > visible_rows {
-            "[j/k] Scroll   [Esc] Close"
-        } else {
-            "[Esc] Close"
+        let footer = match (max_col_rows > visible_rows, tonal) {
+            (true, true) => "j/k Scroll · Esc Close",
+            (false, true) => "Esc Close",
+            (true, false) => "[j/k] Scroll   [Esc] Close",
+            (false, false) => "[Esc] Close",
         };
         let clipped = truncate(footer, content_w);
         buf.set_stringn(content_x, footer_y, &clipped, content_w, muted_style);
@@ -978,7 +1044,7 @@ mod tests {
         assert!(text.contains("g · Go"), "text:\n{text}");
         assert!(text.contains("Jump to top"), "text:\n{text}");
         assert!(text.contains("Go to Settings"), "text:\n{text}");
-        assert!(text.contains("[Esc] Cancel"), "text:\n{text}");
+        assert!(text.contains("Esc Cancel"), "text:\n{text}");
 
         // Narrow area falls back to single column without panicking.
         let dark = SemanticStyles::new(editorial_dark());
@@ -1089,7 +1155,7 @@ mod tests {
         assert!(text.contains("General"), "text:\n{text}");
         assert!(text.contains("Navigation"), "text:\n{text}");
         assert!(text.contains("Quit application"), "text:\n{text}");
-        assert!(text.contains("[Esc] Close"), "text:\n{text}");
+        assert!(text.contains("Esc Close"), "text:\n{text}");
 
         // Single-column + scroll in short viewport renders cleanly with scroll hint.
         let short_area = Rect::new(0, 0, 50, 9);
@@ -1109,7 +1175,7 @@ mod tests {
         );
         assert!(!srect.is_empty());
         let stext = buf_text(&short_buf);
-        assert!(stext.contains("[j/k] Scroll"), "text:\n{stext}");
+        assert!(stext.contains("j/k Scroll"), "text:\n{stext}");
 
         // Zero-sized area returns Rect::ZERO safely.
         let mut zero = Buffer::empty(Rect::new(0, 0, 2, 2));

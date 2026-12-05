@@ -169,7 +169,7 @@ heading = "#00f0ff"
         let out = buffer_text(&terminal);
         assert!(out.contains("Theme Picker (1)"));
         assert!(out.contains("/ cyber▏"));
-        assert!(out.contains("▶ Cyberpunk Neon"));
+        assert!(out.contains("▎ Cyberpunk Neon"));
         assert!(out.contains("[User]"));
     }
 

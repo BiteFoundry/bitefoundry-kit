@@ -172,7 +172,9 @@ pub use confirm::{
     ConfirmOutcome, ConfirmSpec,
 };
 pub use frame::{
-    draw_rounded_frame, paint_vertical_divider, render_responsive_keycap_hints,
+    apply_backdrop_scrim, draw_borderless_top_bar, draw_elevated_card, draw_pane_header,
+    draw_rounded_frame, draw_surface_chip, draw_surface_frame, draw_surface_pill, fill_surface,
+    paint_accent_row, paint_vertical_divider, pill_display_width, render_responsive_keycap_hints,
     render_responsive_keycap_hints_clickable, render_responsive_keycap_hints_with_ascii,
     render_section_header, FrameHeader, FrameHint, FrameStyles, FrameTab, ASCII_BORDER_SET,
 };

@@ -105,7 +105,11 @@ pub fn render_image_preview_modal(
     }
 
     let styles = PreviewStyles::from_semantic(ctx.semantic);
-    let close_label = "[✕ Esc]";
+    let close_label = if styles.supports_tonal {
+        " ✕ Esc "
+    } else {
+        "[✕ Esc]"
+    };
     let close_w = u16::try_from(close_label.width()).unwrap_or(7);
     let show_close_pill = rect.width > close_w.saturating_add(4);
     let title_budget = usize::from(
@@ -137,7 +141,7 @@ pub fn render_image_preview_modal(
         )
     };
 
-    let inner = render_modal_frame(buf, rect, &title, title_budget, &styles);
+    let inner = render_modal_frame(buf, area, rect, &title, title_budget, &styles);
 
     let mut layout = ImagePreviewLayout {
         modal: rect,
@@ -366,14 +370,25 @@ fn render_image_toolbar(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let pills: [(&str, ToolbarPill); 6] = [
-        ("[←]", ToolbarPill::Prev),
-        ("[→]", ToolbarPill::Next),
-        ("[-]", ToolbarPill::ZoomOut),
-        ("[+]", ToolbarPill::ZoomIn),
-        ("[Fit]", ToolbarPill::Fit),
-        ("[Protocol]", ToolbarPill::Protocol),
-    ];
+    let pills: [(&str, ToolbarPill); 6] = if styles.supports_tonal {
+        [
+            (" ← ", ToolbarPill::Prev),
+            (" → ", ToolbarPill::Next),
+            (" − ", ToolbarPill::ZoomOut),
+            (" + ", ToolbarPill::ZoomIn),
+            (" Fit ", ToolbarPill::Fit),
+            (" Protocol ", ToolbarPill::Protocol),
+        ]
+    } else {
+        [
+            ("[←]", ToolbarPill::Prev),
+            ("[→]", ToolbarPill::Next),
+            ("[-]", ToolbarPill::ZoomOut),
+            ("[+]", ToolbarPill::ZoomIn),
+            ("[Fit]", ToolbarPill::Fit),
+            ("[Protocol]", ToolbarPill::Protocol),
+        ]
+    };
 
     let mut x = area.x.saturating_add(1).min(area.right());
     for (idx, (label, kind)) in pills.into_iter().enumerate() {

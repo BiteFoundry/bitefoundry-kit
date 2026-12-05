@@ -2,9 +2,9 @@ use anyhow::Result;
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{catppuccin_mocha, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    draw_rounded_frame, open_resilient_terminal, render_confirm_modal, ConfirmOutcome, ConfirmSpec,
-    FrameHeader, FrameHint, FrameStyles, FrameTab, TerminalGuard, TerminalOptions, ToastLevel,
-    ToastQueue,
+    draw_surface_frame, fill_surface, open_resilient_terminal, paint_accent_row,
+    render_confirm_modal, ConfirmOutcome, ConfirmSpec, FrameHeader, FrameHint, FrameStyles,
+    FrameTab, TerminalGuard, TerminalOptions, ToastLevel, ToastQueue,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
@@ -79,7 +79,8 @@ impl TuiState {
 
         self.hits.clear();
         let buf = frame.buffer_mut();
-        let inner = draw_rounded_frame(
+        fill_surface(buf, area, styles.canvas_style());
+        let inner = draw_surface_frame(
             buf,
             area,
             &header,
@@ -92,35 +93,40 @@ impl TuiState {
         let rows = usize::from(inner.height.saturating_sub(1));
         for (idx, item) in self.items.iter().take(rows).enumerate() {
             let y = inner.y + idx as u16;
-            let style = if idx == self.selected {
-                fs.selected
-            } else {
-                fs.body
-            };
+            let selected = idx == self.selected;
+            paint_accent_row(buf, inner, y, selected, true, &fs);
+            let style = if selected { fs.selected } else { fs.body };
             let line = format!(
                 "#{} {} — {}",
                 item.id,
                 sanitize_terminal_inline(&item.title),
                 sanitize_terminal_inline(&item.body)
             );
-            buf.set_stringn(inner.x, y, &line, usize::from(inner.width), style);
+            let tx = inner.x.saturating_add(2);
+            let tw = usize::from(inner.width.saturating_sub(3));
+            buf.set_stringn(tx, y, &line, tw, style);
             self.hits
                 .add_line(inner.x, y, inner.width, HitTarget::Item(idx));
         }
 
-        if let Some(toast) = self.toasts.current().filter(|_| inner.height > 0) {
-            let style = match toast.level {
-                ToastLevel::Success => styles.ok_pill_style(),
-                ToastLevel::Warning | ToastLevel::Error => styles.warn_pill_style(),
-                ToastLevel::Info => styles.brand_pill_style(false),
-            };
-            buf.set_stringn(
-                inner.x,
-                inner.y + inner.height - 1,
-                &toast.message,
-                usize::from(inner.width),
-                style,
-            );
+        if inner.height > 0 {
+            let status_row =
+                ratatui::layout::Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+            fill_surface(buf, status_row, fs.bar);
+            if let Some(toast) = self.toasts.current() {
+                let style = match toast.level {
+                    ToastLevel::Success => styles.ok_pill_style(),
+                    ToastLevel::Warning | ToastLevel::Error => styles.warn_pill_style(),
+                    ToastLevel::Info => styles.brand_pill_style(false),
+                };
+                buf.set_stringn(
+                    status_row.x.saturating_add(2),
+                    status_row.y,
+                    &toast.message,
+                    usize::from(status_row.width.saturating_sub(4)),
+                    style,
+                );
+            }
         }
 
         if let Some(spec) = &self.confirm {

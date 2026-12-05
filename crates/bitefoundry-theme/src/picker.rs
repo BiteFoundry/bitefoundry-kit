@@ -615,9 +615,22 @@ fn draw_theme_picker_inner(
     let modal_y = area.y + area.height.saturating_sub(modal_h) / 2;
     let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
+    let tonal = tokens.supports_tonal_surfaces();
+    if let Some((dim_fg, dim_bg)) = tokens.scrim_colors() {
+        let buf = frame.buffer_mut();
+        let scrim_area = area.intersection(buf.area);
+        for y in scrim_area.y..scrim_area.bottom() {
+            for x in scrim_area.x..scrim_area.right() {
+                buf[(x, y)].set_fg(dim_fg).set_bg(dim_bg);
+            }
+        }
+    }
+
     clear_cjk_safe_area(frame.buffer_mut(), modal);
 
-    let bg = if tokens.no_color {
+    let bg = if tonal {
+        tokens.elevated_surface_bg()
+    } else if tokens.no_color {
         Color::Reset
     } else if tokens.bg_elevated != Color::Reset {
         tokens.bg_elevated
@@ -630,16 +643,57 @@ fn draw_theme_picker_inner(
         Style::default().bg(bg).fg(tokens.fg_primary)
     };
 
-    let title = format!(" Theme Picker ({}) ", state.filtered.len());
-    let block = Block::default()
-        .title(Span::styled(title, tokens.title_style(true)))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(tokens.border_style(true))
-        .style(modal_style);
-
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
+    let title = format!("Theme Picker ({})", state.filtered.len());
+    let inner = if tonal {
+        let buf = frame.buffer_mut();
+        for y in modal.y..modal.bottom() {
+            for x in modal.x..modal.right() {
+                buf[(x, y)].set_symbol(" ").set_style(modal_style);
+            }
+        }
+        buf[(modal.x, modal.y)]
+            .set_symbol("▎")
+            .set_style(Style::default().fg(tokens.accent).bg(bg));
+        let title_style = Style::default()
+            .fg(tokens.fg_primary)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        let esc_label = "Esc";
+        let esc_w = u16::try_from(esc_label.len()).unwrap_or(3);
+        let title_x = modal.x.saturating_add(2);
+        let max_title_w = usize::from(modal.width.saturating_sub(esc_w + 5));
+        if max_title_w > 0 {
+            let clipped = fit_title(&title, max_title_w);
+            buf.set_stringn(title_x, modal.y, &clipped, max_title_w, title_style);
+        }
+        if modal.width > esc_w + 4 {
+            let esc_x = modal.right().saturating_sub(esc_w + 2);
+            buf.set_stringn(
+                esc_x,
+                modal.y,
+                esc_label,
+                usize::from(esc_w),
+                Style::default().fg(tokens.fg_muted).bg(bg),
+            );
+        }
+        Rect::new(
+            modal.x.saturating_add(1),
+            modal.y.saturating_add(1),
+            modal.width.saturating_sub(2),
+            modal.height.saturating_sub(2),
+        )
+    } else {
+        let bordered_title = format!(" {title} ");
+        let block = Block::default()
+            .title(Span::styled(bordered_title, tokens.title_style(true)))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(tokens.border_style(true))
+            .style(modal_style);
+        let inner = block.inner(modal);
+        frame.render_widget(block, modal);
+        inner
+    };
 
     if inner.width == 0 || inner.height < 3 {
         return (
@@ -796,14 +850,22 @@ fn render_theme_list(
         };
 
         let marker = if is_selected {
-            "▶ "
+            if tokens.supports_tonal_surfaces() {
+                "▎ "
+            } else {
+                "▶ "
+            }
         } else if is_active {
             "• "
         } else {
             "  "
         };
         let marker_style = if is_selected {
-            row_style
+            if tokens.supports_tonal_surfaces() {
+                row_style.fg(tokens.accent)
+            } else {
+                row_style
+            }
         } else if is_active {
             tokens.accent_style()
         } else {
@@ -872,6 +934,18 @@ fn render_footer(frame: &mut Frame, area: Rect, tokens: &ThemeTokens, base_style
     };
     let line = Line::from(Span::styled(hint, tokens.muted_style()));
     frame.render_widget(Paragraph::new(line).style(base_style), area);
+}
+
+fn fit_title(title: &str, max_chars: usize) -> String {
+    let count = title.chars().count();
+    if count <= max_chars {
+        title.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let truncated: String = title.chars().take(max_chars - 1).collect();
+        format!("{truncated}…")
+    }
 }
 
 fn fit_label(label: &str, max_chars: usize) -> String {
@@ -992,7 +1066,7 @@ mod tests {
                 "missing title at {w}x{h}"
             );
             assert!(
-                rendered.contains("▶ Midnight Dark"),
+                rendered.contains("▎ Midnight Dark"),
                 "missing active selection at {w}x{h}"
             );
             assert!(
@@ -1034,7 +1108,7 @@ mod tests {
             .draw(|f| draw_theme_picker(f, f.area(), &state, &builtin::dracula()))
             .unwrap();
         let rendered = buffer_to_string(&terminal);
-        assert!(rendered.contains("▶ Solar Flare"));
+        assert!(rendered.contains("▎ Solar Flare"));
         assert!(rendered.contains("[User]"));
     }
 
@@ -1335,7 +1409,7 @@ mod tests {
                 .draw(|f| draw_theme_picker(f, f.area(), &state, &tokens))
                 .unwrap();
             let rendered = buffer_to_string(&terminal);
-            assert!(rendered.contains(&format!("▶ {label}")));
+            assert!(rendered.contains(&format!("▎ {label}")));
             assert!(rendered.contains(badge));
             assert!(rendered.contains("░░"));
             assert!(rendered.contains("██"));
@@ -1418,8 +1492,8 @@ mod tests {
                 modal.right()
             );
         }
-        assert_eq!(buf[(modal.x, modal.y)].symbol(), "╭");
-        assert_eq!(buf[(modal.right() - 1, modal.y)].symbol(), "╮");
+        assert_eq!(buf[(modal.x, modal.y)].symbol(), "▎");
+        assert_eq!(buf[(modal.right() - 1, modal.y)].symbol(), " ");
     }
 
     fn key(code: KeyCode) -> KeyEvent {

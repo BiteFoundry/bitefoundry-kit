@@ -428,6 +428,87 @@ impl SemanticStyles {
         }
         style
     }
+
+    // -------------------------------------------------------------------------
+    // v0.7 Modern TUI v2 surface pills & left accent rail helpers (zero-DIM)
+    // -------------------------------------------------------------------------
+
+    /// Raised surface pill container style replacing `[key label]` ASCII brackets (zero-`DIM`).
+    pub fn surface_pill_style(&self, active_or_hovered: bool) -> Style {
+        if self.tokens.no_color {
+            return if active_or_hovered {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default().add_modifier(Modifier::UNDERLINED)
+            };
+        }
+        if active_or_hovered {
+            self.brand_pill_style(true)
+        } else if self.tokens.supports_tonal_surfaces() {
+            Style::default()
+                .fg(self.tokens.fg_primary)
+                .bg(self.tokens.pill_surface_bg())
+        } else {
+            Style::default().fg(self.tokens.fg_primary)
+        }
+    }
+
+    /// Accent-bold keycap style painted inside a surface pill (zero-`DIM`).
+    pub fn surface_keycap_style(&self, active_or_hovered: bool) -> Style {
+        if self.tokens.no_color {
+            return Style::default().add_modifier(if active_or_hovered {
+                Modifier::REVERSED | Modifier::BOLD
+            } else {
+                Modifier::BOLD
+            });
+        }
+        if active_or_hovered {
+            self.brand_pill_style(true)
+        } else if self.tokens.supports_tonal_surfaces() {
+            Style::default()
+                .fg(self.tokens.accent)
+                .bg(self.tokens.pill_surface_bg())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.tokens.accent)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Secondary label foreground style painted inside a surface pill (zero-`DIM`).
+    pub fn surface_pill_label_style(&self, active_or_hovered: bool) -> Style {
+        if self.tokens.no_color {
+            return if active_or_hovered {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+        }
+        if active_or_hovered {
+            self.brand_pill_style(true)
+        } else if self.tokens.supports_tonal_surfaces() {
+            Style::default()
+                .fg(self.tokens.fg_secondary)
+                .bg(self.tokens.pill_surface_bg())
+        } else {
+            Style::default().fg(self.tokens.fg_secondary)
+        }
+    }
+
+    /// Continuous left accent rail (`▎`) style painted on selected list rows (zero-`DIM`).
+    pub fn accent_rail_style(&self) -> Style {
+        if self.tokens.no_color || self.tokens.ansi16_only {
+            return Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+        }
+        let mut style = Style::default()
+            .fg(self.tokens.accent)
+            .add_modifier(Modifier::BOLD);
+        if self.tokens.bg_selected != Color::Reset {
+            style = style.bg(self.tokens.bg_selected);
+        }
+        style
+    }
 }
 
 impl Deref for SemanticStyles {
@@ -635,9 +716,53 @@ mod tests {
             a256.warn_pill_style(),
             a256.indigo_pill_style(),
             a256.star_style(),
+            a256.surface_pill_style(false),
+            a256.surface_pill_style(true),
+            a256.surface_keycap_style(false),
+            a256.surface_pill_label_style(false),
+            a256.accent_rail_style(),
         ] {
             assert!(!matches!(style.fg, Some(Color::Rgb(_, _, _))));
             assert!(!matches!(style.bg, Some(Color::Rgb(_, _, _))));
         }
+        assert!(!matches!(a256.sidebar_surface_bg(), Color::Rgb(_, _, _)));
+        assert!(!matches!(a256.bar_surface_bg(), Color::Rgb(_, _, _)));
+        assert!(!matches!(a256.elevated_surface_bg(), Color::Rgb(_, _, _)));
+        assert!(!matches!(a256.pill_surface_bg(), Color::Rgb(_, _, _)));
+        assert!(!matches!(
+            a256.app_dot_color("outlook"),
+            Color::Rgb(_, _, _)
+        ));
+    }
+
+    #[test]
+    fn hybrid_tonal_surfaces_and_scrim_behave_cleanly_across_presets() {
+        // Hybrid editorial presets keep transparent canvas while providing subtle tonal chrome.
+        for tokens in [builtin::editorial_dark(), builtin::editorial_light()] {
+            assert!(tokens.supports_tonal_surfaces());
+            assert_eq!(tokens.bg_canvas, Color::Reset);
+            assert_ne!(tokens.sidebar_surface_bg(), Color::Reset);
+            assert_ne!(tokens.bar_surface_bg(), Color::Reset);
+            assert_ne!(tokens.elevated_surface_bg(), Color::Reset);
+            assert_ne!(tokens.pill_surface_bg(), Color::Reset);
+            assert_ne!(tokens.pill_surface_bg(), tokens.bar_surface_bg());
+            assert!(tokens.scrim_colors().is_some());
+            assert_ne!(tokens.app_dot_color("teams"), Color::Reset);
+        }
+
+        // Terminal-inherit, ansi16, and no_color disable tonal surfaces and scrim cleanly.
+        for tokens in [
+            builtin::terminal_default(),
+            builtin::ansi16(),
+            builtin::no_color(),
+        ] {
+            assert!(!tokens.supports_tonal_surfaces());
+            assert_eq!(tokens.sidebar_surface_bg(), Color::Reset);
+            assert_eq!(tokens.bar_surface_bg(), Color::Reset);
+            assert_eq!(tokens.elevated_surface_bg(), Color::Reset);
+            assert_eq!(tokens.pill_surface_bg(), Color::Reset);
+            assert!(tokens.scrim_colors().is_none());
+        }
+        assert_eq!(builtin::no_color().app_dot_color("linear"), Color::Reset);
     }
 }

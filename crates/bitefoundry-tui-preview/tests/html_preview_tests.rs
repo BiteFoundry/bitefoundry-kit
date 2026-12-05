@@ -114,9 +114,9 @@ fn html_preview_renders_pills_toggles_mode_and_routes_header_clicks() {
     let text = buffer_text(term.backend().buffer());
     assert!(text.contains("Release Notes"));
     assert!(text.contains("[HTML]"));
-    assert!(text.contains("[m: Raw]"));
-    assert!(text.contains("[o: Browser]"));
-    assert!(text.contains("[✕ Esc]"));
+    assert!(text.contains(" m Raw "));
+    assert!(text.contains(" o Browser "));
+    assert!(text.contains(" ✕ Esc "));
     assert!(text.contains("Hello world"));
 
     assert!(layout.mode_button.width > 0);
@@ -134,7 +134,7 @@ fn html_preview_renders_pills_toggles_mode_and_routes_header_clicks() {
     let (term_raw, layout_raw, _) = draw_html(&mut state, area, &ctx);
     let raw_text = buffer_text(term_raw.backend().buffer());
     assert!(raw_text.contains("[RAW]"));
-    assert!(raw_text.contains("[m: Rich]"));
+    assert!(raw_text.contains(" m Rich "));
     assert!(raw_text.contains("<h1>"));
 
     // Click [o: Browser] pill -> OpenInBrowser.

@@ -7,7 +7,7 @@ use ratatui::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 use super::file_picker::{FilePickerMode, FilePickerState};
-use super::{draw_modal_shell, fill_row, put_truncated, ModalStyles};
+use super::{draw_modal_card, fill_selected_row, put_truncated, ModalStyles};
 use crate::guard::centered_modal_rect;
 use crate::text::selection_offset;
 
@@ -43,7 +43,7 @@ pub fn render_file_picker_modal(
         FilePickerMode::Browse => "File Picker · Enter Open · Bksp Up · Esc Close",
         FilePickerMode::ZoxideJump => "zoxide Jump · Enter Jump · Esc Back",
     };
-    let inner = draw_modal_shell(buf, rect, title, &styles);
+    let inner = draw_modal_card(buf, area, rect, title, &styles);
     if inner.width == 0 || inner.height < 2 {
         return rect;
     }
@@ -115,15 +115,28 @@ fn render_picker_rows(
         }
         let sel = state.zoxide_selected.min(dirs.len() - 1);
         let skip = selection_offset(sel, dirs.len(), visible, 0);
+        let lead = if styles.supports_tonal {
+            2usize
+        } else {
+            1usize
+        };
+        let text_x = inner.x.saturating_add(u16::try_from(lead).unwrap_or(1));
         for (row, (idx, dir)) in dirs.iter().enumerate().skip(skip).take(visible).enumerate() {
             let y = list_y.saturating_add(u16::try_from(row).unwrap_or(0));
             let st = if idx == sel {
-                fill_row(buf, inner.x, y, inner.width, styles.selected);
+                fill_selected_row(buf, inner.x, y, inner.width, styles);
                 styles.selected
             } else {
                 styles.surface
             };
-            put_truncated(buf, inner.x, y, &format!(" {}", dir.display()), w, st);
+            put_truncated(
+                buf,
+                text_x,
+                y,
+                &dir.display().to_string(),
+                w.saturating_sub(lead),
+                st,
+            );
         }
         return;
     }
@@ -140,6 +153,12 @@ fn render_picker_rows(
     }
     let sel = state.selected.min(items.len() - 1);
     let skip = selection_offset(sel, items.len(), visible, 0);
+    let lead = if styles.supports_tonal {
+        2usize
+    } else {
+        1usize
+    };
+    let text_x = inner.x.saturating_add(u16::try_from(lead).unwrap_or(1));
     for (row, (idx, e)) in items
         .iter()
         .enumerate()
@@ -150,7 +169,7 @@ fn render_picker_rows(
         let y = list_y.saturating_add(u16::try_from(row).unwrap_or(0));
         let is_sel = idx == sel;
         let st = if is_sel {
-            fill_row(buf, inner.x, y, inner.width, styles.selected);
+            fill_selected_row(buf, inner.x, y, inner.width, styles);
             styles.selected
         } else if e.is_dir {
             styles.accent.add_modifier(Modifier::BOLD)
@@ -160,11 +179,11 @@ fn render_picker_rows(
         let right = e.size.map_or_else(|| "DIR".to_string(), format_file_size);
         let rw = UnicodeWidthStr::width(right.as_str()).max(6);
         let name = if e.is_dir && e.name != ".." {
-            format!(" {}/", e.name)
+            format!("{}/", e.name)
         } else {
-            format!(" {}", e.name)
+            e.name.clone()
         };
-        put_truncated(buf, inner.x, y, &name, w.saturating_sub(rw + 2), st);
+        put_truncated(buf, text_x, y, &name, w.saturating_sub(rw + lead + 1), st);
         if w > rw + 1 {
             let rx = inner
                 .right()
