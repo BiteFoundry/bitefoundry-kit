@@ -25,6 +25,17 @@ fn encode_test_png(img: &DynamicImage) -> Vec<u8> {
     out
 }
 
+/// Decodes the PNG carried by a chunked Kitty APC payload.
+fn decode_kitty_payload_png(payload: &str) -> DynamicImage {
+    let mut b64 = String::new();
+    for frame in payload.split("\x1b\\") {
+        if let Some((_, chunk)) = frame.split_once(';') {
+            b64.push_str(chunk);
+        }
+    }
+    image::load_from_memory(&B64_STANDARD.decode(&b64).unwrap()).unwrap()
+}
+
 fn make_test_png(w: u32, h: u32) -> Vec<u8> {
     let img: RgbaImage = ImageBuffer::from_fn(w, h, |x, y| {
         if y < h / 2 {
@@ -566,7 +577,7 @@ fn test_terminal_probe_reply_parsers() {
 }
 
 #[test]
-fn test_kitty_preserves_full_resolution_and_single_axis() {
+fn test_kitty_caps_source_to_placement_px_and_single_axis() {
     let rgb = image::ImageBuffer::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     });
@@ -580,21 +591,21 @@ fn test_kitty_preserves_full_resolution_and_single_axis() {
         cell_px: (8, 16),
         cell_px_exact: true,
     };
-    let rendered =
-        decode_and_render_for_protocol(&jpeg_bytes, FitBox::fixed(20, 10), (0, 0, 0), kitty_caps)
-            .unwrap();
-    let payload = rendered.pixel_payload.as_deref().unwrap();
-
-    let mut b64 = String::new();
-    for frame in payload.split("\x1b\\") {
-        if let Some((_, chunk)) = frame.split_once(';') {
-            b64.push_str(chunk);
-        }
-    }
-    let decoded_png = B64_STANDARD.decode(&b64).unwrap();
-    let decoded_img = image::load_from_memory(&decoded_png).unwrap();
-    assert_eq!(decoded_img.width(), 640);
-    assert_eq!(decoded_img.height(), 480);
+    let payload_px = |caps: TerminalGraphicsCaps| {
+        let rendered =
+            decode_and_render_for_protocol(&jpeg_bytes, FitBox::fixed(20, 10), (0, 0, 0), caps)
+                .unwrap();
+        let img = decode_kitty_payload_png(rendered.pixel_payload.as_deref().unwrap());
+        (img.width(), img.height())
+    };
+    // 20x10 cells at 8x16 px place the 4:3 image in 160x120 px.
+    assert_eq!(payload_px(kitty_caps), (160, 120));
+    // An unprobed cell size keeps 2x headroom for HiDPI terminals.
+    let unprobed_caps = TerminalGraphicsCaps {
+        cell_px_exact: false,
+        ..kitty_caps
+    };
+    assert_eq!(payload_px(unprobed_caps), (320, 240));
 
     // Width-constrained landscape -> c=, no r=
     let wide_png = make_test_png(1600, 900);
@@ -743,7 +754,7 @@ fn test_sixel_erase_sequence_and_safe_pixel_height() {
 }
 
 #[test]
-fn test_viewport_pixel_payload_dims_and_native_source_cropping() {
+fn test_viewport_pixel_payload_dims_and_source_cropping() {
     let tall: RgbaImage = ImageBuffer::from_fn(800, 2400, |x, y| {
         Rgba([((x * 255) / 800) as u8, ((y * 255) / 2400) as u8, 180, 255])
     });
@@ -769,7 +780,7 @@ fn test_viewport_pixel_payload_dims_and_native_source_cropping() {
     assert!(mid_w <= 40 && mid_h <= 20);
     assert_ne!(top_sixel, mid_sixel);
 
-    // Kitty native 800px source width preserved during viewport crop
+    // Kitty crops come from the source held at the 400x1200 px placement size
     let kitty_caps = TerminalGraphicsCaps {
         protocol: TerminalImageProtocol::Kitty,
         cell_px: (10, 20),
@@ -784,15 +795,39 @@ fn test_viewport_pixel_payload_dims_and_native_source_cropping() {
     assert_eq!(draw_cols, 40);
     assert_eq!(draw_rows, 20);
 
-    let mut b64 = String::new();
-    for frame in payload.split("\x1b\\") {
-        if let Some((_, chunk)) = frame.split_once(';') {
-            b64.push_str(chunk);
-        }
-    }
-    let decoded_png = B64_STANDARD.decode(&b64).unwrap();
-    let decoded_img = image::load_from_memory(&decoded_png).unwrap();
-    assert_eq!(decoded_img.width(), 800);
+    let decoded_img = decode_kitty_payload_png(&payload);
+    assert_eq!((decoded_img.width(), decoded_img.height()), (400, 400));
+}
+
+#[test]
+fn test_large_kitty_png_backing_is_held_at_placement_size_and_still_crops() {
+    let png = make_test_png(2400, 1800);
+    let kitty_caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: (8, 16),
+        cell_px_exact: true,
+    };
+    let rendered =
+        decode_and_render_for_protocol(&png, FitBox::fixed(80, 24), (0, 0, 0), kitty_caps).unwrap();
+    assert_eq!((rendered.width_px, rendered.height_px), (2400, 1800));
+    assert_eq!((rendered.cols, rendered.rows), (64, 24));
+
+    // 512x384 px placement: payload and backing together stay far below the 2400x1800 decode.
+    let full = decode_kitty_payload_png(rendered.pixel_payload.as_deref().unwrap());
+    assert_eq!((full.width(), full.height()), (512, 384));
+    let raw_decoded_bytes = 2400 * 1800 * 4;
+    assert!(rendered.approx_heap_bytes() < raw_decoded_bytes / 5);
+
+    // Scrolled 6 rows into a 12-row viewport: 12 rows * 16 px of the placement.
+    let (payload, draw_cols, draw_rows) = rendered.viewport_pixel_payload(0, 6, 80, 12).unwrap();
+    assert_eq!((draw_cols, draw_rows), (64, 12));
+    let cropped = decode_kitty_payload_png(&payload);
+    assert_eq!((cropped.width(), cropped.height()), (512, 192));
+    // The crop spans placement rows 96..288, so the image's opaque-to-translucent seam (row 192
+    // of 384) lands mid-crop instead of staying below it as in an unscrolled crop.
+    let cropped = cropped.to_rgba8();
+    assert_eq!(cropped.get_pixel(0, 80)[3], 255);
+    assert!(cropped.get_pixel(0, 112)[3] < 200);
 }
 
 #[test]
