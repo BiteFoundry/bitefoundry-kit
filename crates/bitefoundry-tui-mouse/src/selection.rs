@@ -2,6 +2,7 @@
 //! persistent highlight overlay, and OSC 52 clipboard encoding.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::{Position, Rect};
@@ -35,7 +36,7 @@ pub enum DragSelectionState {
         screen_anchor: Position,
         /// Scroll offset when `Pending` was entered.
         last_scroll_offset: usize,
-        /// Snapshot of viewport lines captured while the button is held.
+        /// Snapshot of the anchor row captured while the button is held.
         lines: BTreeMap<usize, Vec<String>>,
     },
     /// Actively selecting text from `(anchor_row, anchor_col)` to `(cursor_row, cursor_col)`.
@@ -233,7 +234,11 @@ impl DragSelectionState {
         }
     }
 
-    /// Captures all visible lines inside `pane` at `scroll_offset` into the selection snapshot.
+    /// Captures the visible lines inside `pane` at `scroll_offset` into the selection snapshot.
+    ///
+    /// A held [`Self::Pending`] press keeps only its anchor row (a plain click never reads
+    /// the snapshot), [`Self::Active`] captures the whole pane every frame, and
+    /// [`Self::Selected`] only fills in rows inside the selection.
     ///
     /// Also synchronizes the active drag cursor if the user scrolled via mouse wheel without
     /// moving the pointer, and promotes a held [`Self::Pending`] press into [`Self::Active`]
@@ -249,7 +254,12 @@ impl DragSelectionState {
                 last_scroll_offset,
                 lines,
             } => {
-                capture_pane_lines(buf, *pane, scroll_offset, lines, true);
+                let rows = if scroll_offset == *last_scroll_offset {
+                    *anchor_row..=*anchor_row
+                } else {
+                    ALL_ROWS
+                };
+                capture_pane_lines(buf, *pane, scroll_offset, lines, rows, true);
                 if scroll_offset != *last_scroll_offset {
                     let pane_val = *pane;
                     let a_col = *anchor_col;
@@ -280,7 +290,7 @@ impl DragSelectionState {
                 lines,
                 ..
             } => {
-                capture_pane_lines(buf, *pane, scroll_offset, lines, true);
+                capture_pane_lines(buf, *pane, scroll_offset, lines, ALL_ROWS, true);
                 if scroll_offset != *last_scroll_offset {
                     *cursor_col = last_screen_pos.x.saturating_sub(pane.x);
                     *cursor_row = scroll_offset
@@ -288,8 +298,15 @@ impl DragSelectionState {
                     *last_scroll_offset = scroll_offset;
                 }
             }
-            Self::Selected { pane, lines, .. } => {
-                capture_pane_lines(buf, *pane, scroll_offset, lines, false);
+            Self::Selected {
+                pane,
+                anchor_row,
+                cursor_row,
+                lines,
+                ..
+            } => {
+                let rows = (*anchor_row).min(*cursor_row)..=(*anchor_row).max(*cursor_row);
+                capture_pane_lines(buf, *pane, scroll_offset, lines, rows, false);
             }
         }
     }
@@ -591,11 +608,15 @@ const fn normalize_logical(a: LogicalPoint, b: LogicalPoint) -> (LogicalPoint, L
     }
 }
 
+const ALL_ROWS: RangeInclusive<usize> = 0..=usize::MAX;
+
+/// Snapshots the visible pane rows whose logical row falls inside `rows`.
 fn capture_pane_lines(
     buf: &Buffer,
     pane: Rect,
     scroll_offset: usize,
     lines: &mut BTreeMap<usize, Vec<String>>,
+    rows: RangeInclusive<usize>,
     overwrite: bool,
 ) {
     let effective = pane.intersection(buf.area);
@@ -606,7 +627,7 @@ fn capture_pane_lines(
     for screen_y in effective.y..effective.bottom() {
         let rel_y = usize::from(screen_y.saturating_sub(pane.y));
         let abs_row = scroll_offset.saturating_add(rel_y);
-        if !overwrite && lines.contains_key(&abs_row) {
+        if !rows.contains(&abs_row) || (!overwrite && lines.contains_key(&abs_row)) {
             continue;
         }
         let mut row_cells = Vec::with_capacity(width);
@@ -945,6 +966,47 @@ mod tests {
         assert!(buf_back[(pane.x, pane.y + 4)]
             .modifier
             .contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn plain_click_keeps_one_row_and_selected_never_grows_past_its_range() {
+        let pane = Rect::new(0, 0, 12, 5);
+        let draw_viewport = |scroll: usize| -> Buffer {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 5));
+            for rel_y in 0..pane.height {
+                let text = format!("row {:03}", scroll + usize::from(rel_y));
+                buf.set_string(0, rel_y, text, Style::default());
+            }
+            buf
+        };
+        let captured_rows = |sel: &DragSelectionState| -> Vec<usize> {
+            match sel {
+                DragSelectionState::Pending { lines, .. }
+                | DragSelectionState::Active { lines, .. }
+                | DragSelectionState::Selected { lines, .. } => lines.keys().copied().collect(),
+                DragSelectionState::Idle => Vec::new(),
+            }
+        };
+
+        // A held press snapshots only its anchor row, not the whole pane.
+        let mut sel = DragSelectionState::default();
+        sel.on_down_at(pane, Position::new(0, 1), 0);
+        sel.record_viewport(&draw_viewport(0), 0);
+        sel.record_viewport(&draw_viewport(0), 0);
+        assert_eq!(captured_rows(&sel), vec![1]);
+
+        // Select rows 1..=2 without an Active frame: Selected fills in the missing row 2.
+        assert!(sel.on_drag_at(Position::new(6, 2), 0));
+        assert!(sel.on_up_at(Position::new(6, 2), 0));
+        sel.record_viewport(&draw_viewport(0), 0);
+        assert_eq!(captured_rows(&sel), vec![1, 2]);
+
+        // Scrolling far away with the selection kept must not accumulate more rows.
+        for scroll in (5..500).step_by(5) {
+            sel.record_viewport(&draw_viewport(scroll), scroll);
+        }
+        assert_eq!(captured_rows(&sel), vec![1, 2]);
+        assert_eq!(sel.selected_text().as_deref(), Some("row 001\nrow 002"));
     }
 
     #[test]

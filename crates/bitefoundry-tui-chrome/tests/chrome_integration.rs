@@ -275,7 +275,7 @@ fn ime_text_guard_and_paste_burst_end_to_end() {
 
 #[test]
 fn event_reader_frame_pacer_and_batching_reexports_work_end_to_end() {
-    assert_eq!(FRAME_MIN_INTERVAL, Duration::from_millis(10));
+    assert_eq!(FRAME_MIN_INTERVAL, Duration::from_millis(16));
     assert_eq!(BATCH_TIME_CAP, Duration::from_millis(16));
     assert_eq!(BATCH_EVENT_CAP, 4096);
 

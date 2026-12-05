@@ -23,7 +23,7 @@ pub use pacer::{
     coalesce_pushed_event, earliest_deadline, event_invalidates_hitmap, next_loop_deadline,
     FramePacer, TermEventBacklog, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
-pub use safe_backend::{open_resilient_terminal, SafeCursorBackend};
+pub use safe_backend::{open_resilient_stdout, open_resilient_terminal, SafeCursorBackend};
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

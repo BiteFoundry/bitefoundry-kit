@@ -9,8 +9,8 @@ use ratatui::crossterm::event::{Event, MouseEvent, MouseEventKind};
 
 use super::PasteBurstDetector;
 
-/// Minimum interval between consecutive rendered frames (`10ms` / 100 FPS cap).
-pub const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(10);
+/// Minimum interval between consecutive rendered frames (`16ms` / ~60 FPS cap).
+pub const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Maximum wall-clock duration spent draining a single batch of queued input events (`16ms`).
 pub const BATCH_TIME_CAP: Duration = Duration::from_millis(16);
@@ -18,7 +18,7 @@ pub const BATCH_TIME_CAP: Duration = Duration::from_millis(16);
 /// Maximum number of input events processed in a single batch (`4096`).
 pub const BATCH_EVENT_CAP: usize = 4096;
 
-/// Caps frame rendering to a minimum interval (default [`FRAME_MIN_INTERVAL`], `10ms` / 100 FPS)
+/// Caps frame rendering to a minimum interval (default [`FRAME_MIN_INTERVAL`], `16ms` / ~60 FPS)
 /// without introducing periodic timers when the UI is idle.
 ///
 /// Before the first call to [`FramePacer::mark_rendered`], frames are immediately eligible to render.
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn constants_match_dual_bounded_spec() {
-        assert_eq!(FRAME_MIN_INTERVAL, Duration::from_millis(10));
+        assert_eq!(FRAME_MIN_INTERVAL, Duration::from_millis(16));
         assert_eq!(BATCH_TIME_CAP, Duration::from_millis(16));
         assert_eq!(BATCH_EVENT_CAP, 4096);
     }
@@ -311,25 +311,25 @@ mod tests {
 
         pacer.mark_rendered(t0);
 
-        // Immediately after render: full 10ms remaining.
-        assert_eq!(pacer.next_render_delay(t0), Some(Duration::from_millis(10)));
+        // Immediately after render: full 16ms remaining.
+        assert_eq!(pacer.next_render_delay(t0), Some(Duration::from_millis(16)));
         assert_eq!(
             pacer.next_render_deadline(t0),
-            Some(t0 + Duration::from_millis(10))
+            Some(t0 + Duration::from_millis(16))
         );
 
-        // 4ms later: 6ms remaining.
+        // 4ms later: 12ms remaining.
         let t4 = t0 + Duration::from_millis(4);
-        assert_eq!(pacer.next_render_delay(t4), Some(Duration::from_millis(6)));
+        assert_eq!(pacer.next_render_delay(t4), Some(Duration::from_millis(12)));
         assert_eq!(
             pacer.next_render_deadline(t4),
-            Some(t0 + Duration::from_millis(10))
+            Some(t0 + Duration::from_millis(16))
         );
 
-        // Exactly at 10ms and past 10ms: ready immediately.
-        let t10 = t0 + Duration::from_millis(10);
-        assert_eq!(pacer.next_render_delay(t10), None);
-        assert_eq!(pacer.next_render_deadline(t10), None);
+        // Exactly at 16ms and past 16ms: ready immediately.
+        let t16 = t0 + Duration::from_millis(16);
+        assert_eq!(pacer.next_render_delay(t16), None);
+        assert_eq!(pacer.next_render_deadline(t16), None);
 
         let t25 = t0 + Duration::from_millis(25);
         assert_eq!(pacer.next_render_delay(t25), None);

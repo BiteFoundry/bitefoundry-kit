@@ -2,7 +2,7 @@ use anyhow::Result;
 use bitefoundry_runtime::sanitize_terminal_inline;
 use bitefoundry_theme::{catppuccin_mocha, SemanticStyles};
 use bitefoundry_tui_chrome::{
-    draw_surface_frame, fill_surface, open_resilient_terminal, paint_accent_row,
+    draw_surface_frame, fill_surface, open_resilient_stdout, paint_accent_row,
     render_confirm_modal, ConfirmOutcome, ConfirmSpec, FrameHeader, FrameHint, FrameStyles,
     FrameTab, TerminalGuard, TerminalOptions, ToastLevel, ToastQueue,
 };
@@ -176,7 +176,7 @@ impl TuiState {
 
 pub fn run_tui(store: DemoStore) -> Result<()> {
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
-    let mut terminal = open_resilient_terminal(std::io::stdout())?;
+    let mut terminal = open_resilient_stdout()?;
     let mut state = TuiState::new(store)?;
     while !state.should_quit {
         terminal.draw(|frame| state.draw(frame))?;

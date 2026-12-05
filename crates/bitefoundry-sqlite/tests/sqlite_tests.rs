@@ -212,7 +212,7 @@ fn file_backed_pool_pragmas_concurrent_readers_and_raii_return() {
     assert!(!pool.is_in_memory());
     assert!(!pool.is_readonly());
     assert_eq!(pool.idle_reader_count(), 0);
-    assert_eq!(DEFAULT_READER_POOL_SIZE, 4);
+    assert_eq!(DEFAULT_READER_POOL_SIZE, 2);
 
     // Verify writer PRAGMAs and seed rows
     {
@@ -228,7 +228,7 @@ fn file_backed_pool_pragmas_concurrent_readers_and_raii_return() {
         let cache: i32 = conn
             .query_row("PRAGMA cache_size;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cache, -8000);
+        assert_eq!(cache, -2000);
         let timeout: i64 = conn
             .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
             .unwrap();
@@ -738,6 +738,160 @@ fn contextual_snippet_handles_ascii_cjk_emoji_and_case_folding() {
     assert!(end_snip.starts_with('…'));
     assert!(!end_snip.ends_with('…'));
     assert!(end_snip.contains("final_anchor"));
+}
+
+/// The pre-windowing implementation, kept as the behavioral reference for the snippet tests.
+fn reference_snippet(text: &str, query: &str, max_chars: usize) -> String {
+    let source = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total_chars = source.chars().count();
+    if max_chars == 0 || total_chars <= max_chars {
+        return if max_chars == 0 {
+            String::new()
+        } else {
+            source
+        };
+    }
+    let query_lower = query.trim().to_lowercase();
+    let source_lower = source.to_lowercase();
+    let char_pos = |needle: &str| {
+        (!needle.is_empty())
+            .then(|| source_lower.find(needle))
+            .flatten()
+            .map(|byte| source_lower[..byte].chars().count())
+    };
+    let match_idx = char_pos(&query_lower)
+        .or_else(|| query_lower.split_whitespace().filter_map(char_pos).min())
+        .unwrap_or(0)
+        .min(total_chars - 1);
+    let mut start = match_idx.saturating_sub(max_chars / 2);
+    let end = (start + max_chars).min(total_chars);
+    if end - start < max_chars {
+        start = end.saturating_sub(max_chars);
+    }
+    let window: String = source.chars().skip(start).take(end - start).collect();
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(window.trim());
+    if end < total_chars {
+        out.push('…');
+    }
+    out
+}
+
+#[test]
+fn contextual_snippet_matches_reference_across_positions_scripts_and_widths() {
+    let filler = "lorem ipsum   dolor\tsit amet,\nconsectetur  adipiscing elit ";
+    let korean = "가나다라 마바사  아자차카\n타파하 회의록 정리 ";
+    let texts = [
+        format!("NEEDLE at start {}", filler.repeat(12)),
+        format!("{} mid Needle here {}", filler.repeat(9), filler.repeat(9)),
+        format!("  {}\n\n the end needle", filler.repeat(15)),
+        format!(
+            "{}nee\n dle split by whitespace {}",
+            filler.repeat(6),
+            filler.repeat(6)
+        ),
+        format!(
+            "{} 핵심  회의록🚀 요약 {}",
+            korean.repeat(10),
+            korean.repeat(10)
+        ),
+        format!(
+            "{} alpha {} beta {}",
+            "x ".repeat(40),
+            "y ".repeat(7),
+            "z ".repeat(40)
+        ),
+        filler.repeat(4),
+        "short   text\n".to_string(),
+        "   \n\t ".to_string(),
+    ];
+    let queries = [
+        "needle",
+        "NEEDLE at",
+        "mid needle",
+        "the  end",
+        "nee dle",
+        "핵심 회의록",
+        "회의록🚀",
+        "missing beta",
+        "absent",
+        "amet,",
+        "  ",
+        "",
+    ];
+    for text in &texts {
+        for query in queries {
+            for max_chars in [1, 2, 7, 24, 40, 200, 5000] {
+                assert_eq!(
+                    build_contextual_snippet(text, query, max_chars),
+                    reference_snippet(text, query, max_chars),
+                    "text={text:?} query={query:?} max_chars={max_chars}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn contextual_snippet_on_100kb_body_stays_windowed_and_fast() {
+    let mut body = "회의록 본문 line of ordinary body text.\n".repeat(2_600);
+    assert!(body.len() > 100 * 1024);
+    body.push_str("the Final_Anchor sits at the very end");
+
+    let started = std::time::Instant::now();
+    let snip = build_contextual_snippet(&body, "final_anchor", 80);
+    let missing = build_contextual_snippet(&body, "not-in-the-body", 80);
+    let elapsed = started.elapsed();
+
+    assert_eq!(snip, reference_snippet(&body, "final_anchor", 80));
+    assert!(snip.starts_with('…') && snip.contains("Final_Anchor"));
+    assert_eq!(snip.chars().count(), 81);
+    assert!(missing.starts_with("회의록 본문") && missing.ends_with('…'));
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+}
+
+#[test]
+fn lean_defaults_writer_without_mmap_and_soft_heap_limit() {
+    let cfg = SqlitePoolConfig::default();
+    assert_eq!(cfg.reader_pool_size, 2);
+    assert_eq!(cfg.cache_size_kib, -2_000);
+    assert_eq!(cfg.mmap_size_bytes, 32 * 1024 * 1024);
+
+    let dir = tempdir().unwrap();
+    let pool = SqlitePool::open(dir.path().join("lean.db")).unwrap();
+    let pragma = |conn: &rusqlite::Connection, name: &str| -> i64 {
+        conn.query_row(&format!("PRAGMA {name};"), [], |r| r.get(0))
+            .unwrap()
+    };
+    {
+        let writer = pool.write_conn();
+        assert_eq!(pragma(&writer, "cache_size"), -2_000);
+        assert_eq!(pragma(&writer, "mmap_size"), 0);
+        assert_eq!(pragma(&writer, "soft_heap_limit"), 32 * 1024 * 1024);
+        writer
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+    }
+    let reader = pool.read_conn().unwrap();
+    assert!(reader.is_pooled());
+    assert_eq!(pragma(&reader, "cache_size"), -2_000);
+    assert_eq!(pragma(&reader, "soft_heap_limit"), 32 * 1024 * 1024);
+    drop(reader);
+
+    // Without a reader pool the writer serves reads, so it keeps the configured mmap.
+    let solo = SqlitePool::open_with_config(
+        dir.path().join("solo.db"),
+        SqlitePoolConfig {
+            reader_pool_size: 0,
+            mmap_size_bytes: 1024 * 1024,
+            ..SqlitePoolConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pragma(&solo.write_conn(), "mmap_size"), 1024 * 1024);
 }
 
 #[test]

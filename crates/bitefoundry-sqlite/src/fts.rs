@@ -202,66 +202,101 @@ pub fn build_contextual_snippet(text: &str, query: &str, max_chars: usize) -> St
         return String::new();
     }
 
-    let source = normalize_whitespace(text);
-    let total_chars = source.chars().count();
-    if total_chars <= max_chars {
-        return source;
+    // `text` is only walked lazily below: a large document body is never copied or
+    // lowercased as a whole, only the `max_chars` window around the match is built.
+    let mut probe = normalized_chars(text);
+    let head: String = probe.by_ref().take(max_chars).collect();
+    if probe.next().is_none() {
+        return head;
     }
 
-    let query_lower = query.trim().to_lowercase();
-    let source_lower = source.to_lowercase();
-    let match_char_idx = find_lower_char_pos(&source_lower, &query_lower)
-        .or_else(|| {
-            query_lower
-                .split_whitespace()
-                .filter_map(|tok| find_lower_char_pos(&source_lower, tok))
-                .min()
-        })
-        .unwrap_or(0)
-        .min(total_chars.saturating_sub(1));
+    let match_byte = find_anchor(text, &query.trim().to_lowercase())
+        .unwrap_or(text.len() - text.trim_start().len());
 
-    let half = max_chars / 2;
-    let mut start = match_char_idx.saturating_sub(half);
-    let end = (start + max_chars).min(total_chars);
-    if end - start < max_chars {
-        start = end.saturating_sub(max_chars);
+    // Up to `max_chars` normalized chars on each side of the match (`lead` nearest first).
+    let (before, after) = text.split_at(match_byte);
+    let lead: Vec<char> = normalized_chars_rev(before).take(max_chars).collect();
+    let tail: Vec<char> = normalized_chars(after).take(max_chars + 1).collect();
+
+    let mut left = (max_chars / 2).min(lead.len());
+    let right = (max_chars - left).min(tail.len());
+    if left + right < max_chars {
+        left = (max_chars - right).min(lead.len());
     }
 
-    let start_byte = source
-        .char_indices()
-        .nth(start)
-        .map_or(source.len(), |(b, _)| b);
-    let end_byte = source
-        .char_indices()
-        .nth(end)
-        .map_or(source.len(), |(b, _)| b);
-
-    let mut out = String::with_capacity(end_byte.saturating_sub(start_byte) + 8);
-    if start > 0 {
+    let window: String = lead[..left].iter().rev().chain(&tail[..right]).collect();
+    let mut out = String::with_capacity(window.len() + 8);
+    if left < lead.len() {
         out.push('…');
     }
-    out.push_str(source[start_byte..end_byte].trim());
-    if end < total_chars {
+    out.push_str(window.trim());
+    if right < tail.len() {
         out.push('…');
     }
     out
 }
 
-fn normalize_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for word in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+/// Chars of `text` with every whitespace run collapsed to one space and the ends trimmed.
+fn normalized_chars(text: &str) -> impl Iterator<Item = char> + '_ {
+    let mut rest = text.trim_start().chars();
+    std::iter::from_fn(move || {
+        let ch = rest.next()?;
+        if !ch.is_whitespace() {
+            return Some(ch);
         }
-        out.push_str(word);
-    }
-    out
+        rest = rest.as_str().trim_start().chars();
+        (!rest.as_str().is_empty()).then_some(' ')
+    })
 }
 
-fn find_lower_char_pos(haystack_lower: &str, needle_lower: &str) -> Option<usize> {
-    if needle_lower.is_empty() {
-        return None;
+/// The normalized chars that precede a match starting right after `before`, nearest first.
+fn normalized_chars_rev(before: &str) -> impl Iterator<Item = char> + '_ {
+    let mut rest = before.chars();
+    // Whitespace right before the match separates it from the previous word; whitespace
+    // with nothing in front of it is the trimmed start of the text.
+    std::iter::from_fn(move || {
+        let ch = rest.next_back()?;
+        if !ch.is_whitespace() {
+            return Some(ch);
+        }
+        rest = rest.as_str().trim_end().chars();
+        (!rest.as_str().is_empty()).then_some(' ')
+    })
+}
+
+/// Byte offset in `text` the snippet centers on: the first case-insensitive match of the
+/// whole `query_lower` in the whitespace-normalized text, else the earliest match of any of
+/// its whitespace-separated tokens.
+fn find_anchor(text: &str, query_lower: &str) -> Option<usize> {
+    let tokens: Vec<(char, &str)> = query_lower
+        .split_whitespace()
+        .filter_map(|token| Some((token.chars().next()?, token)))
+        .collect();
+    // The query is trimmed, so it starts with its first token.
+    let (query_head, _) = *tokens.first()?;
+    let matches_at = |offset: usize, needle: &str| {
+        let mut hay = normalized_chars(&text[offset..]).flat_map(char::to_lowercase);
+        needle.chars().all(|ch| hay.next() == Some(ch))
+    };
+
+    let mut token_match = None;
+    for (offset, ch) in text.char_indices() {
+        let head = if ch.is_ascii() {
+            ch.to_ascii_lowercase()
+        } else {
+            ch.to_lowercase().next().unwrap_or(ch)
+        };
+        if head == query_head && matches_at(offset, query_lower) {
+            return Some(offset);
+        }
+        if tokens.len() > 1
+            && token_match.is_none()
+            && tokens
+                .iter()
+                .any(|&(first, token)| first == head && matches_at(offset, token))
+        {
+            token_match = Some(offset);
+        }
     }
-    let byte_idx = haystack_lower.find(needle_lower)?;
-    Some(haystack_lower[..byte_idx].chars().count())
+    token_match
 }

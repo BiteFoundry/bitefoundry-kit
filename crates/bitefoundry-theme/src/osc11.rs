@@ -11,6 +11,7 @@
 //! sequences or blocking.
 
 use std::io::IsTerminal;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::builtin::{builtin_theme, is_no_color_env, midnight_dark};
@@ -91,6 +92,15 @@ pub fn probe_terminal_brightness(_timeout: Duration) -> Option<TerminalBrightnes
         return None;
     }
     None
+}
+
+/// [`probe_terminal_brightness`] with [`DEFAULT_OSC11_TIMEOUT`], probed once per process.
+///
+/// `"editorial-auto"` resolves through this, so resolving it again (theme preview, catalog
+/// lookups) never blocks on the terminal a second time.
+pub(crate) fn cached_terminal_brightness() -> Option<TerminalBrightness> {
+    static BRIGHTNESS: OnceLock<Option<TerminalBrightness>> = OnceLock::new();
+    *BRIGHTNESS.get_or_init(|| probe_terminal_brightness(DEFAULT_OSC11_TIMEOUT))
 }
 
 /// Selects `light_id` when `brightness` is `Some(TerminalBrightness::Light)`,

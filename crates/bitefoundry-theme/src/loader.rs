@@ -160,8 +160,9 @@ pub fn default_theme_dirs(app_config_dir: &Path) -> Vec<PathBuf> {
 /// - Optional `[palette]` table mapping symbolic color names to `#rrggbb` / ANSI color specs.
 /// - Role overrides at top-level or inside `[roles]` (accepting both `snake_case` and `kebab-case`).
 pub fn parse_theme_toml(id_fallback: &str, toml_str: &str) -> Result<ThemeEntry, ThemeLoadError> {
-    let header: ThemeHeader = toml::from_str(toml_str).map_err(ThemeLoadError::Toml)?;
     let root: toml::Table = toml::from_str(toml_str).map_err(ThemeLoadError::Toml)?;
+    // The header comes out of the already-parsed table rather than a second text parse.
+    let header: ThemeHeader = root.clone().try_into().map_err(ThemeLoadError::Toml)?;
 
     let base_name = header.base.as_deref().unwrap_or("default");
     let mut tokens = builtin_theme(base_name)
@@ -306,8 +307,7 @@ pub fn resolve_from_catalog(catalog: &ThemeCatalog, name: &str) -> Option<ThemeT
         return Some(entry.tokens.clone());
     }
     if resolve_builtin_alias(name) == "editorial-auto" {
-        let brightness =
-            crate::osc11::probe_terminal_brightness(crate::osc11::DEFAULT_OSC11_TIMEOUT);
+        let brightness = crate::osc11::cached_terminal_brightness();
         let target =
             crate::osc11::resolve_auto_theme_id(brightness, "editorial-dark", "editorial-light");
         if let Some(entry) = catalog.get(target) {
@@ -611,6 +611,39 @@ bg-sidebar = "indexed(234)"
         // Unspecified fields inherit from `default` (terminal inherit).
         assert_eq!(entry.tokens.bg_canvas, Color::Reset);
         assert_eq!(entry.tokens.fg_primary, Color::Reset);
+    }
+
+    #[test]
+    fn header_fields_keep_their_meaning_and_type_errors() {
+        let entry = parse_theme_toml(
+            "fallback_id",
+            "name = \"  Paper  \"\nbase = \"nord\"\nis_light = true\n\n[palette]\nInk = \"#010203\"\n\n[roles]\naccent = \"ink\"\n",
+        )
+        .unwrap();
+        assert_eq!(entry.id, "fallback-id");
+        assert_eq!(entry.label, "Paper");
+        assert!(entry.is_light && entry.tokens.is_light);
+        assert_eq!(entry.tokens.accent, Color::Rgb(1, 2, 3));
+        assert_eq!(entry.tokens.error, builtin::nord().error);
+
+        // No header at all: label derives from the id, base defaults to `default`.
+        let bare = parse_theme_toml("bare_theme", "accent = \"#0a0b0c\"\n").unwrap();
+        assert_eq!(bare.label, "Bare Theme");
+        assert_eq!(bare.tokens.bg_canvas, Color::Reset);
+
+        // Wrongly typed header fields and broken TOML are still `Toml` errors.
+        for bad in [
+            "name = 5\n",
+            "base = true\n",
+            "is_light = \"yes\"\n",
+            "[palette]\nink = 3\n",
+            "name = \n",
+        ] {
+            assert!(
+                matches!(parse_theme_toml("bad", bad), Err(ThemeLoadError::Toml(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

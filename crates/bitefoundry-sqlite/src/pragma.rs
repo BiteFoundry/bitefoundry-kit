@@ -8,6 +8,10 @@ use rusqlite::{Connection, Error, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::pool::SqlitePoolConfig;
 
+/// Process-wide SQLite soft heap limit (32 MiB): page caches and `temp_store = MEMORY`
+/// sorts shrink back toward it instead of growing without bound.
+const SOFT_HEAP_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
+
 /// Signature of a single versioned schema migration step executed inside an immediate transaction.
 pub type MigrationFn = fn(&Transaction<'_>) -> Result<()>;
 
@@ -22,6 +26,7 @@ pub type MigrationFn = fn(&Transaction<'_>) -> Result<()>;
 /// - `PRAGMA temp_store = MEMORY`
 /// - `PRAGMA cache_size`
 /// - `PRAGMA mmap_size`
+/// - `PRAGMA soft_heap_limit` (32 MiB, process-wide)
 /// - `set_prepared_statement_cache_capacity`
 pub fn apply_writer_pragmas(conn: &Connection, cfg: &SqlitePoolConfig) -> rusqlite::Result<()> {
     apply_writer_pragmas_with_journal(conn, cfg, false)
@@ -70,6 +75,7 @@ pub(crate) fn apply_writer_pragmas_with_journal(
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = {cache_size};
         PRAGMA mmap_size = {mmap_size};
+        PRAGMA soft_heap_limit = {SOFT_HEAP_LIMIT_BYTES};
         "
     ))
 }
@@ -110,6 +116,7 @@ pub fn quarantine_corrupt_db(path: &Path) -> std::io::Result<PathBuf> {
 /// - `PRAGMA temp_store = MEMORY`
 /// - `PRAGMA cache_size`
 /// - `PRAGMA mmap_size`
+/// - `PRAGMA soft_heap_limit` (32 MiB, process-wide)
 /// - `set_prepared_statement_cache_capacity`
 pub fn apply_reader_pragmas(conn: &Connection, cfg: &SqlitePoolConfig) -> rusqlite::Result<()> {
     conn.set_prepared_statement_cache_capacity(cfg.stmt_cache_capacity);
@@ -124,6 +131,7 @@ pub fn apply_reader_pragmas(conn: &Connection, cfg: &SqlitePoolConfig) -> rusqli
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = {cache_size};
         PRAGMA mmap_size = {mmap_size};
+        PRAGMA soft_heap_limit = {SOFT_HEAP_LIMIT_BYTES};
         "
     ))
 }

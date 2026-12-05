@@ -30,7 +30,7 @@ use bitefoundry_theme::{
 };
 use bitefoundry_tui_chrome::{
     apply_backdrop_scrim, draw_elevated_card, draw_surface_frame, fill_surface,
-    open_resilient_terminal, paint_accent_row, FrameHeader, FrameHint, FrameStyles, FrameTab,
+    open_resilient_stdout, paint_accent_row, FrameHeader, FrameHint, FrameStyles, FrameTab,
     SyncGuard, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::HitMap;
@@ -826,7 +826,7 @@ fn main() -> Result<()> {
 
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let detected_caps = probe_terminal_graphics_caps(ImageProtocolPreference::Auto);
-    let mut terminal = open_resilient_terminal(io::stdout())?;
+    let mut terminal = open_resilient_stdout()?;
     let mut app = DemoApp::new(detected_caps);
 
     loop {
