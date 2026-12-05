@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bitefoundry_sqlite::{run_migrations, SqlitePool};
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +9,13 @@ pub struct Item {
     pub id: i64,
     pub title: String,
     pub body: String,
+}
+
+/// Why [`DemoStore::create`] failed: bad caller input or a storage failure.
+#[derive(Debug)]
+pub enum CreateError {
+    EmptyTitle,
+    Storage(anyhow::Error),
 }
 
 #[derive(Clone, Debug)]
@@ -72,16 +79,17 @@ impl DemoStore {
         })
     }
 
-    pub fn create(&self, title: &str, body: &str) -> Result<Item> {
+    pub fn create(&self, title: &str, body: &str) -> Result<Item, CreateError> {
         let (title, body) = (title.trim(), body.trim());
         if title.is_empty() {
-            bail!("title must not be empty");
+            return Err(CreateError::EmptyTitle);
         }
         let conn = self.pool.write_conn();
         conn.execute(
             "INSERT INTO items (title, body) VALUES (?1, ?2)",
             [title, body],
-        )?;
+        )
+        .map_err(|e| CreateError::Storage(e.into()))?;
         Ok(Item {
             id: conn.last_insert_rowid(),
             title: title.into(),

@@ -58,6 +58,13 @@ jobs:
         run: cargo nextest run --workspace --cargo-profile ci --all-features --all-targets
       - name: Doc tests (all-features)
         run: cargo test --workspace --profile ci --all-features --doc
+      # examples/skeleton enables bitefoundry-serve/mcp, which hides the default build from
+      # every workspace-wide run above, so check that build on its own.
+      - name: bitefoundry-serve without default features
+        run: |
+          cargo check -p bitefoundry-serve --profile ci --locked --no-default-features --all-targets
+          cargo clippy -p bitefoundry-serve --profile ci --no-default-features --all-targets -- -D warnings
+          cargo nextest run -p bitefoundry-serve --cargo-profile ci --no-default-features --all-targets
 
   smoke-apps:
     name: Smoke ${{ matrix.app }}
@@ -113,5 +120,35 @@ jobs:
               printf '%s = { path = "%s" }\n' "$name" "$dir"
             done
           } >> Cargo.toml
+          # Cargo ignores a patch whose version differs from the git tag in the app's
+          # Cargo.lock, so unlock the kit packages to let the patch resolve.
+          pkgs=()
+          for dir in ../bitefoundry-kit/crates/*; do
+            name=$(basename "$dir")
+            if grep -qx "name = \"$name\"" Cargo.lock; then pkgs+=(-p "$name"); fi
+          done
+          cargo update "${pkgs[@]}"
           # [patch] changes Cargo dependency resolution, so --locked cannot be used here.
+          # Fail unless every bitefoundry-* dependency resolves to this checkout's crates at
+          # its workspace version (an unused patch silently keeps the git tag).
+          cargo metadata --format-version 1 > ../cargo-metadata.json
+          python3 - ../cargo-metadata.json <<'PY'
+          import json, os, sys, tomllib
+          kit = os.path.realpath("../bitefoundry-kit")
+          with open(os.path.join(kit, "Cargo.toml"), "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          with open(sys.argv[1], encoding="utf-8") as f:
+              meta = json.load(f)
+          crates = os.path.join(kit, "crates") + os.sep
+          members = set(meta["workspace_members"])
+          deps = [p for p in meta["packages"]
+                  if p["name"].startswith("bitefoundry-") and p["id"] not in members]
+          wrong = [f'{p["name"]} {p["version"]} {p["manifest_path"]}' for p in deps
+                   if p["version"] != version
+                   or not os.path.realpath(p["manifest_path"]).startswith(crates)]
+          if not deps or wrong:
+              sys.exit(f"expected bitefoundry-* deps from {crates} at {version}; "
+                       f"resolved {len(deps)}, wrong: {wrong}")
+          print(f"{len(deps)} bitefoundry-* deps resolved to the candidate {version} checkout")
+          PY
           cargo check --profile ci --all-targets
