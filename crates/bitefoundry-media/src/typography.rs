@@ -1,8 +1,24 @@
 //! Selective desktop-grade typography slots rendered via system fonts (`resvg`) and emitted over
 //! terminal pixel protocols (Kitty, iTerm2, Sixel) with automatic fallback to native cell text.
 //!
-//! Designed for high-impact typographic slots (H1/H2 document titles, hero KPI numbers, editorial
-//! pull quotes) while keeping body copy, lists, inputs, and chrome as 100% native terminal text.
+//! # Integration Contract for BiteFoundry Apps (v0.8.0)
+//! - **Scope**: Fixed, non-scrolling masthead slots only (document/email/page titles). Do not use
+//!   for in-flow scrollable headings or body copy.
+//! - **Opt-in default**: Gate behind an opt-in config flag (`typography = "off"` by default).
+//! - **Single pixel pipeline**: Share one [`crate::PixelLayerTracker`] and one `desired` slice with
+//!   all other inline/preview pixel placements so Kitty `d=A` cleanup never clobbers sibling slots.
+//! - **Dedicated cache**: Keep a small separate [`DecodedImageCache::with_limits`] (e.g. `1 MiB, 32`)
+//!   so window-resize tiles never evict decoded inline/attachment images.
+//! - **Layout parity & copy**: Keep the slot `Rect` height identical in pixel and fallback modes,
+//!   and always draw native fallback text into the Ratatui buffer underneath so drag-copy and
+//!   headless `insta` snapshots work identically.
+//! - **Sixel surface rule**: Only pass `bg: Some(rgb)` when the terminal cells underneath are
+//!   painted with a real `Color::Rgb` tonal surface (never guess for `Color::Reset`); Sixel also
+//!   requires `caps.cell_px_exact`.
+//! - **Overlay & selection safety**: Omit the slot from `desired` whenever a modal, toast, or mouse
+//!   selection highlight overlaps its `Rect`.
+//! - **Zero-stall startup**: Call [`crate::prewarm_fonts`] once at TUI startup; until fonts finish
+//!   loading in the background, [`render_typo_slot`] returns `Ok(None)` immediately (native fallback).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -11,29 +27,39 @@ use anyhow::Result;
 use ratatui_core::layout::Rect;
 
 use crate::cache::DecodedImageCache;
-use crate::protocol::{
-    compute_sixel_safe_pixel_height, ActivePixelGraphic, TerminalGraphicsCaps,
-    TerminalImageProtocol, DEFAULT_PREVIEW_BG_RGB, MAX_RENDER_PX_H, MAX_RENDER_PX_W,
-};
+use crate::protocol::{ActivePixelGraphic, TerminalGraphicsCaps};
 
 #[cfg(feature = "svg-graphics")]
 use crate::{
-    halfblock::render_rgba_to_halfblock_lines,
     kitty::{choose_kitty_fit_axis, encode_iterm2_tui_payload, encode_kitty_tui_payload},
+    protocol::{
+        compute_sixel_safe_pixel_height, TerminalImageProtocol, MAX_RENDER_PX_H, MAX_RENDER_PX_W,
+    },
     render::RenderedTerminalImage,
     sixel::encode_sixel_rgba,
-    sniff::shared_fontdb,
+    sniff::{prewarm_fonts, try_shared_fontdb},
 };
 
+/// Minimum slot height in terminal rows. 1-row slots render smaller than native terminal text
+/// and can produce sub-12px Sixel bands.
+pub const MIN_TYPO_SLOT_ROWS: u16 = 2;
+
+/// Minimum slot height in pixels required before rasterizing desktop typography.
+pub const MIN_TYPO_SLOT_PX_H: u32 = 28;
+
+/// Hard upper cap on input Unicode scalar values shaped per slot (guards against massive
+/// untrusted titles stalling shaping/layout).
+pub const MAX_TYPO_INPUT_CHARS: usize = 512;
+
 /// Semantic desktop font role with curated cross-platform system font fallback stacks
-/// (Windows, macOS, Linux, including Korean/CJK fallbacks).
+/// (Windows, macOS, Linux, including Korean/CJK stacks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole<'a> {
     /// Modern proportional sans-serif for hero headings and document titles.
     DisplaySans,
-    /// Editorial serif for magazine-style headings and pull quotes.
+    /// Editorial serif for magazine-style headings and mastheads.
     EditorialSerif,
-    /// Clean UI sans-serif for compact subheadings and cards.
+    /// Clean UI sans-serif for compact headers and cards.
     UiSans,
     /// Geometric / humanist condensed sans for dashboards and KPI callouts.
     GeometricSans,
@@ -44,25 +70,55 @@ pub enum FontRole<'a> {
 }
 
 impl<'a> FontRole<'a> {
-    /// Returns the ordered CSS `font-family` stack for this role.
+    /// Returns the ordered CSS `font-family` stack for Latin-first text.
     pub fn css_stack(self) -> &'a str {
         match self {
             Self::DisplaySans => {
                 "Pretendard, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, sans-serif"
             }
             Self::EditorialSerif => {
-                "Newsreader, Georgia, Charter, Times New Roman, Batang, AppleMyungjo, Noto Serif CJK KR, serif"
+                "Newsreader, Georgia, Charter, Times New Roman, RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, serif"
             }
             Self::UiSans => {
                 "Pretendard, Segoe UI Variable Text, SF Pro Text, Inter, Segoe UI, Malgun Gothic, Noto Sans CJK KR, sans-serif"
             }
             Self::GeometricSans => {
-                "Bahnschrift, Avenir Next, Futura, Trebuchet MS, Malgun Gothic, sans-serif"
+                "Bahnschrift, Avenir Next, Futura, Trebuchet MS, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, sans-serif"
             }
             Self::MonoDisplay => {
-                "Cascadia Code, JetBrains Mono, Fira Code, D2Coding, Consolas, monospace"
+                "Cascadia Code, JetBrains Mono, Fira Code, D2Coding, Consolas, Malgun Gothic, monospace"
             }
             Self::Custom(stack) => stack,
+        }
+    }
+
+    /// Returns the CJK-prioritized CSS `font-family` stack used when the slot text contains
+    /// Korean Hangul, Kana, or CJK ideographs so CJK headings use harmonious weights/styles
+    /// instead of falling back to an arbitrary system face.
+    pub fn cjk_css_stack(self) -> &'a str {
+        match self {
+            Self::DisplaySans | Self::UiSans => {
+                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, sans-serif"
+            }
+            Self::EditorialSerif => {
+                "RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, Newsreader, Georgia, Charter, Times New Roman, serif"
+            }
+            Self::GeometricSans => {
+                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Bahnschrift, Avenir Next, Futura, Trebuchet MS, sans-serif"
+            }
+            Self::MonoDisplay => {
+                "D2Coding, Malgun Gothic, Cascadia Code, JetBrains Mono, Fira Code, Consolas, monospace"
+            }
+            Self::Custom(stack) => stack,
+        }
+    }
+
+    /// Returns the effective CSS `font-family` stack for `text` (CJK-first when CJK is present).
+    pub fn effective_css_stack(self, text: &str) -> &'a str {
+        if contains_cjk(text) {
+            self.cjk_css_stack()
+        } else {
+            self.css_stack()
         }
     }
 
@@ -79,46 +135,43 @@ impl<'a> FontRole<'a> {
     }
 }
 
-/// Configuration for a single desktop-typography slot rendered into a terminal cell `Rect`.
+/// Configuration for a single fixed desktop-typography masthead slot rendered into a terminal
+/// cell `Rect`.
 #[derive(Debug, Clone)]
 pub struct TypoSlot<'a> {
-    /// Visible text to render (single line, clipped cleanly to the slot width).
+    /// Visible text to render (single line; long titles fade cleanly at the right edge when `bg`
+    /// is opaque).
     pub text: &'a str,
-    /// Optional smaller subtitle/eyebrow rendered to the right or omitted when `None`.
-    pub badge: Option<&'a str>,
     /// Semantic or custom desktop font family stack.
     pub font: FontRole<'a>,
     /// CSS font weight (`400` normal, `600` semibold, `700` bold).
     pub weight: u16,
     /// Render in italic slant when supported by the resolved font face.
     pub italic: bool,
-    /// Font height relative to the slot's pixel height (`0.40..=0.90`, default `0.66`).
+    /// Font height relative to the slot's pixel height (`0.35..=0.90`, default `0.66`).
     pub scale: f32,
-    /// Optional letter spacing in pixels (e.g. `-0.5` for tight display headlines).
+    /// Optional letter spacing in pixels (e.g. `-0.4` for tight display headlines).
     pub letter_spacing_px: f32,
     /// Foreground text RGB.
     pub fg: (u8, u8, u8),
     /// Surface background RGB.
     ///
-    /// On Sixel, passing the exact opaque tonal surface RGB (e.g. `bar_surface_bg` or
-    /// `elevated_surface_bg`) pre-composites anti-aliased edges cleanly with zero alpha fringe.
-    /// On Kitty/iTerm2, `None` produces a transparent RGBA PNG.
+    /// - On **Sixel**, must be `Some(rgb)` matching the exact opaque tonal surface painted beneath
+    ///   the slot (if `None`, [`render_typo_slot`] returns `Ok(None)` instead of guessing).
+    /// - On **Kitty / iTerm2**, `None` emits a transparent RGBA PNG; `Some(rgb)` fills the slot
+    ///   surface and enables a smooth right-edge overflow fade.
     pub bg: Option<(u8, u8, u8)>,
-    /// Optional crisp vector left accent bar RGB (3px rounded vertical pill).
+    /// Optional crisp vector left accent bar RGB (3.5px rounded vertical pill).
     pub accent_bar: Option<(u8, u8, u8)>,
     /// Left horizontal inset in pixels.
     pub pad_x_px: f32,
-    /// When `false` (recommended default), returns `Ok(None)` on Halfblock terminals so the
-    /// caller cleanly falls back to native terminal text instead of blurry halfblocks.
-    pub allow_halfblock: bool,
 }
 
 impl<'a> TypoSlot<'a> {
-    /// Creates a bold display heading slot with sensible defaults.
+    /// Creates a bold display masthead heading slot with sensible defaults.
     pub fn heading(text: &'a str, fg: (u8, u8, u8), bg: Option<(u8, u8, u8)>) -> Self {
         Self {
             text,
-            badge: None,
             font: FontRole::DisplaySans,
             weight: 700,
             italic: false,
@@ -128,11 +181,10 @@ impl<'a> TypoSlot<'a> {
             bg,
             accent_bar: None,
             pad_x_px: 6.0,
-            allow_halfblock: false,
         }
     }
 
-    /// Creates an editorial italic serif pull-quote slot with an optional accent bar.
+    /// Creates an editorial italic serif masthead/quote slot with an optional accent bar.
     pub fn quote(
         text: &'a str,
         fg: (u8, u8, u8),
@@ -141,7 +193,6 @@ impl<'a> TypoSlot<'a> {
     ) -> Self {
         Self {
             text,
-            badge: None,
             font: FontRole::EditorialSerif,
             weight: 400,
             italic: true,
@@ -151,18 +202,100 @@ impl<'a> TypoSlot<'a> {
             bg,
             accent_bar,
             pad_x_px: 12.0,
-            allow_halfblock: false,
         }
     }
 }
 
-/// Resolves the first actually-installed OS font family name matching `role`'s fallback stack.
+/// Returns `true` when `text` contains Korean Hangul, Kana, or CJK unified ideographs.
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11FF
+                | 0x3040..=0x30FF
+                | 0x3130..=0x318F
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+        )
+    })
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+/// Returns `true` if `c` is supported by our curated desktop-font stacks.
 ///
-/// Useful for diagnostics and status indicators showing which real system font is active.
+/// Emoji, ZWJ/ZWNJ, variation selectors, private-use/non-character codepoints, and exotic scripts
+/// return `false` so [`render_typo_slot`] cleanly falls back to native terminal rendering (`Ok(None)`)
+/// instead of triggering slow system-wide fallback scans or tofu glyphs.
+fn is_supported_typo_char(c: char) -> bool {
+    if is_bidi_control(c) || c.is_control() {
+        // Stripped or replaced with space during sanitization; never triggers fallback.
+        return true;
+    }
+    let cp = c as u32;
+    // Reject ZWJ/ZWNJ, variation selectors, non-characters, surrogates, and astral emoji blocks.
+    if matches!(
+        cp,
+        0x200B..=0x200D
+            | 0xFE00..=0xFE0F
+            | 0xFDD0..=0xFDEF
+            | 0xFFFE..=0xFFFF
+            | 0x10000..=0x10FFFF
+    ) {
+        return false;
+    }
+    matches!(
+        cp,
+        // Basic Latin printable
+        0x0020..=0x007E
+            // Latin-1 Supplement + Latin Extended-A/B
+            | 0x00A0..=0x024F
+            // Greek & Coptic
+            | 0x0370..=0x03FF
+            // Cyrillic
+            | 0x0400..=0x04FF
+            // Hangul Jamo
+            | 0x1100..=0x11FF
+            // General Punctuation (excluding ZWJ/bidi handled above)
+            | 0x2000..=0x206F
+            // Currency, Letterlike, Number Forms, Arrows, Math Operators
+            | 0x20A0..=0x22FF
+            // CJK Symbols/Punctuation, Hiragana, Katakana
+            | 0x3000..=0x30FF
+            // Hangul Compatibility Jamo
+            | 0x3130..=0x318F
+            // CJK Extension A & Unified Ideographs
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            // Hangul Syllables
+            | 0xAC00..=0xD7AF
+            // CJK Compatibility Ideographs
+            | 0xF900..=0xFAFF
+            // Halfwidth & Fullwidth ASCII/Punctuation
+            | 0xFF01..=0xFF60
+    )
+}
+
+/// Returns `true` when `text` contains emoji, ZWJ sequences, or scripts outside our curated font
+/// stacks and should fall back to native terminal rendering (`Ok(None)`).
+pub fn has_unsupported_typo_chars(text: &str) -> bool {
+    text.chars().any(|c| !is_supported_typo_char(c))
+}
+
+/// Resolves the first actually-installed OS font family name matching `role`'s effective stack for
+/// `sample_text`. Non-blocking: returns `None` until the shared font database has finished loading.
 #[cfg(feature = "svg-graphics")]
-pub fn resolve_installed_font_name(role: FontRole<'_>) -> Option<String> {
-    let db = shared_fontdb();
-    for candidate in role.css_stack().split(',').map(str::trim) {
+pub fn resolve_installed_font_name(role: FontRole<'_>, sample_text: &str) -> Option<String> {
+    let db = try_shared_fontdb()?;
+    let stack = role.effective_css_stack(sample_text);
+    for candidate in stack.split(',').map(str::trim) {
         if matches!(
             candidate.to_ascii_lowercase().as_str(),
             "sans-serif" | "serif" | "monospace" | "cursive" | "fantasy" | ""
@@ -181,39 +314,27 @@ pub fn resolve_installed_font_name(role: FontRole<'_>) -> Option<String> {
 }
 
 #[cfg(not(feature = "svg-graphics"))]
-pub fn resolve_installed_font_name(_role: FontRole<'_>) -> Option<String> {
+pub fn resolve_installed_font_name(_role: FontRole<'_>, _sample_text: &str) -> Option<String> {
     None
 }
 
-/// Lists curated installed system font families on this host (deduplicated, sorted) suitable for
-/// interactive typography previews.
-#[cfg(feature = "svg-graphics")]
-pub fn installed_font_families(limit: usize) -> Vec<String> {
-    let db = shared_fontdb();
-    let mut names: Vec<String> = Vec::new();
-    for face in db.faces() {
-        if let Some((fam, _)) = face.families.first() {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(fam)) {
-                names.push(fam.clone());
-            }
-        }
+fn cap_input_chars(text: &str, max_chars: usize) -> &str {
+    let cap = max_chars.clamp(1, MAX_TYPO_INPUT_CHARS);
+    match text.char_indices().nth(cap) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
     }
-    names.sort_by_key(|s| s.to_ascii_lowercase());
-    names.truncate(limit);
-    names
-}
-
-#[cfg(not(feature = "svg-graphics"))]
-pub fn installed_font_families(_limit: usize) -> Vec<String> {
-    Vec::new()
 }
 
 /// Computes the deterministic cache key for a typography slot at `(rect, caps)`.
 pub fn typo_slot_cache_key(slot: &TypoSlot<'_>, rect: Rect, caps: TerminalGraphicsCaps) -> String {
+    let max_chars = (rect.width as usize)
+        .saturating_mul(3)
+        .clamp(16, MAX_TYPO_INPUT_CHARS);
+    let capped = cap_input_chars(slot.text, max_chars);
     let mut hasher = DefaultHasher::new();
-    slot.text.hash(&mut hasher);
-    slot.badge.hash(&mut hasher);
-    slot.font.css_stack().hash(&mut hasher);
+    capped.hash(&mut hasher);
+    slot.font.effective_css_stack(capped).hash(&mut hasher);
     slot.weight.hash(&mut hasher);
     slot.italic.hash(&mut hasher);
     slot.scale.to_bits().hash(&mut hasher);
@@ -235,9 +356,12 @@ pub fn typo_slot_cache_key(slot: &TypoSlot<'_>, rect: Rect, caps: TerminalGraphi
     )
 }
 
-fn escape_xml(input: &str) -> String {
+fn sanitize_and_escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -252,6 +376,9 @@ fn escape_xml(input: &str) -> String {
 }
 
 /// Builds the SVG document for a [`TypoSlot`] sized to `(px_w, px_h)`.
+///
+/// Caps input length, strips bidi override controls, and adds a smooth right-edge gradient fade
+/// when `effective_bg` is opaque so overflowing titles never slice harshly mid-glyph.
 pub fn build_typo_svg(
     slot: &TypoSlot<'_>,
     px_w: u32,
@@ -260,14 +387,17 @@ pub fn build_typo_svg(
 ) -> String {
     let w = px_w.max(1);
     let h = px_h.max(1);
-    let scale = slot.scale.clamp(0.35, 0.92);
-    let font_size = ((h as f32) * scale).clamp(10.0, (h as f32) * 0.92);
+    let capped = cap_input_chars(slot.text, MAX_TYPO_INPUT_CHARS);
+    let scale = slot.scale.clamp(0.35, 0.90);
+    let max_fs = ((h as f32) * 0.92).max(1.0);
+    let min_fs = 10.0_f32.min(max_fs);
+    let font_size = ((h as f32) * scale).clamp(min_fs, max_fs);
     let baseline_y = (h as f32) * 0.5 + font_size * 0.34;
     let font_style = if slot.italic { "italic" } else { "normal" };
     let weight = slot.weight.clamp(100, 900);
     let (fr, fg, fb) = slot.fg;
-    let family = escape_xml(slot.font.css_stack());
-    let text = escape_xml(slot.text);
+    let family = sanitize_and_escape_xml(slot.font.effective_css_stack(capped));
+    let text = sanitize_and_escape_xml(capped);
 
     let mut svg = String::with_capacity(512 + text.len());
     svg.push_str(&format!(
@@ -275,6 +405,9 @@ pub fn build_typo_svg(
     ));
 
     if let Some((br, bg, bb)) = effective_bg {
+        svg.push_str(&format!(
+            r#"<defs><linearGradient id="bf-fade" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="rgb({br},{bg},{bb})" stop-opacity="0"/><stop offset="100%" stop-color="rgb({br},{bg},{bb})" stop-opacity="1"/></linearGradient></defs>"#
+        ));
         svg.push_str(&format!(
             r#"<rect x="0" y="0" width="{w}" height="{h}" fill="rgb({br},{bg},{bb})"/>"#
         ));
@@ -300,13 +433,11 @@ pub fn build_typo_svg(
         r#"<text x="{text_x:.1}" y="{baseline_y:.1}" font-family="{family}" font-size="{font_size:.1}px" font-weight="{weight}" font-style="{font_style}"{letter_spacing_attr} fill="rgb({fr},{fg},{fb})">{text}</text>"#
     ));
 
-    if let Some(badge) = slot.badge.filter(|b| !b.trim().is_empty()) {
-        let badge_esc = escape_xml(badge);
-        let badge_fs = (font_size * 0.48).clamp(10.0, 16.0);
-        let badge_y = (h as f32) * 0.5 + badge_fs * 0.34;
-        let badge_x = (w as f32 - 8.0).max(text_x + 20.0);
+    if effective_bg.is_some() && w >= 48 {
+        let fade_w = (w / 6).clamp(16, 36);
+        let fade_x = w.saturating_sub(fade_w);
         svg.push_str(&format!(
-            r#"<text x="{badge_x:.1}" y="{badge_y:.1}" text-anchor="end" font-family="{family}" font-size="{badge_fs:.1}px" font-weight="500" fill="rgb({fr},{fg},{fb})" opacity="0.58">{badge_esc}</text>"#
+            r#"<rect x="{fade_x}" y="0" width="{fade_w}" height="{h}" fill="url(#bf-fade)"/>"#
         ));
     }
 
@@ -314,13 +445,60 @@ pub fn build_typo_svg(
     svg
 }
 
+/// Resolves the ordered list of `fontdb::ID` candidates matching `stack` at `(weight, italic)` so
+/// `usvg`'s fallback loop ONLY searches faces within the curated CSS stack instead of scanning all
+/// system fonts in DB order.
+#[cfg(feature = "svg-graphics")]
+fn resolve_stack_face_ids(
+    db: &resvg::usvg::fontdb::Database,
+    stack: &str,
+    weight: u16,
+    italic: bool,
+) -> Vec<resvg::usvg::fontdb::ID> {
+    use resvg::usvg::fontdb::{Family, Query, Stretch, Style as DbStyle, Weight};
+
+    let style = if italic {
+        DbStyle::Italic
+    } else {
+        DbStyle::Normal
+    };
+    let mut ids = Vec::new();
+
+    for raw in stack.split(',').map(str::trim) {
+        if raw.is_empty() {
+            continue;
+        }
+        let family = match raw.to_ascii_lowercase().as_str() {
+            "sans-serif" => Family::SansSerif,
+            "serif" => Family::Serif,
+            "monospace" => Family::Monospace,
+            "cursive" => Family::Cursive,
+            "fantasy" => Family::Fantasy,
+            _ => Family::Name(raw),
+        };
+        let query = Query {
+            families: &[family],
+            weight: Weight(weight.clamp(100, 900)),
+            stretch: Stretch::Normal,
+            style,
+        };
+        if let Some(id) = db.query(&query) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
 /// Rasterizes (or retrieves from `cache`) a [`TypoSlot`] for `rect` under `caps`.
 ///
-/// - On pixel protocols (`Kitty`, `Iterm2`, `Sixel`), populates `cache` and returns
-///   `Ok(Some(ActivePixelGraphic))` ready for [`crate::reconcile_and_emit_pixels`].
-/// - On `Halfblock`: returns `Ok(None)` unless `slot.allow_halfblock` is `true` (in which case
-///   `cache` receives the rendered halfblock `lines` and `Ok(None)` is still returned since no
-///   pixel overlay placement is emitted).
+/// Returns `Ok(None)` (telling the caller to keep native terminal text) whenever:
+/// - `caps.protocol` is not a pixel protocol (`Halfblock`),
+/// - `rect.height < MIN_TYPO_SLOT_ROWS` or effective pixel height `< MIN_TYPO_SLOT_PX_H`,
+/// - `Sixel` lacks an explicit opaque `slot.bg` or exact `caps.cell_px_exact`,
+/// - `slot.text` contains emoji, ZWJ, or unsupported scripts,
+/// - or the shared OS font database is still warming up in the background.
 #[cfg(feature = "svg-graphics")]
 pub fn render_typo_slot(
     slot: &TypoSlot<'_>,
@@ -332,26 +510,16 @@ pub fn render_typo_slot(
     use resvg::tiny_skia::{Pixmap, Transform};
     use resvg::usvg;
 
-    if rect.width == 0 || rect.height == 0 || slot.text.trim().is_empty() {
+    if !caps.protocol.is_pixel()
+        || rect.width == 0
+        || rect.height < MIN_TYPO_SLOT_ROWS
+        || slot.text.trim().is_empty()
+    {
         return Ok(None);
     }
 
-    if !caps.protocol.is_pixel() && !slot.allow_halfblock {
-        return Ok(None);
-    }
-
-    let key = typo_slot_cache_key(slot, rect, caps);
-    if let Some(existing) = cache.get(&key) {
-        if caps.protocol.is_pixel() {
-            if let Some(payload) = &existing.pixel_payload {
-                return Ok(Some(ActivePixelGraphic::new(
-                    key,
-                    rect,
-                    caps.protocol,
-                    payload.len(),
-                )));
-            }
-        }
+    // F6 + F13: Never guess a Sixel background RGB or emit unprobed Sixel dimensions.
+    if caps.protocol == TerminalImageProtocol::Sixel && (slot.bg.is_none() || !caps.cell_px_exact) {
         return Ok(None);
     }
 
@@ -361,26 +529,68 @@ pub fn render_typo_slot(
         .saturating_mul(cell_w)
         .clamp(16, MAX_RENDER_PX_W);
     let px_h = if caps.protocol == TerminalImageProtocol::Sixel {
-        compute_sixel_safe_pixel_height(rect.height, caps.cell_px.1).clamp(6, MAX_RENDER_PX_H)
+        compute_sixel_safe_pixel_height(rect.height, caps.cell_px.1)
     } else {
-        (rect.height as u32)
-            .saturating_mul(cell_h)
-            .clamp(12, MAX_RENDER_PX_H)
+        (rect.height as u32).saturating_mul(cell_h)
+    };
+    // F3: Guard against sub-threshold Sixel heights (avoids panic & unreadable micro text).
+    if !(MIN_TYPO_SLOT_PX_H..=MAX_RENDER_PX_H).contains(&px_h) {
+        return Ok(None);
+    }
+
+    // F5: Cap untrusted title length before script check / shaping.
+    let max_chars = (rect.width as usize)
+        .saturating_mul(3)
+        .clamp(16, MAX_TYPO_INPUT_CHARS);
+    let capped_text = cap_input_chars(slot.text, max_chars);
+
+    // F1: Reject emoji, ZWJ, variation selectors, and unsupported scripts cleanly -> native text.
+    if has_unsupported_typo_chars(capped_text) {
+        return Ok(None);
+    }
+
+    // F8: Non-blocking fontdb access. If not warm yet, start background prewarm and return None.
+    let Some(fontdb) = try_shared_fontdb() else {
+        prewarm_fonts();
+        return Ok(None);
     };
 
-    // Sixel has no partial alpha; always composite onto an opaque surface RGB so anti-aliasing
-    // blends smoothly with zero fringe artifacts.
-    let effective_bg = match caps.protocol {
-        TerminalImageProtocol::Sixel | TerminalImageProtocol::Halfblock => {
-            Some(slot.bg.unwrap_or(DEFAULT_PREVIEW_BG_RGB))
+    let mut effective_slot = slot.clone();
+    effective_slot.text = capped_text;
+
+    let key = typo_slot_cache_key(&effective_slot, rect, caps);
+    if let Some(existing) = cache.get(&key) {
+        if let Some(payload) = &existing.pixel_payload {
+            return Ok(Some(ActivePixelGraphic::new(
+                key,
+                rect,
+                caps.protocol,
+                payload.len(),
+            )));
         }
-        TerminalImageProtocol::Kitty | TerminalImageProtocol::ITerm2 => slot.bg,
+        return Ok(None);
+    }
+
+    let effective_bg = slot.bg;
+    let svg = build_typo_svg(&effective_slot, px_w, px_h, effective_bg);
+    let stack = effective_slot.font.effective_css_stack(capped_text);
+    let fallback_ids =
+        resolve_stack_face_ids(&fontdb, stack, effective_slot.weight, effective_slot.italic);
+
+    let font_resolver = usvg::FontResolver {
+        select_font: usvg::FontResolver::default_font_selector(),
+        select_fallback: Box::new(move |_c, used_fonts, _db| {
+            fallback_ids
+                .iter()
+                .copied()
+                .find(|id| !used_fonts.contains(id))
+        }),
     };
 
-    let svg = build_typo_svg(slot, px_w, px_h, effective_bg);
     let opts = usvg::Options {
-        fontdb: shared_fontdb(),
+        fontdb,
         font_family: "sans-serif".to_string(),
+        font_resolver,
         ..usvg::Options::default()
     };
     let tree = usvg::Tree::from_str(&svg, &opts)
@@ -390,63 +600,39 @@ pub fn render_typo_slot(
         .ok_or_else(|| anyhow!("failed to allocate {px_w}x{px_h} typography pixmap"))?;
     resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
 
-    let (pixel_payload, lines) = match caps.protocol {
+    let pixel_payload = match caps.protocol {
         TerminalImageProtocol::Kitty => {
             let png = pixmap
                 .encode_png()
                 .map_err(|e| anyhow!("Failed to encode typography PNG: {e}"))?;
             let fit_axis = choose_kitty_fit_axis(px_w, px_h, rect.width, rect.height, caps.cell_px);
-            (Some(encode_kitty_tui_payload(&png, fit_axis)), Vec::new())
+            encode_kitty_tui_payload(&png, fit_axis)
         }
         TerminalImageProtocol::ITerm2 => {
             let png = pixmap
                 .encode_png()
                 .map_err(|e| anyhow!("Failed to encode typography PNG: {e}"))?;
-            (
-                Some(encode_iterm2_tui_payload(&png, rect.width, rect.height)),
-                Vec::new(),
-            )
+            encode_iterm2_tui_payload(&png, rect.width, rect.height)
         }
-        TerminalImageProtocol::Sixel => {
-            let payload = encode_sixel_rgba(pixmap.data(), px_w, px_h);
-            (Some(payload), Vec::new())
-        }
-        TerminalImageProtocol::Halfblock => {
-            let bg = effective_bg.unwrap_or(DEFAULT_PREVIEW_BG_RGB);
-            let lines =
-                if let Some(img) = image::RgbaImage::from_raw(px_w, px_h, pixmap.data().to_vec()) {
-                    let resized = image::imageops::resize(
-                        &img,
-                        rect.width as u32,
-                        (rect.height as u32).saturating_mul(2).max(2),
-                        image::imageops::FilterType::Triangle,
-                    );
-                    render_rgba_to_halfblock_lines(&resized, bg)
-                } else {
-                    Vec::new()
-                };
-            (None, lines)
-        }
+        TerminalImageProtocol::Sixel => encode_sixel_rgba(pixmap.data(), px_w, px_h),
+        TerminalImageProtocol::Halfblock => return Ok(None),
     };
 
-    let placement = pixel_payload
-        .as_ref()
-        .map(|p| ActivePixelGraphic::new(key.clone(), rect, caps.protocol, p.len()));
-
+    let placement = ActivePixelGraphic::new(key.clone(), rect, caps.protocol, pixel_payload.len());
     let rendered = RenderedTerminalImage {
         width_px: px_w,
         height_px: px_h,
         cols: rect.width,
         rows: rect.height,
-        format_label: format!("Typo ({})", slot.font.label()),
+        format_label: format!("Typo ({})", effective_slot.font.label()),
         protocol: caps.protocol,
-        lines,
-        pixel_payload,
+        lines: Vec::new(),
+        pixel_payload: Some(pixel_payload),
         scroll_backing: None,
     };
     cache.insert(key, rendered);
 
-    Ok(placement)
+    Ok(Some(placement))
 }
 
 #[cfg(not(feature = "svg-graphics"))]
@@ -462,22 +648,99 @@ pub fn render_typo_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::TerminalImageProtocol;
 
     #[test]
-    fn build_typo_svg_escapes_xml_and_includes_accent_and_bg() {
-        let mut slot = TypoSlot::heading("A & B <Modern>", (240, 240, 245), Some((28, 30, 38)));
+    fn build_typo_svg_escapes_xml_strips_bidi_and_adds_fade() {
+        let mut slot = TypoSlot::heading(
+            "Invoice \u{202E}fdp.exe & <Q4>",
+            (240, 240, 245),
+            Some((28, 30, 38)),
+        );
         slot.accent_bar = Some((99, 102, 241));
-        slot.badge = Some("RFC-042");
 
         let svg = build_typo_svg(&slot, 600, 36, slot.bg);
-        assert!(svg.contains("A &amp; B &lt;Modern&gt;"));
+        assert!(svg.contains("Invoice fdp.exe &amp; &lt;Q4&gt;"));
+        assert!(!svg.contains('\u{202E}'));
         assert!(svg.contains("fill=\"rgb(28,30,38)\""));
         assert!(svg.contains("fill=\"rgb(99,102,241)\""));
-        assert!(svg.contains("RFC-042"));
+        assert!(svg.contains("url(#bf-fade)"));
     }
 
     #[test]
-    fn halfblock_defaults_to_native_text_fallback() {
+    fn emoji_and_zwj_fall_back_to_native_text() {
+        assert!(has_unsupported_typo_chars("🚀 Launch Plan"));
+        assert!(has_unsupported_typo_chars("👨‍👩‍👧‍👦 family 한글"));
+        assert!(has_unsupported_typo_chars("bad\u{FDD0}char"));
+        assert!(!has_unsupported_typo_chars(
+            "터미널에서 데스크톱 폰트 쓰기 · RFC-042"
+        ));
+
+        let slot = TypoSlot::heading("🚀 Launch Plan", (255, 255, 255), Some((20, 20, 24)));
+        let caps = TerminalGraphicsCaps {
+            protocol: TerminalImageProtocol::Sixel,
+            cell_px: (10, 20),
+            cell_px_exact: true,
+        };
+        let mut cache = DecodedImageCache::new();
+        let placement = render_typo_slot(&slot, Rect::new(0, 0, 40, 2), caps, &mut cache).unwrap();
+        assert!(placement.is_none());
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn sixel_rejects_missing_bg_unprobed_cell_px_and_tiny_slots_without_panic() {
+        let caps_exact = TerminalGraphicsCaps {
+            protocol: TerminalImageProtocol::Sixel,
+            cell_px: (10, 20),
+            cell_px_exact: true,
+        };
+        let caps_inexact = TerminalGraphicsCaps {
+            protocol: TerminalImageProtocol::Sixel,
+            cell_px: (10, 20),
+            cell_px_exact: false,
+        };
+        let caps_tiny = TerminalGraphicsCaps {
+            protocol: TerminalImageProtocol::Sixel,
+            cell_px: (5, 10),
+            cell_px_exact: true,
+        };
+        let mut cache = DecodedImageCache::new();
+
+        // F6: Sixel with bg: None -> Ok(None)
+        let no_bg = TypoSlot::heading("Reset surface", (240, 240, 240), None);
+        assert!(
+            render_typo_slot(&no_bg, Rect::new(0, 0, 40, 2), caps_exact, &mut cache)
+                .unwrap()
+                .is_none()
+        );
+
+        // F13: Sixel with cell_px_exact: false -> Ok(None)
+        let with_bg = TypoSlot::heading("Inexact cell", (240, 240, 240), Some((28, 30, 38)));
+        assert!(
+            render_typo_slot(&with_bg, Rect::new(0, 0, 40, 2), caps_inexact, &mut cache)
+                .unwrap()
+                .is_none()
+        );
+
+        // F3: Sixel with tiny 1-row or sub-28px slot -> Ok(None), never panics
+        assert!(
+            render_typo_slot(&with_bg, Rect::new(0, 0, 40, 1), caps_tiny, &mut cache)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            render_typo_slot(&with_bg, Rect::new(0, 0, 40, 2), caps_tiny, &mut cache)
+                .unwrap()
+                .is_none()
+        );
+        // Direct build_typo_svg on 6px height also never panics
+        let tiny_svg = build_typo_svg(&with_bg, 200, 6, with_bg.bg);
+        assert!(tiny_svg.contains("<svg"));
+    }
+
+    #[test]
+    fn halfblock_always_falls_back_to_native_text() {
         let slot = TypoSlot::heading("Native fallback", (255, 255, 255), Some((20, 20, 24)));
         let caps = TerminalGraphicsCaps {
             protocol: TerminalImageProtocol::Halfblock,
@@ -492,7 +755,54 @@ mod tests {
 
     #[cfg(feature = "svg-graphics")]
     #[test]
+    fn korean_stack_stays_in_curated_families_and_200k_input_is_capped() {
+        // Ensure shared fontdb is loaded synchronously for deterministic unit testing.
+        let db = crate::sniff::shared_fontdb();
+
+        let stack = FontRole::DisplaySans.effective_css_stack("터미널에서 데스크톱 폰트 쓰기");
+        assert!(stack.starts_with("Pretendard, Malgun Gothic"));
+
+        let ids = resolve_stack_face_ids(&db, stack, 700, false);
+        assert!(
+            !ids.is_empty(),
+            "expected at least one installed font in DisplaySans stack"
+        );
+        // Every resolved fallback candidate must belong to the requested stack (never Batang for DisplaySans)
+        for id in &ids {
+            let face = db.face(*id).unwrap();
+            let fams: Vec<&str> = face.families.iter().map(|(f, _)| f.as_str()).collect();
+            assert!(
+                !fams.iter().any(|f| f.eq_ignore_ascii_case("Batang")),
+                "DisplaySans fallback must never select Batang: {fams:?}"
+            );
+        }
+
+        // F5: 200,000-char untrusted input is capped and renders quickly (<2s even in debug)
+        let huge = "A".repeat(200_000);
+        let slot = TypoSlot::heading(&huge, (235, 240, 248), Some((30, 32, 42)));
+        let rect = Rect::new(4, 2, 48, 2);
+        let caps = TerminalGraphicsCaps {
+            protocol: TerminalImageProtocol::Sixel,
+            cell_px: (10, 20),
+            cell_px_exact: true,
+        };
+        let mut cache = DecodedImageCache::new();
+        let t0 = std::time::Instant::now();
+        let p = render_typo_slot(&slot, rect, caps, &mut cache)
+            .unwrap()
+            .expect("capped long title should still render");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "200k-char title took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(p.payload_len > 32);
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    #[test]
     fn sixel_and_kitty_render_and_hit_cache() {
+        let _ = crate::sniff::shared_fontdb();
         let slot = TypoSlot::heading(
             "Desktop Font Demo · 한글",
             (235, 240, 248),

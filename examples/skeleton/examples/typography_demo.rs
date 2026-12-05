@@ -1,45 +1,44 @@
-//! Interactive Modern TUI v2 + Desktop Typography Slots prototype.
+//! Hardened Modern TUI v2 + Fixed Masthead Desktop Typography prototype (v0.8.0 preview).
 //!
-//! Run in Windows Terminal (v1.22+ Sixel), Kitty, Ghostty, WezTerm, or iTerm2:
+//! Reflects every Fable 5.2 review hardening item (F1-F16):
+//! - Fixed, non-scrolling masthead slot only (native body scrolls underneath with 0 re-transmits)
+//! - Stack-scoped usvg FontResolver + CJK-first stacks (bold Malgun Gothic/Pretendard, never Batang)
+//! - Emoji/ZWJ/unsupported-script instant gate -> Ok(None) native fallback (0ms stall, zero tofu)
+//! - Bidi override stripping (U+202E etc.) + 512-char input cap
+//! - Right-edge surface gradient fade + separate native badge pill (zero text collision)
+//! - Strict Sixel gates (real Color::Rgb surface + exact probed cell_px; no Color::Reset guessing)
+//! - Background prewarm_fonts() so frame 1 renders instantaneously with zero UI freeze
+//! - SyncGuard (DEC 2026) + fixed mark_always_update_rects (+2/+2) for flicker-free erase/restore
+//!
+//! Run:
 //!   cargo run -p bitefoundry-skeleton --example typography_demo
-//!
-//! Hotkeys:
-//!   Space     Toggle Desktop Fonts ON / OFF (instant A/B comparison)
-//!   f         Cycle font family (Display Sans / Editorial Serif / Geometric / Mono)
-//!   s         Cycle heading scale (2-row Compact / 3-row Hero)
-//!   t         Cycle theme (editorial-dark / editorial-light / tokyo-night / catppuccin / nord)
-//!   p         Cycle graphics protocol (Auto / Sixel / Kitty / iTerm2 / Halfblock)
-//!   m or ?    Toggle floating modal overlay (verify pixel z-order hide/restore)
-//!   1-3 / ↑↓  Switch sample documents (English + Korean)
-//!   j / k     Scroll document body
-//!   q / Esc   Quit cleanly
 
 use std::io;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bitefoundry_media::{
-    color_to_rgb, flush_kitty_cleanup_if_used, mark_always_update_rects,
-    probe_terminal_graphics_caps, reconcile_and_emit_pixels, render_typo_slot,
-    resolve_cached_pixel_payload, resolve_installed_font_name, typo_slot_cache_key,
-    ActivePixelGraphic, DecodedImageCache, FontRole, ImageProtocolPreference, PixelLayerTracker,
-    TerminalGraphicsCaps, TerminalImageProtocol, TypoSlot,
+    color_to_rgb, flush_kitty_cleanup_if_used, fonts_ready, mark_always_update_rects,
+    prewarm_fonts, probe_terminal_graphics_caps, reconcile_and_emit_pixels, render_typo_slot,
+    resolve_cached_pixel_payload, resolve_installed_font_name, ActivePixelGraphic,
+    DecodedImageCache, FontRole, ImageProtocolPreference, PixelLayerTracker, TerminalGraphicsCaps,
+    TerminalImageProtocol, TypoSlot,
 };
 use bitefoundry_theme::{
-    catppuccin_mocha, editorial_dark, editorial_light, nord, tokyo_night, SemanticStyles,
-    ThemeTokens,
+    catppuccin_mocha, editorial_dark, editorial_light, nord, terminal_default, tokyo_night,
+    SemanticStyles, ThemeTokens,
 };
 use bitefoundry_tui_chrome::{
     apply_backdrop_scrim, draw_elevated_card, draw_surface_frame, fill_surface,
     open_resilient_terminal, paint_accent_row, FrameHeader, FrameHint, FrameStyles, FrameTab,
-    TerminalGuard, TerminalOptions,
+    SyncGuard, TerminalGuard, TerminalOptions,
 };
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::{
     buffer::CellDiffOption,
     crossterm::event::{self, Event, KeyCode, KeyEventKind},
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -55,7 +54,7 @@ struct SampleDoc {
     nav_label: &'static str,
     eyebrow: &'static str,
     title: &'static str,
-    badge: &'static str,
+    pill: &'static str,
     h2: &'static str,
     quote: &'static str,
     body: &'static [&'static str],
@@ -63,60 +62,76 @@ struct SampleDoc {
 
 const DOCS: &[SampleDoc] = &[
     SampleDoc {
-        nav_label: "Desktop Typography",
-        eyebrow: "PROTOTYPE · BITEFOUNDRY-KIT",
+        nav_label: "Desktop Masthead",
+        eyebrow: "HARDENED V0.8.0 · FIXED MASTHEAD SLOT",
         title: "Modern TUI Typography",
-        badge: "Display Slot",
-        h2: "Why Selective Slots Win",
-        quote: "“Keep body text native; elevate only the headlines that define visual hierarchy.”",
+        pill: "Hardened",
+        h2: "Fixed Masthead + Native Scrollable Body",
+        quote: "Keep body text, H2, quotes, and tables 100% native; elevate only the pinned document masthead.",
         body: &[
-            "Body paragraphs, lists, tables, code blocks, and command inputs stay 100% native",
-            "terminal text — preserving instant scrolling, drag-copy, search, and Korean IME.",
+            "Notice how scrolling this body with [j]/[k] leaves the desktop-font masthead",
+            "pinned cleanly at the top with ZERO pixel erase or retransmission.",
             "",
-            "  [Space]  Compare Desktop Fonts ON vs OFF side-by-side",
-            "  [f]      Switch real OS fonts (Segoe UI / Pretendard / Georgia / Bahnschrift)",
-            "  [s]      Toggle 2-row Compact vs 3-row Hero display scale",
-            "  [t]      Cycle themes (editorial-dark / editorial-light / tokyo-night / catppuccin / nord)",
+            "  [Space]  Toggle Desktop Font ON / OFF (F2 fix: rows below stay intact!)",
+            "  [f]      Cycle OS font role (Display Sans / Editorial Serif / Geometric / Mono)",
+            "  [s]      Toggle 2-row Compact vs 3-row Hero masthead height",
+            "  [t]      Cycle themes including `default` (F6: Sixel falls back cleanly on Reset)",
             "  [p]      Cycle protocol (Auto / Sixel / Kitty / iTerm2 / Halfblock)",
-            "  [m]      Open floating modal over headings (tests clean z-order hide/restore)",
+            "  [m]      Toggle centered modal over masthead (z-order check)",
+            "  [o]      Toggle toast overlapping masthead band (overlap hide/restore check)",
+            "  [1-5]    Switch stress-test docs (English, Korean, 93-char Long, Emoji, Bidi)",
             "",
-            "  [x] Zero new Cargo dependencies (reuses resvg 0.50 + bitefoundry-media)",
-            "  [x] Pre-composited onto tonal surface RGB -> clean Sixel on Windows Terminal",
-            "  [x] O(1) LRU cache -> 0ms re-rasterization on steady frames",
-            "  [x] Automatic fallback to Modern TUI v2 native headings on SSH / tmux / Halfblock",
+            "  [x] F1: Stack-scoped FontResolver + CJK-first stack (bold Malgun Gothic / Pretendard)",
+            "  [x] F2: mark_always_update_rects covers +2 cols / +2 rows erased by Sixel cleanup",
+            "  [x] F3/F5/F10: Tiny-cell panic guard, 512-char cap, Bidi override stripping",
+            "  [x] F4: Native pill outside pixel rect + right-edge smooth gradient fade",
+            "  [x] F6/F13: Sixel requires exact cell_px + real Color::Rgb tonal surface",
+            "  [x] F8: Background prewarm_fonts() -> 0ms first-frame stall",
+            "  [x] DEC 2026 SyncGuard wraps erase + redraw + emit",
+            "",
+            "Extra scroll lines to verify zero pixel retransmit while scrolling:",
+            "  line 01 · SQLite FTS5 p50 1.1ms / p99 3.8ms",
+            "  line 02 · Dedicated typography cache: 1 MiB / 32 entries",
+            "  line 03 · Native fallback text stays behind pixels for drag-copy & insta snapshots",
+            "  line 04 · End of document.",
         ],
     },
     SampleDoc {
-        nav_label: "한글 타이포그래피",
-        eyebrow: "KOREAN · MIXED CJK + LATIN",
+        nav_label: "한글 Bold 확인",
+        eyebrow: "F1 FIX · CJK-FIRST STACK (MALGUN GOTHIC / PRETENDARD)",
         title: "터미널에서 데스크톱 폰트 쓰기",
-        badge: "한글 + 영문",
-        h2: "가변폭 서체와 네이티브 본문의 조합",
-        quote: "“타이틀과 인용구만 데스크톱 서체로 올려도 앱의 인상이 완전히 달라집니다.”",
+        pill: "한글 Bold",
+        h2: "Batang 폴백 제거 — 고딕 Bold 정상 렌더링",
+        quote: "이전 프로토타입에서는 usvg 기본 리졸버가 DB 순서로 Batang(명조 Regular)을 골랐지만, 이제는 CSS 스택 순서대로 Pretendard / Malgun Gothic Bold가 선택됩니다.",
         body: &[
-            "한글 본문, 목록, 코드 블록, 입력창은 터미널 네이티브 텍스트로 유지합니다.",
-            "덕분에 2벌식 한글 IME, 드래그 복사, 빠른 스크롤, 스냅샷 테스트가 그대로 동작합니다.",
+            "좌측 하단 Face 항목을 보면 Display Sans에서 Malgun Gothic 또는 Pretendard가",
+            "정상 선택되었고, 굵은 고딕체로 선명하게 렌더링되는 것을 확인할 수 있습니다.",
             "",
-            "  • [Space] 데스크톱 폰트 ON / OFF 즉시 비교",
-            "  • [f]     시스템 설치 폰트 순환 (Pretendard / 맑은 고딕 / 바탕 / Georgia 등)",
-            "  • [s]     헤딩 크기 전환 (2행 Compact ↔ 3행 Hero)",
-            "  • [t]     테마 전환 (editorial-dark / editorial-light / tokyo-night / catppuccin / nord)",
-            "  • [p]     프로토콜 전환 (Auto / Sixel / Kitty / iTerm2 / Halfblock)",
-            "  • [m]     플로팅 모달 z-order 테스트",
+            "  • [f] 키로 Editorial Serif로 바꾸면 의도대로 명조 계열(Batang/RIDIBatang)로 전환됩니다.",
+            "  • [Space]로 ON/OFF를 반복해도 아래 메타 줄과 본문 줄이 절대 지워지지 않습니다(F2 수정).",
+            "  • [j]/[k]로 이 본문을 스크롤해도 상단 한글 타이틀 픽셀은 재전송 없이 고정됩니다.",
             "",
-            "Windows Terminal v1.22+에서는 Sixel로 출력되며, 카드 배경색에 사전 합성해",
-            "투명 터미널(Acrylic) 환경에서도 외곽선 깨짐 없이 부드럽게 표시됩니다.",
+            "  [x] F1: usvg select_fallback이 408개 전체 폰트가 아닌 스택 내부 face만 탐색",
+            "  [x] F1: 한글 포함 시 CJK 패밀리 우선 배치 -> 1~12ms 내 렌더링",
+            "  [x] 본문 한글·2벌식 IME·드래그 복사·스냅샷 테스트 100% 네이티브 유지",
+            "",
+            "추가 스크롤 테스트 줄:",
+            "  01 · Obsidian 노트 타이틀 masthead 파일럿 1순위",
+            "  02 · Outlook 메일 읽기 패널 고정 제목 파일럿 2순위",
+            "  03 · 문서 끝.",
         ],
     },
     SampleDoc {
-        nav_label: "Q4 Architecture RFC",
-        eyebrow: "RFC-042 · CORE PLATFORM",
-        title: "Zero-Downtime EU Gateway Cutover",
-        badge: "Approved",
-        h2: "Rollout & Latency Guardrails",
-        quote: "“Target p99 read latency below 15ms with deterministic SQLite WAL isolation.”",
+        nav_label: "긴 제목 (93자)",
+        eyebrow: "F4 FIX · RIGHT-EDGE GRADIENT FADE + SEPARATE NATIVE PILL",
+        title: "Zero-Downtime Multi-Region EU Gateway Cutover & Canary Rollout Runbook (Q4 Platform RFC-042)",
+        pill: "Approved",
+        h2: "긴 제목 오버플로우 처리 & 배지 분리",
+        quote: "우측 배지(Approved)는 픽셀 슬롯 밖 네이티브 필로 분리되어 절대 제목과 겹치지 않으며, 넘치는 제목 끝은 배경색 그라디언트로 자연스럽게 페이드됩니다.",
         body: &[
-            "Status: IN REVIEW   Owner: Alex Rivera   Reviewers: Maya Patel, Jordan Lee",
+            "창 폭을 좁혀도 제목이 우측 [Approved] 필 위로 겹치지 않습니다.",
+            "또한 제목 오른쪽 끝 1.5셀 구간이 masthead 배경색으로 부드럽게 페이드되어",
+            "글자가 중간에서 뚝 잘리는 어색함을 제거했습니다.",
             "",
             "  Component         p50      p99     Status",
             "  ──────────────────────────────────────────────",
@@ -124,9 +139,43 @@ const DOCS: &[SampleDoc] = &[
             "  Graph Delta Sync  42ms     118ms   Canary 25%",
             "  Typo Tile Cache   0.02ms   0.08ms  Hit 99.4%",
             "",
-            "  [x] Pre-warm Envoy clusters and validate mTLS certificates",
-            "  [x] Shift 25% canary traffic via gatewayctl route --weight 25",
-            "  [ ] Promote to 100% and retire legacy regional read pool",
+            "  [x] 512자 상한(F5): 20만 자 악성 제목이 들어와도 즉시 컷오프",
+            "  [x] 배지 충돌 0%: SVG에서 badge 제거, 앱 네이티브 surface pill로 분리",
+        ],
+    },
+    SampleDoc {
+        nav_label: "이모지 게이트",
+        eyebrow: "F1 FIX · EMOJI / ZWJ INSTANT NATIVE FALLBACK",
+        title: "🚀 Launch Plan · 프로젝트 킥오프 👨‍👩‍👧‍👦",
+        pill: "Fallback",
+        h2: "이모지·ZWJ 포함 제목은 즉시 네이티브 폴백",
+        quote: "이모지나 ZWJ 시퀀스가 포함된 제목은 250ms+ 폴백 스캔이나 두부(□) 깨짐 대신 0.001ms 만에 네이티브 터미널 텍스트로 깔끔하게 폴백합니다.",
+        body: &[
+            "좌측 하단 Status를 보면 `Gate: Native fallback`으로 표시됩니다.",
+            "",
+            "이전 프로토타입의 문제:",
+            "  • 🚀 1개만 들어가도 usvg가 408개 폰트를 전부 뒤져 250ms+ 정지 + 전체 굵기 소실",
+            "  • 👨‍👩‍👧‍👦 + 한글 조합은 ZWJ glyph 수 불일치로 이모지와 한글까지 두부(□)로 깨짐",
+            "",
+            "수정 후 (F1):",
+            "  • is_supported_typo_char() 게이트가 즉시 Ok(None) 반환 (0ms)",
+            "  • 터미널 네이티브 컬러 이모지 + Bold 한글로 완벽하게 표시됨",
+        ],
+    },
+    SampleDoc {
+        nav_label: "Bidi 스푸핑 방어",
+        eyebrow: "F10 FIX · BIDI OVERRIDE STRIPPING (U+202E)",
+        title: "Invoice \u{202E}fdp.exe — Quarterly Billing",
+        pill: "Sanitized",
+        h2: "악성 Bidi 제어문자(U+202E) 자동 제거",
+        quote: "외부 이메일(Outlook)이나 문서 제목에 숨겨진 U+202E(RLO) 문자는 SVG 생성 전 제거되어 `exe.pdf` 위장 스푸핑을 원천 차단합니다.",
+        body: &[
+            "원본 문자열: \"Invoice \\u{202E}fdp.exe — Quarterly Billing\"",
+            "이전 프로토타입에서는 픽셀 타일에 `Invoice exe.pdf`처럼 위장되어 렌더링됐습니다.",
+            "",
+            "수정 후 (F10):",
+            "  • sanitize_and_escape_xml()이 U+202A..=U+202E, U+2066..=U+2069, U+200E/F, U+061C 제거",
+            "  • 픽셀 마스트헤드에 정직하게 `Invoice fdp.exe — Quarterly Billing`으로 출력됨",
         ],
     },
 ];
@@ -147,12 +196,13 @@ const PROTO_CHOICES: &[(Option<TerminalImageProtocol>, &str)] = &[
 ];
 
 fn theme_by_idx(idx: usize) -> (&'static str, ThemeTokens) {
-    match idx % 5 {
+    match idx % 6 {
         0 => ("editorial-dark", editorial_dark()),
         1 => ("editorial-light", editorial_light()),
         2 => ("tokyo-night", tokyo_night()),
         3 => ("catppuccin-mocha", catppuccin_mocha()),
-        _ => ("nord", nord()),
+        4 => ("nord", nord()),
+        _ => ("default (Reset)", terminal_default()),
     }
 }
 
@@ -164,11 +214,13 @@ struct DemoApp {
     hero_rows: u16,
     desktop_fonts_on: bool,
     show_modal: bool,
+    show_toast: bool,
     scroll: u16,
     detected_caps: TerminalGraphicsCaps,
     cache: DecodedImageCache,
     tracker: PixelLayerTracker,
     last_render_us: u128,
+    last_slot_status: &'static str,
 }
 
 impl DemoApp {
@@ -181,11 +233,14 @@ impl DemoApp {
             hero_rows: 2,
             desktop_fonts_on: true,
             show_modal: false,
+            show_toast: false,
             scroll: 0,
             detected_caps,
-            cache: DecodedImageCache::new(),
+            // F11: Dedicated small cache for typography tiles (1 MiB, 32 entries)
+            cache: DecodedImageCache::with_limits(1024 * 1024, 32),
             tracker: PixelLayerTracker::new(),
             last_render_us: 0,
+            last_slot_status: "warming",
         }
     }
 
@@ -204,17 +259,16 @@ impl DemoApp {
 
 struct ComputedSlots {
     sidebar: Rect,
-    main: Rect,
     header_band: Rect,
-    h1_rect: Rect,
+    masthead_rect: Rect,
+    pill_rect: Rect,
     meta_rect: Rect,
-    h2_rect: Rect,
-    quote_rect: Rect,
     body_rect: Rect,
     status_row: Rect,
+    toast_rect: Rect,
 }
 
-fn compute_layout(inner: Rect, hero_rows: u16) -> ComputedSlots {
+fn compute_layout(inner: Rect, hero_rows: u16, pill_len: usize) -> ComputedSlots {
     let body_area = Rect::new(
         inner.x,
         inner.y,
@@ -225,12 +279,12 @@ fn compute_layout(inner: Rect, hero_rows: u16) -> ComputedSlots {
         inner.x,
         inner.y.saturating_add(body_area.height),
         inner.width,
-        usize::from(inner.height > 0) as u16,
+        u16::from(inner.height > 0),
     );
 
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(25), Constraint::Min(30)])
+        .constraints([Constraint::Length(25), Constraint::Min(32)])
         .split(body_area);
     let sidebar = cols[0];
     let main = cols[1];
@@ -244,39 +298,53 @@ fn compute_layout(inner: Rect, hero_rows: u16) -> ComputedSlots {
     );
 
     let h1_h = hero_rows.clamp(2, 3);
-    let header_band_h = h1_h + 2;
+    let header_band_h = h1_h + 2; // 1 row eyebrow + h1_h masthead + 1 row bottom breathing room
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_band_h),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Min(3),
+            Constraint::Length(1), // meta / engine diagnostics row
+            Constraint::Length(1), // breathing spacer
+            Constraint::Min(4),    // scrollable native body (H2 + quote + copy)
         ])
         .split(content);
 
     let header_band = Rect::new(main.x, main.y, main.width, header_band_h.min(main.height));
-    let h1_rect = Rect::new(
+    // F4: Reserve a dedicated native pill column to the right of the masthead (never overlaps!)
+    let pill_w = ((pill_len as u16) + 4).min(content.width / 3);
+    let masthead_w = content.width.saturating_sub(pill_w + 1);
+    let masthead_y = chunks[0].y.saturating_add(1);
+    let masthead_rect = Rect::new(
         content.x,
-        chunks[0].y.saturating_add(1),
-        content.width,
+        masthead_y,
+        masthead_w,
         h1_h.min(chunks[0].height.saturating_sub(1)),
+    );
+    let pill_rect = Rect::new(
+        content.x.saturating_add(masthead_w).saturating_add(1),
+        masthead_y,
+        pill_w,
+        1,
+    );
+
+    // Optional top-right toast overlapping the masthead header band to verify overlap hide/restore
+    let toast_w = 34.min(main.width.saturating_sub(2));
+    let toast_rect = Rect::new(
+        main.right().saturating_sub(toast_w + 1),
+        main.y.saturating_add(1),
+        toast_w,
+        2,
     );
 
     ComputedSlots {
         sidebar,
-        main,
         header_band,
-        h1_rect,
+        masthead_rect,
+        pill_rect,
         meta_rect: chunks[1],
-        h2_rect: chunks[3],
-        quote_rect: chunks[5],
-        body_rect: chunks[7],
+        body_rect: chunks[3],
         status_row,
+        toast_rect,
     }
 }
 
@@ -291,72 +359,75 @@ fn mask_rect_skip(buf: &mut ratatui::buffer::Buffer, rect: Rect) {
     }
 }
 
-fn prepare_slots(
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.intersection(b).width > 0 && a.intersection(b).height > 0
+}
+
+fn prepare_masthead(
     app: &mut DemoApp,
     slots: &ComputedSlots,
     styles: &SemanticStyles,
-) -> (
-    Vec<ActivePixelGraphic>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
-    if !app.desktop_fonts_on || app.show_modal {
-        return (Vec::new(), None, None, None);
+) -> Vec<ActivePixelGraphic> {
+    if !app.desktop_fonts_on {
+        app.last_slot_status = "OFF (Native)";
+        app.last_render_us = 0;
+        return Vec::new();
+    }
+    if app.show_modal {
+        app.last_slot_status = "Hidden (Modal)";
+        return Vec::new();
+    }
+    if app.show_toast && rects_overlap(slots.masthead_rect, slots.toast_rect) {
+        app.last_slot_status = "Hidden (Toast)";
+        return Vec::new();
     }
 
     let caps = app.effective_caps();
     let doc = &DOCS[app.doc_idx];
-    let role = app.active_font();
     let tokens = styles.tokens();
     let fg = color_to_rgb(tokens.fg_primary, (238, 240, 246));
-    let accent = color_to_rgb(tokens.accent, (124, 156, 255));
-    let fallback_bg = if tokens.is_light {
-        (244, 246, 250)
-    } else {
-        (28, 31, 40)
+
+    // F6 rule: ONLY pass an opaque bg RGB when the terminal cell surface underneath is a real
+    // Color::Rgb! For `default` (Color::Reset), pass None -> Sixel cleanly falls back to native.
+    let surface_bg = match styles.bar_surface_bg() {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
     };
-    let header_bg = color_to_rgb(styles.bar_surface_bg(), fallback_bg);
-    let card_bg = color_to_rgb(styles.elevated_surface_bg(), fallback_bg);
-    let allow_halfblock = caps.protocol == TerminalImageProtocol::Halfblock
-        && PROTO_CHOICES[app.proto_idx].0 == Some(TerminalImageProtocol::Halfblock);
 
-    let mut h1 = TypoSlot::heading(doc.title, fg, Some(header_bg));
-    h1.font = role;
-    h1.badge = Some(doc.badge);
+    let mut h1 = TypoSlot::heading(doc.title, fg, surface_bg);
+    h1.font = app.active_font();
     h1.scale = if app.hero_rows >= 3 { 0.72 } else { 0.68 };
-    h1.allow_halfblock = allow_halfblock;
-
-    let mut h2 = TypoSlot::heading(doc.h2, accent, Some(card_bg));
-    h2.font = role;
-    h2.weight = 600;
-    h2.scale = 0.56;
-    h2.allow_halfblock = allow_halfblock;
-
-    let mut quote = TypoSlot::quote(doc.quote, fg, Some(card_bg), Some(accent));
-    quote.allow_halfblock = allow_halfblock;
 
     let t0 = Instant::now();
-    let mut desired = Vec::new();
-    let h1_key = Some(typo_slot_cache_key(&h1, slots.h1_rect, caps));
-    let h2_key = Some(typo_slot_cache_key(&h2, slots.h2_rect, caps));
-    let q_key = Some(typo_slot_cache_key(&quote, slots.quote_rect, caps));
-
-    if let Ok(Some(g)) = render_typo_slot(&h1, slots.h1_rect, caps, &mut app.cache) {
-        desired.push(g);
-    }
-    if let Ok(Some(g)) = render_typo_slot(&h2, slots.h2_rect, caps, &mut app.cache) {
-        desired.push(g);
-    }
-    if let Ok(Some(g)) = render_typo_slot(&quote, slots.quote_rect, caps, &mut app.cache) {
-        desired.push(g);
-    }
+    let result = render_typo_slot(&h1, slots.masthead_rect, caps, &mut app.cache);
     app.last_render_us = t0.elapsed().as_micros();
 
-    (desired, h1_key, h2_key, q_key)
+    match result {
+        Ok(Some(g)) => {
+            app.last_slot_status = "Active (Pixel)";
+            vec![g]
+        }
+        Ok(None) => {
+            if !fonts_ready() {
+                app.last_slot_status = "Warming fontdb...";
+            } else if !caps.protocol.is_pixel() {
+                app.last_slot_status = "Fallback (Halfblock)";
+            } else if caps.protocol == TerminalImageProtocol::Sixel && surface_bg.is_none() {
+                app.last_slot_status = "Fallback (Reset bg)";
+            } else if caps.protocol == TerminalImageProtocol::Sixel && !caps.cell_px_exact {
+                app.last_slot_status = "Fallback (Inexact px)";
+            } else {
+                app.last_slot_status = "Fallback (Script gate)";
+            }
+            Vec::new()
+        }
+        Err(_) => {
+            app.last_slot_status = "Fallback (Error)";
+            Vec::new()
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_ui(
     frame: &mut Frame<'_>,
     app: &DemoApp,
@@ -364,17 +435,24 @@ fn draw_ui(
     theme_name: &str,
     slots: &ComputedSlots,
     desired: &[ActivePixelGraphic],
-    halfblock_keys: (&Option<String>, &Option<String>, &Option<String>),
     skip_existing_pixels: bool,
 ) {
     let area = frame.area();
     let tokens = styles.tokens();
     let fs = FrameStyles::from_semantic(styles);
     let caps = app.effective_caps();
-    let mode_badge = if app.desktop_fonts_on {
-        format!("FONTS ON · {}", caps.protocol.label())
+    let doc = &DOCS[app.doc_idx];
+    let muted_style = Style::default().fg(tokens.fg_muted);
+
+    let mode_badge = if !desired.is_empty() {
+        format!("MASTHEAD · {}", caps.protocol.label())
     } else {
-        "FONTS OFF · Native".to_string()
+        app.last_slot_status.to_string()
+    };
+    let badge_style = if !desired.is_empty() {
+        styles.brand_pill_style(true)
+    } else {
+        fs.keycap
     };
 
     let tabs = [
@@ -415,16 +493,16 @@ fn draw_ui(
             active: false,
         },
         FrameHint {
-            key: "p".into(),
-            label: "Proto".into(),
-            button: 4u8,
-            active: false,
-        },
-        FrameHint {
             key: "m".into(),
             label: "Modal".into(),
-            button: 5u8,
+            button: 4u8,
             active: app.show_modal,
+        },
+        FrameHint {
+            key: "o".into(),
+            label: "Toast".into(),
+            button: 5u8,
+            active: app.show_toast,
         },
         FrameHint {
             key: "q".into(),
@@ -433,13 +511,8 @@ fn draw_ui(
             active: false,
         },
     ];
-    let badge_style = if app.desktop_fonts_on {
-        styles.brand_pill_style(true)
-    } else {
-        fs.keycap
-    };
     let header = FrameHeader {
-        title_prefix: "Typography Demo",
+        title_prefix: "Typography v0.8",
         mode_badge: Some((&mode_badge, badge_style)),
         tabs: &tabs,
         hints: &hints,
@@ -469,7 +542,7 @@ fn draw_ui(
     );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            "DOCUMENTS",
+            "TEST CASES (1-5)",
             Style::default()
                 .fg(tokens.fg_muted)
                 .bg(styles.sidebar_surface_bg())
@@ -478,7 +551,7 @@ fn draw_ui(
         sb_header,
     );
 
-    for (idx, doc) in DOCS.iter().enumerate() {
+    for (idx, item) in DOCS.iter().enumerate() {
         let row_y = slots.sidebar.y + 3 + idx as u16;
         if row_y >= slots.sidebar.bottom() {
             break;
@@ -509,22 +582,34 @@ fn draw_ui(
                 .bg(styles.sidebar_surface_bg())
         };
         frame.render_widget(
-            Paragraph::new(format!("{} {}", idx + 1, doc.nav_label)).style(st),
+            Paragraph::new(format!("{} {}", idx + 1, item.nav_label)).style(st),
             text_rect,
         );
     }
 
-    let muted_style = Style::default().fg(tokens.fg_muted);
-
     // Sidebar diagnostics footer
-    let diag_y = slots.sidebar.bottom().saturating_sub(6);
-    if diag_y > slots.sidebar.y + 7 {
-        let resolved_font = resolve_installed_font_name(app.active_font())
-            .unwrap_or_else(|| "system fallback".to_string());
+    let diag_y = slots.sidebar.bottom().saturating_sub(7);
+    if diag_y > slots.sidebar.y + 9 {
+        let resolved_font = resolve_installed_font_name(app.active_font(), doc.title)
+            .unwrap_or_else(|| {
+                if fonts_ready() {
+                    "system fallback".to_string()
+                } else {
+                    "warming...".to_string()
+                }
+            });
         let diag_lines = vec![
-            Line::from(Span::styled("ACTIVE ENGINE", muted_style)),
+            Line::from(Span::styled("MASTHEAD ENGINE", muted_style)),
             Line::from(Span::styled(
-                format!("Proto: {}", caps.protocol.label()),
+                format!("State: {}", app.last_slot_status),
+                Style::default().fg(tokens.accent),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Proto: {} ({})",
+                    caps.protocol.label(),
+                    if caps.cell_px_exact { "exact" } else { "est" }
+                ),
                 Style::default().fg(tokens.fg_primary),
             )),
             Line::from(Span::styled(
@@ -533,7 +618,7 @@ fn draw_ui(
             )),
             Line::from(Span::styled(
                 format!("Role:  {}", app.active_font().label()),
-                Style::default().fg(tokens.accent),
+                muted_style,
             )),
             Line::from(Span::styled(format!("Face:  {resolved_font}"), muted_style)),
             Line::from(Span::styled(
@@ -551,17 +636,20 @@ fn draw_ui(
                 slots.sidebar.x + 2,
                 diag_y,
                 slots.sidebar.width.saturating_sub(3),
-                6,
+                7,
             ),
         );
     }
 
-    // Main header band tonal surface (so Sixel pre-compositing blends seamlessly!)
+    // Fixed masthead header band (tonal surface on tonal themes, Reset on `default`)
     let bar_style = Style::default().bg(styles.bar_surface_bg());
-    let card_style = Style::default().bg(styles.elevated_surface_bg());
     fill_surface(frame.buffer_mut(), slots.header_band, bar_style);
-    let doc = &DOCS[app.doc_idx];
-    let eyebrow_rect = Rect::new(slots.h1_rect.x, slots.header_band.y, slots.h1_rect.width, 1);
+    let eyebrow_rect = Rect::new(
+        slots.masthead_rect.x,
+        slots.header_band.y,
+        slots.header_band.width.saturating_sub(2),
+        1,
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
             doc.eyebrow,
@@ -573,116 +661,84 @@ fn draw_ui(
         eyebrow_rect,
     );
 
-    // Paint H2 & Quote tonal surface cards
-    let h2_band = Rect::new(
-        slots.main.x + 1,
-        slots.h2_rect.y,
-        slots.main.width.saturating_sub(2),
-        slots.h2_rect.height,
-    );
-    let q_band = Rect::new(
-        slots.main.x + 1,
-        slots.quote_rect.y,
-        slots.main.width.saturating_sub(2),
-        slots.quote_rect.height,
-    );
-    fill_surface(frame.buffer_mut(), h2_band, card_style);
-    fill_surface(frame.buffer_mut(), q_band, card_style);
-
-    // Render native fallback or halfblock preview into each slot (always written behind pixels
-    // so drag-copy and native fallback work cleanly).
-    let draw_slot_fallback = |frame: &mut Frame<'_>,
-                              rect: Rect,
-                              text: &str,
-                              bg: ratatui::style::Color,
-                              fg_style: Style,
-                              hb_key: &Option<String>| {
-        if app.desktop_fonts_on
-            && caps.protocol == TerminalImageProtocol::Halfblock
-            && PROTO_CHOICES[app.proto_idx].0 == Some(TerminalImageProtocol::Halfblock)
-        {
-            if let Some(lines) = hb_key
-                .as_deref()
-                .and_then(|k| app.cache.get(k))
-                .map(|r| &r.lines)
-            {
-                if !lines.is_empty() {
-                    frame.render_widget(Paragraph::new(lines.clone()), rect);
-                    return;
-                }
-            }
-        }
-        frame.render_widget(Paragraph::new(text).style(fg_style.bg(bg)), rect);
-    };
-
-    draw_slot_fallback(
-        frame,
-        slots.h1_rect,
-        doc.title,
-        styles.bar_surface_bg(),
-        Style::default()
-            .fg(tokens.fg_primary)
-            .add_modifier(Modifier::BOLD),
-        halfblock_keys.0,
-    );
-    draw_slot_fallback(
-        frame,
-        slots.h2_rect,
-        doc.h2,
-        styles.elevated_surface_bg(),
-        Style::default()
-            .fg(tokens.accent)
-            .add_modifier(Modifier::BOLD),
-        halfblock_keys.1,
-    );
-    draw_slot_fallback(
-        frame,
-        slots.quote_rect,
-        doc.quote,
-        styles.elevated_surface_bg(),
-        Style::default()
-            .fg(tokens.fg_primary)
-            .add_modifier(Modifier::ITALIC),
-        halfblock_keys.2,
+    // Always draw native fallback title underneath the masthead rect (drag-copy + fallback parity)
+    frame.render_widget(
+        Paragraph::new(doc.title).style(
+            Style::default()
+                .fg(tokens.fg_primary)
+                .bg(styles.bar_surface_bg())
+                .add_modifier(Modifier::BOLD),
+        ),
+        slots.masthead_rect,
     );
 
-    // Metadata line
-    let resolved_font =
-        resolve_installed_font_name(app.active_font()).unwrap_or_else(|| "sans-serif".to_string());
+    // F4: Separate native pill right beside the masthead (never overlaps desktop font text!)
+    if slots.pill_rect.width >= 4 {
+        let pill_text = format!(" {} ", doc.pill);
+        frame.render_widget(
+            Paragraph::new(Span::styled(pill_text, styles.surface_pill_style(false))),
+            slots.pill_rect,
+        );
+    }
+
+    // Meta line right below header band (verifies F2: toggling Space NEVER erases this row!)
+    let resolved_font = resolve_installed_font_name(app.active_font(), doc.title)
+        .unwrap_or_else(|| "warming...".to_string());
     let meta = format!(
-        "Font: {} ({})  ·  Scale: {}-row  ·  Protocol: {} ({})  ·  Tile time: {}us",
+        "Font: {} ({})  ·  Masthead: {}-row  ·  Scroll: +{}  ·  {}",
         app.active_font().label(),
         resolved_font,
         app.hero_rows,
-        PROTO_CHOICES[app.proto_idx].1,
-        caps.protocol.label(),
-        app.last_render_us
+        app.scroll,
+        app.last_slot_status
     );
     frame.render_widget(Paragraph::new(meta).style(muted_style), slots.meta_rect);
 
-    // Native monospace body lines
-    let body_lines: Vec<Line<'static>> = doc
-        .body
-        .iter()
-        .skip(app.scroll as usize)
-        .map(|&line| {
-            if line.trim_start().starts_with("[x]") {
-                Line::from(Span::styled(line, Style::default().fg(tokens.success)))
-            } else if line.trim_start().starts_with("[ ]") {
-                Line::from(Span::styled(line, Style::default().fg(tokens.fg_muted)))
-            } else {
-                Line::from(Span::styled(line, Style::default().fg(tokens.fg_primary)))
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(body_lines), slots.body_rect);
+    // Scrollable 100% native Modern TUI v2 body (H2 + editorial quote + copy)
+    let mut all_body: Vec<Line<'static>> = Vec::with_capacity(doc.body.len() + 6);
+    all_body.push(Line::from(Span::styled(
+        doc.h2,
+        Style::default()
+            .fg(tokens.accent)
+            .add_modifier(Modifier::BOLD),
+    )));
+    all_body.push(Line::from(""));
+    all_body.push(Line::from(vec![
+        Span::styled("▎ ", Style::default().fg(tokens.accent)),
+        Span::styled(
+            doc.quote,
+            Style::default()
+                .fg(tokens.fg_secondary)
+                .add_modifier(Modifier::ITALIC),
+        ),
+    ]));
+    all_body.push(Line::from(""));
+    for &line in doc.body {
+        if line.trim_start().starts_with("[x]") {
+            all_body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(tokens.success),
+            )));
+        } else if line.trim_start().starts_with("[ ]") {
+            all_body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(tokens.fg_muted),
+            )));
+        } else {
+            all_body.push(Line::from(Span::styled(
+                line,
+                Style::default().fg(tokens.fg_primary),
+            )));
+        }
+    }
+    let visible_body: Vec<Line<'static>> = all_body.into_iter().skip(app.scroll as usize).collect();
+    frame.render_widget(Paragraph::new(visible_body), slots.body_rect);
 
     // Bottom status bar
     if slots.status_row.height > 0 {
         fill_surface(frame.buffer_mut(), slots.status_row, fs.bar);
         let status_text = format!(
-            "  {} · [Space] Fonts {} · [f] {} · [s] {}-row · [t] {} · [p] {} · [m] Modal · [1-3] Docs",
-            doc.nav_label,
+            "  [1-5] Cases · [j/k] Scroll body · [Space] Fonts {} · [f] {} · [s] {}-row · [t] {} · [p] {} · [m] Modal · [o] Toast",
             if app.desktop_fonts_on { "ON" } else { "OFF" },
             app.active_font().label(),
             app.hero_rows,
@@ -692,15 +748,41 @@ fn draw_ui(
         frame.render_widget(Paragraph::new(status_text).style(fs.bar), slots.status_row);
     }
 
-    // If existing pixels are unchanged on this frame, skip diffing their cells so Sixel/Kitty
-    // graphics stay rock-solid with zero flicker.
+    // Skip diffing unchanged pixel cells so masthead stays rock-solid while scrolling body!
     if skip_existing_pixels {
         for g in desired {
             mask_rect_skip(frame.buffer_mut(), g.rect);
         }
     }
 
-    // Optional floating modal to verify clean pixel z-order hide/restore
+    // Optional toast overlapping the masthead band (tests clean hide/restore + F2!)
+    if app.show_toast && slots.toast_rect.width >= 10 {
+        let toast_bg = styles.elevated_surface_bg();
+        fill_surface(
+            frame.buffer_mut(),
+            slots.toast_rect,
+            Style::default().bg(toast_bg),
+        );
+        let toast_lines = vec![
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(tokens.accent).bg(toast_bg)),
+                Span::styled(
+                    "Toast overlapping masthead",
+                    Style::default()
+                        .fg(tokens.fg_primary)
+                        .bg(toast_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("▎ ", Style::default().fg(tokens.accent).bg(toast_bg)),
+                Span::styled("Press [o] to dismiss cleanly", muted_style.bg(toast_bg)),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(toast_lines), slots.toast_rect);
+    }
+
+    // Optional floating modal over everything (tests clean z-order hide/restore + F2!)
     if app.show_modal {
         apply_backdrop_scrim(frame.buffer_mut(), area, tokens);
         let modal_w = area.width.min(62);
@@ -720,16 +802,12 @@ fn draw_ui(
         );
         let modal_lines = vec![
             Line::from(""),
-            Line::from("Desktop font pixel tiles underneath were automatically"),
-            Line::from("erased by PixelLayerTracker before drawing this card."),
+            Line::from("Desktop font masthead underneath was erased cleanly"),
+            Line::from("inside a DEC 2026 SyncGuard frame before painting this card."),
             Line::from(""),
-            Line::from("Close this modal (m / Esc) and all font tiles will"),
-            Line::from("re-appear instantaneously from the O(1) cache."),
-            Line::from(""),
-            Line::from(Span::styled(
-                "Tip: try [Space] (ON/OFF), [f] (Font), [t] (Theme), [p] (Proto)",
-                Style::default().fg(tokens.accent),
-            )),
+            Line::from("Close this modal (m / Esc) and verify:"),
+            Line::from("  1) Masthead restores instantaneously from O(1) cache"),
+            Line::from("  2) Meta row & body lines below stay 100% intact (F2 fix)"),
         ];
         frame.render_widget(
             Paragraph::new(modal_lines).style(
@@ -743,6 +821,9 @@ fn draw_ui(
 }
 
 fn main() -> Result<()> {
+    // F8: Warm system fontdb on a background thread immediately -> 0ms first-frame stall!
+    prewarm_fonts();
+
     let _guard = TerminalGuard::enter_with_options(TerminalOptions::default())?;
     let detected_caps = probe_terminal_graphics_caps(ImageProtocolPreference::Auto);
     let mut terminal = open_resilient_terminal(io::stdout())?;
@@ -751,55 +832,65 @@ fn main() -> Result<()> {
     loop {
         let term_size = terminal.size()?;
         let area = Rect::new(0, 0, term_size.width, term_size.height);
-        // Reserve 1 top bar row matching draw_surface_frame (borderless top bar)
         let inner = Rect::new(
             area.x,
             area.y.saturating_add(1),
             area.width,
             area.height.saturating_sub(1),
         );
-        let slots = compute_layout(inner, app.hero_rows);
+        let doc = &DOCS[app.doc_idx];
+        let slots = compute_layout(inner, app.hero_rows, doc.pill.chars().count());
         let (theme_name, tokens) = theme_by_idx(app.theme_idx);
         let styles = SemanticStyles::from_tokens(&tokens);
 
-        let (desired, h1_key, h2_key, q_key) = prepare_slots(&mut app, &slots, &styles);
+        let desired = prepare_masthead(&mut app, &slots, &styles);
 
-        let mut stdout = io::stdout();
-        let mut tracker = std::mem::take(&mut app.tracker);
-        let cache_ref = &app.cache;
-        let app_ref = &app;
-        let outcome = reconcile_and_emit_pixels(
-            &mut tracker,
-            &mut stdout,
-            &desired,
-            (term_size.width, term_size.height),
-            |_w, plan| {
-                if plan.erase_and_redraw {
-                    mark_always_update_rects(terminal.current_buffer_mut(), &plan.erase_rects);
-                }
-                let skip_existing = !plan.emit_desired && !plan.erase_and_redraw;
-                terminal.draw(|frame| {
-                    draw_ui(
-                        frame,
-                        app_ref,
-                        &styles,
-                        theme_name,
-                        &slots,
-                        &desired,
-                        (&h1_key, &h2_key, &q_key),
-                        skip_existing,
-                    );
-                })?;
-                Ok(())
-            },
-            |_idx, g| {
-                resolve_cached_pixel_payload(cache_ref, &g.cache_key, g.rect.width, g.rect.height)
-            },
-        );
-        app.tracker = tracker;
-        outcome?;
+        // Wrap erase + Ratatui redraw + pixel emit inside DEC 2026 SyncGuard (zero flicker!)
+        {
+            let _sync = SyncGuard::begin()?;
+            let mut stdout = io::stdout();
+            let mut tracker = std::mem::take(&mut app.tracker);
+            let cache_ref = &app.cache;
+            let app_ref = &app;
+            let outcome = reconcile_and_emit_pixels(
+                &mut tracker,
+                &mut stdout,
+                &desired,
+                (term_size.width, term_size.height),
+                |_w, plan| {
+                    if plan.erase_and_redraw {
+                        mark_always_update_rects(terminal.current_buffer_mut(), &plan.erase_rects);
+                    }
+                    let skip_existing = !plan.emit_desired && !plan.erase_and_redraw;
+                    terminal.draw(|frame| {
+                        draw_ui(
+                            frame,
+                            app_ref,
+                            &styles,
+                            theme_name,
+                            &slots,
+                            &desired,
+                            skip_existing,
+                        );
+                    })?;
+                    Ok(())
+                },
+                |_idx, g| {
+                    resolve_cached_pixel_payload(
+                        cache_ref,
+                        &g.cache_key,
+                        g.rect.width,
+                        g.rect.height,
+                    )
+                },
+            );
+            app.tracker = tracker;
+            outcome?;
+        }
 
-        if event::poll(Duration::from_millis(200))? {
+        // Poll faster (40ms) while background fontdb is warming so masthead upgrades immediately!
+        let poll_ms = if !fonts_ready() { 40 } else { 200 };
+        if event::poll(Duration::from_millis(poll_ms))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
                     continue;
@@ -809,6 +900,8 @@ fn main() -> Result<()> {
                     KeyCode::Esc => {
                         if app.show_modal {
                             app.show_modal = false;
+                        } else if app.show_toast {
+                            app.show_toast = false;
                         } else {
                             break;
                         }
@@ -816,9 +909,10 @@ fn main() -> Result<()> {
                     KeyCode::Char(' ') => app.desktop_fonts_on = !app.desktop_fonts_on,
                     KeyCode::Char('f') => app.font_idx = (app.font_idx + 1) % FONT_ROLES.len(),
                     KeyCode::Char('s') => app.hero_rows = if app.hero_rows == 2 { 3 } else { 2 },
-                    KeyCode::Char('t') => app.theme_idx = (app.theme_idx + 1) % 5,
+                    KeyCode::Char('t') => app.theme_idx = (app.theme_idx + 1) % 6,
                     KeyCode::Char('p') => app.proto_idx = (app.proto_idx + 1) % PROTO_CHOICES.len(),
                     KeyCode::Char('m') | KeyCode::Char('?') => app.show_modal = !app.show_modal,
+                    KeyCode::Char('o') => app.show_toast = !app.show_toast,
                     KeyCode::Char('1') => {
                         app.doc_idx = 0;
                         app.scroll = 0;
@@ -831,6 +925,14 @@ fn main() -> Result<()> {
                         app.doc_idx = 2;
                         app.scroll = 0;
                     }
+                    KeyCode::Char('4') => {
+                        app.doc_idx = 3;
+                        app.scroll = 0;
+                    }
+                    KeyCode::Char('5') => {
+                        app.doc_idx = 4;
+                        app.scroll = 0;
+                    }
                     KeyCode::Up => {
                         app.doc_idx = app.doc_idx.saturating_sub(1);
                         app.scroll = 0;
@@ -839,7 +941,7 @@ fn main() -> Result<()> {
                         app.doc_idx = (app.doc_idx + 1).min(DOCS.len() - 1);
                         app.scroll = 0;
                     }
-                    KeyCode::Char('j') => app.scroll = app.scroll.saturating_add(1).min(8),
+                    KeyCode::Char('j') => app.scroll = app.scroll.saturating_add(1).min(14),
                     KeyCode::Char('k') => app.scroll = app.scroll.saturating_sub(1),
                     _ => {}
                 }

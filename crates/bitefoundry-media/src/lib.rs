@@ -65,12 +65,14 @@ pub use render::{
 };
 pub use sixel::{encode_sixel_rgba, redmean_dist_sq};
 pub use sniff::{
-    decode_data_image_uri, is_image_attachment, is_image_mime_or_name, is_safe_raster_image,
-    looks_like_html_bytes, looks_like_svg_bytes, validate_raster_image_bytes,
+    decode_data_image_uri, fonts_ready, is_image_attachment, is_image_mime_or_name,
+    is_safe_raster_image, looks_like_html_bytes, looks_like_svg_bytes, prewarm_fonts,
+    validate_raster_image_bytes,
 };
 pub use typography::{
-    build_typo_svg, installed_font_families, render_typo_slot, resolve_installed_font_name,
-    typo_slot_cache_key, FontRole, TypoSlot,
+    build_typo_svg, contains_cjk, has_unsupported_typo_chars, render_typo_slot,
+    resolve_installed_font_name, typo_slot_cache_key, FontRole, TypoSlot, MAX_TYPO_INPUT_CHARS,
+    MIN_TYPO_SLOT_PX_H, MIN_TYPO_SLOT_ROWS,
 };
 pub use win_console::{
     restore_windows_console_mode_flags, WIN_ENABLE_EXTENDED_FLAGS, WIN_ENABLE_QUICK_EDIT_MODE,

@@ -329,14 +329,49 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
 }
 
 #[cfg(feature = "svg-graphics")]
+static FONTDB: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> = std::sync::OnceLock::new();
+
+#[cfg(feature = "svg-graphics")]
 pub(crate) fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
-    use std::sync::OnceLock;
-    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(FONTDB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
         Arc::new(db)
     }))
+}
+
+#[cfg(feature = "svg-graphics")]
+pub(crate) fn try_shared_fontdb() -> Option<Arc<resvg::usvg::fontdb::Database>> {
+    FONTDB.get().cloned()
+}
+
+/// Spawns a one-shot background thread to populate the shared OS font database so the first
+/// [`crate::render_typo_slot`] call never stalls the TUI main thread.
+pub fn prewarm_fonts() {
+    #[cfg(feature = "svg-graphics")]
+    {
+        use std::sync::Once;
+        static PREWARM: Once = Once::new();
+        PREWARM.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("bf-fontdb-prewarm".to_string())
+                .spawn(|| {
+                    let _ = shared_fontdb();
+                });
+        });
+    }
+}
+
+/// Returns `true` once the shared system font database has finished loading.
+pub fn fonts_ready() -> bool {
+    #[cfg(feature = "svg-graphics")]
+    {
+        FONTDB.get().is_some()
+    }
+    #[cfg(not(feature = "svg-graphics"))]
+    {
+        false
+    }
 }
 
 #[cfg(feature = "svg-graphics")]
