@@ -6,23 +6,23 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/bitefoundry-kit"
 
 [workspace.dependencies]
-bitefoundry-auth = { path = "crates/bitefoundry-auth", version = "0.8.0", default-features = false }
-bitefoundry-html = { path = "crates/bitefoundry-html", version = "0.8.0", default-features = false }
-bitefoundry-mcp = { path = "crates/bitefoundry-mcp", version = "0.8.0" }
-bitefoundry-media = { path = "crates/bitefoundry-media", version = "0.8.0", default-features = false }
-bitefoundry-runtime = { path = "crates/bitefoundry-runtime", version = "0.8.0", default-features = false }
-bitefoundry-serve = { path = "crates/bitefoundry-serve", version = "0.8.0" }
-bitefoundry-sqlite = { path = "crates/bitefoundry-sqlite", version = "0.8.0", default-features = false }
-bitefoundry-theme = { path = "crates/bitefoundry-theme", version = "0.8.0" }
-bitefoundry-tui-chrome = { path = "crates/bitefoundry-tui-chrome", version = "0.8.0" }
-bitefoundry-tui-mouse = { path = "crates/bitefoundry-tui-mouse", version = "0.8.0" }
-bitefoundry-tui-preview = { path = "crates/bitefoundry-tui-preview", version = "0.8.0", default-features = false }
+bitefoundry-auth = { path = "crates/bitefoundry-auth", version = "0.9.0", default-features = false }
+bitefoundry-html = { path = "crates/bitefoundry-html", version = "0.9.0", default-features = false }
+bitefoundry-mcp = { path = "crates/bitefoundry-mcp", version = "0.9.0" }
+bitefoundry-media = { path = "crates/bitefoundry-media", version = "0.9.0", default-features = false }
+bitefoundry-runtime = { path = "crates/bitefoundry-runtime", version = "0.9.0", default-features = false }
+bitefoundry-serve = { path = "crates/bitefoundry-serve", version = "0.9.0" }
+bitefoundry-sqlite = { path = "crates/bitefoundry-sqlite", version = "0.9.0", default-features = false }
+bitefoundry-theme = { path = "crates/bitefoundry-theme", version = "0.9.0" }
+bitefoundry-tui-chrome = { path = "crates/bitefoundry-tui-chrome", version = "0.9.0" }
+bitefoundry-tui-mouse = { path = "crates/bitefoundry-tui-mouse", version = "0.9.0" }
+bitefoundry-tui-preview = { path = "crates/bitefoundry-tui-preview", version = "0.9.0", default-features = false }
 
 [profile.ci]
 inherits = "dev"
