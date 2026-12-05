@@ -144,7 +144,7 @@ pub struct HtmlPreviewState {
     pub(crate) graphic_cache: HashMap<(usize, u16, TerminalImageProtocol), CachedHtmlGraphic>,
     /// `(pixel_key, kitty_slot_index, payload)` of the viewport-cropped graphics drawn last frame,
     /// so a redraw at an unchanged scroll offset skips the crop and re-encode.
-    pub(crate) cropped_payloads: Vec<(String, u32, String)>,
+    pub(crate) cropped_payloads: Vec<(String, u32, Arc<str>)>,
 }
 
 impl Drop for HtmlPreviewState {
