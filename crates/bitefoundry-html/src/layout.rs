@@ -1,6 +1,8 @@
 //! Pure Ratatui lossless text layout primitives: styled wrapping, wrapped tables,
 //! CJK display-width padding, and cursor-following single-line input windowing.
 
+use std::borrow::Cow;
+
 use ratatui_core::style::Style;
 use ratatui_core::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -69,8 +71,11 @@ fn spans_display_width(spans: &[Span<'_>]) -> usize {
         .sum()
 }
 
-/// Expands `\r\n` / `\r` to `\n` and `\t` to 4 ASCII spaces.
-fn normalize_text(raw: &str) -> String {
+/// Expands `\r\n` / `\r` to `\n` and `\t` to 4 ASCII spaces (borrowing `raw` when it has neither).
+fn normalize_text(raw: &str) -> Cow<'_, str> {
+    if !raw.contains(['\r', '\t']) {
+        return Cow::Borrowed(raw);
+    }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -85,7 +90,7 @@ fn normalize_text(raw: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Splits a string into grapheme-like clusters so zero-width combining characters,
@@ -383,17 +388,25 @@ pub fn wrap_styled_spans(
 
                 // Lossless cluster-by-cluster fallback (handles CJK without spaces, long URLs,
                 // and `style.bg.is_some()` chips wider than `content_budget`).
+                // `chunk_w` sums cluster widths, an upper bound on the joined width (modifier, ZWJ
+                // and ligature sequences only narrow when joined), so the exact probe runs only near
+                // the line end.
                 let mut chunk = String::new();
+                let mut chunk_w = 0usize;
                 for cluster in split_clusters(token) {
-                    let next_chunk_w = {
-                        let mut probe = String::with_capacity(chunk.len() + cluster.len());
-                        probe.push_str(&chunk);
-                        probe.push_str(cluster);
-                        UnicodeWidthStr::width(probe.as_str())
-                    };
+                    let cluster_w = UnicodeWidthStr::width(cluster);
                     let avail = max_width.saturating_sub(cur_w);
 
-                    if next_chunk_w > avail {
+                    if chunk_w + cluster_w > avail {
+                        let base = chunk.len();
+                        chunk.push_str(cluster);
+                        let exact_w = UnicodeWidthStr::width(chunk.as_str());
+                        if exact_w <= avail {
+                            chunk_w = exact_w;
+                            continue;
+                        }
+                        chunk.truncate(base);
+                        chunk_w = 0;
                         if !chunk.is_empty() {
                             let chunk_w = UnicodeWidthStr::width(chunk.as_str());
                             push_or_merge_span(&mut cur_spans, &chunk, style);
@@ -414,6 +427,7 @@ pub fn wrap_styled_spans(
                     }
 
                     chunk.push_str(cluster);
+                    chunk_w += cluster_w;
                 }
 
                 if !chunk.is_empty() {
@@ -929,6 +943,288 @@ pub fn windowed_single_line_input(
 mod tests {
     use super::*;
     use ratatui_core::style::Color;
+
+    /// Pre-change wrapper with the per-cluster exact-width probe, kept as the oracle for
+    /// `cluster_wrap_matches_exact_probe_reference`.
+    fn wrap_styled_spans_reference(
+        spans: &[Span<'static>],
+        max_width: usize,
+        prefix: WrapPrefix<'_>,
+    ) -> Vec<Line<'static>> {
+        if max_width == 0 {
+            return vec![Line::default()];
+        }
+
+        let (first_prefix, first_w) = clamp_prefix(prefix.first, max_width);
+        let (cont_prefix, cont_w) = clamp_prefix(prefix.cont, max_width);
+        let cont_budget = max_width.saturating_sub(cont_w);
+
+        let mut out: Vec<Line<'static>> = Vec::new();
+        let mut cur_spans: Vec<Span<'static>> = first_prefix;
+        let mut cur_prefix_len = cur_spans.len();
+        let mut cur_w = first_w;
+        let mut has_content = false;
+        let mut just_soft_wrapped = false;
+        let mut saw_explicit_newline = false;
+
+        let emit_line = |out: &mut Vec<Line<'static>>,
+                         cur_spans: &mut Vec<Span<'static>>,
+                         cur_prefix_len: &mut usize,
+                         cur_w: &mut usize,
+                         has_content: &mut bool,
+                         trim_ws: bool| {
+            if trim_ws {
+                trim_trailing_ws_after(cur_spans, *cur_prefix_len);
+            }
+            let finished = std::mem::replace(cur_spans, cont_prefix.clone());
+            *cur_prefix_len = cur_spans.len();
+            *cur_w = cont_w;
+            *has_content = false;
+            out.push(Line::from(finished));
+        };
+
+        for span in spans {
+            let style = span.style;
+            let normalized = normalize_text(span.content.as_ref());
+            let segments = normalized.split('\n');
+            let mut first_seg = true;
+
+            for seg in segments {
+                if !first_seg {
+                    // Explicit newline: always emit the preceding line and start a fresh line.
+                    emit_line(
+                        &mut out,
+                        &mut cur_spans,
+                        &mut cur_prefix_len,
+                        &mut cur_w,
+                        &mut has_content,
+                        false,
+                    );
+                    just_soft_wrapped = false;
+                    saw_explicit_newline = true;
+                }
+                first_seg = false;
+
+                for token in split_word_tokens(seg) {
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let is_ws = token.chars().all(char::is_whitespace);
+                    let tok_w = UnicodeWidthStr::width(token);
+
+                    if is_ws {
+                        if just_soft_wrapped {
+                            // Drop whitespace that immediately follows a soft wrap boundary.
+                            continue;
+                        }
+                        if cur_w + tok_w <= max_width {
+                            push_or_merge_span(&mut cur_spans, token, style);
+                            cur_w += tok_w;
+                            has_content = true;
+                        } else if has_content {
+                            emit_line(
+                                &mut out,
+                                &mut cur_spans,
+                                &mut cur_prefix_len,
+                                &mut cur_w,
+                                &mut has_content,
+                                true,
+                            );
+                            just_soft_wrapped = true;
+                        } else {
+                            // Explicit leading whitespace wider than line: fit what we can.
+                            let avail = max_width.saturating_sub(cur_w);
+                            let mut chunk = String::new();
+                            let mut cw_sum = 0usize;
+                            for ch in token.chars() {
+                                let cw = ch.width().unwrap_or(0);
+                                if cw_sum + cw > avail {
+                                    break;
+                                }
+                                chunk.push(ch);
+                                cw_sum += cw;
+                            }
+                            if !chunk.is_empty() {
+                                push_or_merge_span(&mut cur_spans, &chunk, style);
+                                cur_w += cw_sum;
+                                has_content = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    just_soft_wrapped = false;
+
+                    // Fast path: whole token fits on the current line.
+                    if cur_w + tok_w <= max_width {
+                        push_or_merge_span(&mut cur_spans, token, style);
+                        cur_w += tok_w;
+                        has_content = true;
+                        continue;
+                    }
+
+                    // Word-first wrap: if token fits on a fresh continuation line, move it whole.
+                    if has_content && tok_w <= cont_budget {
+                        emit_line(
+                            &mut out,
+                            &mut cur_spans,
+                            &mut cur_prefix_len,
+                            &mut cur_w,
+                            &mut has_content,
+                            true,
+                        );
+                        push_or_merge_span(&mut cur_spans, token, style);
+                        cur_w += tok_w;
+                        has_content = true;
+                        continue;
+                    }
+
+                    // Lossless cluster-by-cluster fallback (handles CJK without spaces, long URLs,
+                    // and `style.bg.is_some()` chips wider than `content_budget`).
+                    let mut chunk = String::new();
+                    for cluster in split_clusters(token) {
+                        let next_chunk_w = {
+                            let mut probe = String::with_capacity(chunk.len() + cluster.len());
+                            probe.push_str(&chunk);
+                            probe.push_str(cluster);
+                            UnicodeWidthStr::width(probe.as_str())
+                        };
+                        let avail = max_width.saturating_sub(cur_w);
+
+                        if next_chunk_w > avail {
+                            if !chunk.is_empty() {
+                                let chunk_w = UnicodeWidthStr::width(chunk.as_str());
+                                push_or_merge_span(&mut cur_spans, &chunk, style);
+                                cur_w += chunk_w;
+                                chunk.clear();
+                                has_content = true;
+                            }
+                            if has_content {
+                                emit_line(
+                                    &mut out,
+                                    &mut cur_spans,
+                                    &mut cur_prefix_len,
+                                    &mut cur_w,
+                                    &mut has_content,
+                                    true,
+                                );
+                            }
+                        }
+
+                        chunk.push_str(cluster);
+                    }
+
+                    if !chunk.is_empty() {
+                        let chunk_w = UnicodeWidthStr::width(chunk.as_str());
+                        push_or_merge_span(&mut cur_spans, &chunk, style);
+                        cur_w += chunk_w;
+                        has_content = true;
+                    }
+                }
+            }
+        }
+
+        if has_content || out.is_empty() || saw_explicit_newline {
+            if just_soft_wrapped {
+                trim_trailing_ws_after(&mut cur_spans, cur_prefix_len);
+            }
+            out.push(Line::from(cur_spans));
+        }
+
+        out
+    }
+
+    #[test]
+    fn cluster_wrap_matches_exact_probe_reference() {
+        const ALPHABET: [&str; 12] = [
+            "좋아요",
+            "日本語",
+            "\u{1F44D}\u{1F3FD}",
+            "\u{0644}\u{0627}",
+            "👨\u{200D}👩\u{200D}👧",
+            "❤\u{FE0F}",
+            "e\u{0301}",
+            "🇰🇷",
+            "1\u{FE0F}\u{20E3}",
+            "한",
+            "https://example.com/a/very/long/path?q=1",
+            "a b",
+        ];
+        let check = |tokens: &[usize]| {
+            let text: String = tokens.iter().map(|&i| ALPHABET[i]).collect();
+            let spans = [Span::raw(text.clone())];
+            for width in 1..=12 {
+                assert_eq!(
+                    wrap_styled_spans(&spans, width, WrapPrefix::empty()),
+                    wrap_styled_spans_reference(&spans, width, WrapPrefix::empty()),
+                    "text={text:?} width={width}"
+                );
+            }
+        };
+
+        // Every sequence of 1..=4 tokens.
+        let mut all: Vec<Vec<usize>> = Vec::new();
+        let mut seqs: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 1..=4 {
+            seqs = seqs
+                .iter()
+                .flat_map(|s| {
+                    (0..ALPHABET.len()).map(move |i| {
+                        let mut next = s.clone();
+                        next.push(i);
+                        next
+                    })
+                })
+                .collect();
+            all.extend(seqs.iter().cloned());
+        }
+
+        // 5..=6 tokens: every token repeated, plus deterministic LCG samples.
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        for len in 5..=6 {
+            all.extend((0..ALPHABET.len()).map(|i| vec![i; len]));
+            for _ in 0..1_000 {
+                all.push(
+                    (0..len)
+                        .map(|_| {
+                            seed = seed
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            (seed >> 33) as usize % ALPHABET.len()
+                        })
+                        .collect(),
+                );
+            }
+        }
+
+        // ~0.6M wrap calls take seconds single-threaded in a debug build; split them across cores.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let check = &check;
+        std::thread::scope(|scope| {
+            for part in all.chunks(all.len().div_ceil(threads)) {
+                scope.spawn(move || part.iter().for_each(|s| check(s)));
+            }
+        });
+    }
+
+    #[test]
+    fn cluster_wrap_keeps_skin_tone_modifier_with_its_base() {
+        let spans = [Span::raw(
+            "좋아요\u{1F44D}\u{1F3FD}\u{1F44D}\u{1F3FD}\u{1F44D}\u{1F3FD}",
+        )];
+        let lines: Vec<String> = wrap_styled_spans(&spans, 7, WrapPrefix::empty())
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "좋아요",
+                "\u{1F44D}\u{1F3FD}\u{1F44D}\u{1F3FD}\u{1F44D}\u{1F3FD}"
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.starts_with('\u{1F3FD}')));
+    }
 
     fn lines_to_text(lines: &[Line<'_>]) -> String {
         lines

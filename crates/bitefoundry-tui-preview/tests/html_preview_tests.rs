@@ -469,6 +469,10 @@ fn graphic_cache_drops_stale_width_and_protocol_entries_and_reuses_cropped_paylo
     assert!(first[0].payload.is_some());
     let again = render(&mut state, 72, kitty);
     assert_eq!(first[0], again[0]);
+    assert!(std::sync::Arc::ptr_eq(
+        first[0].payload.as_ref().unwrap(),
+        again[0].payload.as_ref().unwrap()
+    ));
     state.set_scroll_y(6);
     let scrolled = render(&mut state, 72, kitty);
     assert!(crop_y(&scrolled[0]) > crop_y(&first[0]));

@@ -398,12 +398,12 @@ pub fn cached_pixel_payload_len(
                 && rendered.rows <= fit_rows
                 && rendered.pixel_payload.is_some())
         {
-            Some(rendered.pixel_payload.as_ref().map_or(0, String::len))
+            Some(rendered.pixel_payload.as_deref().map_or(0, str::len))
         } else {
             None
         }
     } else {
-        rendered.pixel_payload.as_ref().map(String::len)
+        rendered.pixel_payload.as_deref().map(str::len)
     }
 }
 
@@ -430,8 +430,8 @@ pub fn resolve_cached_pixel_payload<'a>(
         let eff_vw = vw.min(fit_cols);
         let eff_vh = vh.min(fit_rows);
         rendered
-            .viewport_pixel_payload(sx, sy, eff_vw, eff_vh)
-            .map(|(p, _, _)| Cow::Owned(p))
+            .viewport_pixel_payload_cow(sx, sy, eff_vw, eff_vh)
+            .map(|(p, _, _)| p)
             .or_else(|| {
                 if rendered.cols <= eff_vw && rendered.rows <= eff_vh {
                     rendered.pixel_payload.as_deref().map(Cow::Borrowed)
@@ -443,8 +443,8 @@ pub fn resolve_cached_pixel_payload<'a>(
         rendered.pixel_payload.as_deref().map(Cow::Borrowed)
     } else {
         rendered
-            .viewport_pixel_payload(0, 0, fit_cols, fit_rows)
-            .map(|(p, _, _)| Cow::Owned(p))
+            .viewport_pixel_payload_cow(0, 0, fit_cols, fit_rows)
+            .map(|(p, _, _)| p)
     }
 }
 
@@ -608,7 +608,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::protocol::{FitBox, TerminalGraphicsCaps};
@@ -995,6 +995,21 @@ mod tests {
         let rendered =
             decode_and_render_for_protocol(&png, FitBox::scrollable(20, 8, 200), (0, 0, 0), caps)
                 .unwrap();
+
+        // An uncropped viewport shares the stored payload; a cropped one is encoded fresh.
+        let (shared, _, _) = rendered.viewport_pixel_payload(0, 0, 200, 100).unwrap();
+        assert!(Arc::ptr_eq(
+            &shared,
+            rendered.pixel_payload.as_ref().unwrap()
+        ));
+        assert!(matches!(
+            rendered.viewport_pixel_payload_cow(0, 0, 200, 100),
+            Some((Cow::Borrowed(_), _, _))
+        ));
+        assert!(matches!(
+            rendered.viewport_pixel_payload_cow(1, 1, 10, 4),
+            Some((Cow::Owned(_), _, _))
+        ));
 
         let mut cache = DecodedImageCache::new();
         cache.insert("base:img".to_string(), rendered);
