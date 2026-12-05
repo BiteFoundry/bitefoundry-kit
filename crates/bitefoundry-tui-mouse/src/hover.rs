@@ -4,6 +4,8 @@ use std::io;
 
 use ratatui_core::layout::{Position, Rect};
 
+use crate::hitmap::HitMap;
+
 /// VT DECSET sequence enabling X10 clicks (`?1000h`), button-motion drag (`?1002h`),
 /// and SGR extended coordinates (`?1006h`).
 pub const VT_ENABLE_MOUSE_SGR: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
@@ -72,6 +74,23 @@ impl HoverState {
         true
     }
 
+    /// Updates the hovered position from raw `(col, row)` coordinates, returning `true` only
+    /// when the pointer moved onto a different `hitmap` target (or onto / off of one).
+    ///
+    /// Use this instead of [`Self::set_pos`] to skip re-renders while the pointer moves
+    /// between cells of the same row, button, or empty area.
+    pub fn set_pos_changed_target<T: PartialEq>(
+        &mut self,
+        pos: Option<(u16, u16)>,
+        hitmap: &HitMap<T>,
+    ) -> bool {
+        let pos = pos.map(|(col, row)| Position::new(col, row));
+        let target = |at: Option<Position>| at.and_then(|p| hitmap.hit_ref(p.x, p.y));
+        let changed = target(self.pos) != target(pos);
+        self.pos = pos;
+        changed
+    }
+
     /// Convenience wrapper around [`Self::set_pos`] taking raw `(col, row)` coordinates.
     pub fn set_coords(&mut self, col: u16, row: u16) -> bool {
         self.set_pos(Some(Position::new(col, row)))
@@ -118,6 +137,25 @@ mod tests {
         assert!(hover.set_coords(13, 4));
         assert!(hover.clear());
         assert!(!hover.clear());
+    }
+
+    #[test]
+    fn set_pos_changed_target_reports_only_target_changes() {
+        let mut hits = HitMap::new();
+        hits.add_line(0, 0, 10, "row-0");
+        hits.add_line(0, 1, 10, "row-1");
+        let mut hover = HoverState::new();
+
+        // Entering a target, then moving inside it.
+        assert!(hover.set_pos_changed_target(Some((2, 0)), &hits));
+        assert!(!hover.set_pos_changed_target(Some((7, 0)), &hits));
+        assert_eq!(hover.pos, Some(Position::new(7, 0)));
+        // Crossing to another target, then out to empty space and around inside it.
+        assert!(hover.set_pos_changed_target(Some((7, 1)), &hits));
+        assert!(hover.set_pos_changed_target(Some((7, 5)), &hits));
+        assert!(!hover.set_pos_changed_target(Some((8, 6)), &hits));
+        assert!(!hover.set_pos_changed_target(None, &hits));
+        assert_eq!(hover.pos, None);
     }
 
     #[test]

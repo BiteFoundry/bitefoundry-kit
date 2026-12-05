@@ -19,11 +19,11 @@ use crate::pragma::{
 };
 
 /// Default maximum number of idle read-only WAL connections retained by [`SqlitePool`].
-pub const DEFAULT_READER_POOL_SIZE: usize = 4;
+pub const DEFAULT_READER_POOL_SIZE: usize = 2;
 
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_CACHE_SIZE_KIB: i32 = -8_000;
-const DEFAULT_MMAP_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_CACHE_SIZE_KIB: i32 = -2_000;
+const DEFAULT_MMAP_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_JOURNAL_SIZE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_STMT_CACHE_CAPACITY: usize = 64;
 
@@ -35,9 +35,10 @@ pub struct SqlitePoolConfig {
     pub reader_pool_size: usize,
     /// `PRAGMA busy_timeout` in milliseconds.
     pub busy_timeout_ms: u64,
-    /// `PRAGMA cache_size` value (negative values specify KiB, e.g. `-8000` ≈ 8 MiB).
+    /// `PRAGMA cache_size` value (negative values specify KiB, e.g. `-2000` ≈ 2 MiB).
     pub cache_size_kib: i32,
-    /// `PRAGMA mmap_size` in bytes.
+    /// `PRAGMA mmap_size` in bytes. Applies to the connections that serve reads: the pooled
+    /// readers, or the writer when `reader_pool_size` is `0`.
     pub mmap_size_bytes: u64,
     /// `PRAGMA journal_size_limit` in bytes for WAL truncation.
     pub journal_size_limit_bytes: u64,
@@ -195,9 +196,15 @@ impl SqlitePool {
                 restrict_db_files(Path::new(filename))?;
             }
         }
-        apply_writer_pragmas_with_journal(&conn, &cfg, delete_journal).with_context(|| {
-            format!("Failed to apply SQLite writer PRAGMAs: {}", path.display())
-        })?;
+        // Reads go through the mmap-backed reader pool, so a second mapping of the same file
+        // on the writer would only inflate the process's mapped size.
+        let mut writer_cfg = cfg.clone();
+        if cfg.reader_pool_size > 0 {
+            writer_cfg.mmap_size_bytes = 0;
+        }
+        apply_writer_pragmas_with_journal(&conn, &writer_cfg, delete_journal).with_context(
+            || format!("Failed to apply SQLite writer PRAGMAs: {}", path.display()),
+        )?;
 
         let readers = if cfg.reader_pool_size > 0 {
             Some(Arc::new(Mutex::new(Vec::with_capacity(

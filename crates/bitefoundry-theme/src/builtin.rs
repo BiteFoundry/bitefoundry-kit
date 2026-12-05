@@ -171,6 +171,8 @@ pub fn builtin_entries() -> Vec<ThemeEntry> {
 
 /// Resolves a built-in theme (any of the 16 curated themes, `"editorial-auto"`,
 /// terminal fallbacks `ansi256`/`ansi16`/`no-color`, or their aliases) by name.
+///
+/// `"editorial-auto"` probes the terminal background once per process and reuses the result.
 pub fn builtin_theme(name: &str) -> Option<ThemeTokens> {
     let canonical = resolve_builtin_alias(name);
     match canonical.as_str() {
@@ -178,12 +180,10 @@ pub fn builtin_theme(name: &str) -> Option<ThemeTokens> {
         "ansi16" => return Some(ansi16()),
         "no-color" => return Some(no_color()),
         "editorial-auto" => {
-            return Some(
-                match crate::osc11::probe_terminal_brightness(crate::osc11::DEFAULT_OSC11_TIMEOUT) {
-                    Some(crate::osc11::TerminalBrightness::Light) => editorial_light(),
-                    Some(crate::osc11::TerminalBrightness::Dark) | None => editorial_dark(),
-                },
-            );
+            return Some(match crate::osc11::cached_terminal_brightness() {
+                Some(crate::osc11::TerminalBrightness::Light) => editorial_light(),
+                Some(crate::osc11::TerminalBrightness::Dark) | None => editorial_dark(),
+            });
         }
         _ => {}
     }

@@ -139,6 +139,9 @@ where
 
 /// Executes an async entrypoint on either a multi-threaded or `current_thread` Tokio runtime.
 ///
+/// The multi-threaded runtime runs 2–4 workers (by available parallelism) and at most 16
+/// blocking threads, so a TUI app does not spawn one OS thread per core on large machines.
+///
 /// On Windows debug builds (`all(windows, debug_assertions)`), spawns an 8 MiB stack worker thread
 /// so unoptimized `clap` parsers and deep async futures never overflow Windows' 1 MiB default main
 /// thread stack.
@@ -149,7 +152,12 @@ where
 {
     let run = move || -> Result<()> {
         let rt = if multi_thread {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4))
+                .unwrap_or(2);
             tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .max_blocking_threads(16)
                 .enable_all()
                 .build()?
         } else {

@@ -42,8 +42,9 @@
 //!   `ASCII_ICONS`) with `--no-nerd-fonts`, `BITEFOUNDRY_ASCII=1`, and `TERM=dumb` fallback.
 //! - [`terminal`]: Nesting-safe DEC Mode 2026 synchronized update guard (`SyncGuard`),
 //!   safe synchronized draw wrapper (`draw_synchronized`), DSR-timeout-resilient Ratatui
-//!   backend adapter (`SafeCursorBackend`, `open_resilient_terminal`), panic-safe terminal
-//!   teardown (`restore_terminal_best_effort`, `install_panic_hook`,
+//!   backend adapter (`SafeCursorBackend`, `open_resilient_terminal`,
+//!   `open_resilient_stdout`), panic-safe terminal teardown
+//!   (`restore_terminal_best_effort`, `install_panic_hook`,
 //!   `register_panic_cleanup`), RAII terminal session guard (`TerminalOptions`,
 //!   `TerminalGuard` with `enter_with_options`/`restore`/`reenter`), external
 //!   `$VISUAL`/`$EDITOR` handoff (`resolve_external_editor`,
@@ -197,11 +198,12 @@ pub use registry::{
 };
 pub use terminal::{
     coalesce_pushed_event, draw_synchronized, earliest_deadline, edit_text_in_external_editor,
-    event_invalidates_hitmap, install_panic_hook, next_loop_deadline, open_resilient_terminal,
-    refresh_cell_px_paused, register_panic_cleanup, resolve_external_editor,
-    resolve_external_editor_from, restore_terminal_best_effort, run_with_suspended_tui,
-    EventReader, FramePacer, PasteBurstDetector, SafeCursorBackend, SyncGuard, TermEventBacklog,
-    TerminalGuard, TerminalOptions, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
+    event_invalidates_hitmap, install_panic_hook, next_loop_deadline, open_resilient_stdout,
+    open_resilient_terminal, refresh_cell_px_paused, register_panic_cleanup,
+    resolve_external_editor, resolve_external_editor_from, restore_terminal_best_effort,
+    run_with_suspended_tui, EventReader, FramePacer, PasteBurstDetector, SafeCursorBackend,
+    SyncGuard, TermEventBacklog, TerminalGuard, TerminalOptions, BATCH_EVENT_CAP, BATCH_TIME_CAP,
+    FRAME_MIN_INTERVAL,
 };
 pub use text::{
     format_thousands, middle_truncate, selection_offset, truncate_width, truncate_width_ascii,

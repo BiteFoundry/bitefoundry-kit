@@ -156,6 +156,17 @@ pub fn open_resilient_terminal<W: Write>(
     Terminal::new(backend)
 }
 
+/// [`open_resilient_terminal`] over stdout behind a 64 KiB [`io::BufWriter`].
+///
+/// Ratatui queues one small write per changed cell and flushes once per frame; raw
+/// [`io::Stdout`] is line-buffered at 1 KiB, so a full repaint otherwise becomes hundreds of
+/// write syscalls. Anything written straight to `io::stdout()` goes out immediately, so do
+/// that only between frames (each `draw` ends with a flush).
+pub fn open_resilient_stdout(
+) -> io::Result<Terminal<SafeCursorBackend<CrosstermBackend<io::BufWriter<io::Stdout>>>>> {
+    open_resilient_terminal(io::BufWriter::with_capacity(64 * 1024, io::stdout()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -420,6 +431,13 @@ mod tests {
         assert_eq!(inner.show_cursor_calls, 1);
         assert_eq!(inner.clear_region_calls, 1);
         assert_eq!(inner.flush_calls, 1);
+    }
+
+    #[test]
+    fn open_resilient_stdout_returns_a_buffered_stdout_terminal() {
+        type BufferedStdoutTerminal =
+            Terminal<SafeCursorBackend<CrosstermBackend<io::BufWriter<io::Stdout>>>>;
+        let _open: fn() -> io::Result<BufferedStdoutTerminal> = open_resilient_stdout;
     }
 
     #[test]
