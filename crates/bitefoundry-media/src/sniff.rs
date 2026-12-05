@@ -348,6 +348,26 @@ pub(crate) fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
 }
 
 #[cfg(feature = "svg-graphics")]
+static EMPTY_FONTDB: std::sync::OnceLock<Arc<resvg::usvg::fontdb::Database>> =
+    std::sync::OnceLock::new();
+
+/// `true` when `bytes` may draw text: gzip or non-UTF-8 input, a `<text` / `:text` element,
+/// or a nested `data:image/svg` document. Other SVGs render without scanning system fonts.
+#[cfg(feature = "svg-graphics")]
+fn svg_needs_fonts(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0x1F, 0x8B]) || std::str::from_utf8(bytes).is_err() {
+        return true;
+    }
+    [&b"<text"[..], b":text", b"data:image/svg"]
+        .iter()
+        .any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        })
+}
+
+#[cfg(feature = "svg-graphics")]
 pub(crate) fn try_shared_fontdb() -> Option<Arc<resvg::usvg::fontdb::Database>> {
     FONTDB.get().cloned()
 }
@@ -460,8 +480,13 @@ pub(crate) fn rasterize_svg_png(
     }
     let (max_px_w, max_px_h) = svg_raster_bounds(fit, cell_px);
     let normalized = ensure_svg_xmlns(bytes);
+    let fontdb = if svg_needs_fonts(bytes) {
+        shared_fontdb()
+    } else {
+        Arc::clone(EMPTY_FONTDB.get_or_init(|| Arc::new(resvg::usvg::fontdb::Database::new())))
+    };
     let opts = usvg::Options {
-        fontdb: shared_fontdb(),
+        fontdb,
         font_family: "sans-serif".to_string(),
         ..usvg::Options::default()
     };
@@ -507,4 +532,26 @@ pub(crate) fn rasterize_svg_png(
     bail!(
         "SVG image preview requires the `svg-graphics` feature (rebuild with `--features svg-graphics`)"
     )
+}
+
+#[cfg(all(test, feature = "svg-graphics"))]
+mod tests {
+    use super::svg_needs_fonts;
+
+    #[test]
+    fn svg_needs_fonts_only_for_text_gzip_nested_svg_or_non_utf8() {
+        assert!(!svg_needs_fonts(
+            br#"<svg width="10" height="10"><rect width="10" height="10"/><circle r="2"/></svg>"#
+        ));
+        for svg in [
+            &br#"<svg><text x="1" y="9">Hi</text></svg>"#[..],
+            br#"<svg><TEXT x="1" y="9">Hi</TEXT></svg>"#,
+            br#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:text>Hi</svg:text></svg:svg>"#,
+            br#"<svg><image href="data:image/svg+xml;base64,PHN2Zz48dGV4dD5IaTwvdGV4dD48L3N2Zz4="/></svg>"#,
+            &[0x1F, 0x8B, 0x08, 0x00],
+            b"<svg>\xFF</svg>",
+        ] {
+            assert!(svg_needs_fonts(svg), "{}", String::from_utf8_lossy(svg));
+        }
+    }
 }

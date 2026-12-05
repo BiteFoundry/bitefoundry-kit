@@ -656,7 +656,7 @@ pub fn render_typo_slot(
         format_label: format!("Typo ({})", effective_slot.font.label()),
         protocol: caps.protocol,
         lines: Vec::new(),
-        pixel_payload: Some(pixel_payload),
+        pixel_payload: Some(pixel_payload.into()),
         scroll_backing: None,
     };
     cache.insert(key, rendered);

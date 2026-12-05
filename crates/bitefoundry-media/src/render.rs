@@ -1,5 +1,6 @@
 //! High-level image decoding, protocol rendering, viewport-cropped scrolling, and CLI stdout output.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -65,7 +66,7 @@ pub struct RenderedTerminalImage {
     pub protocol: TerminalImageProtocol,
     pub lines: Vec<Line<'static>>,
     /// Pre-encoded escape sequence payload when `protocol.is_pixel()` is true (positioned by caller in TUI).
-    pub pixel_payload: Option<String>,
+    pub pixel_payload: Option<Arc<str>>,
     /// Optional scrollable pixel backing used to generate viewport-cropped slices on scroll.
     pub(crate) scroll_backing: Option<PixelScrollBacking>,
 }
@@ -81,7 +82,7 @@ impl RenderedTerminalImage {
         let mut total = std::mem::size_of::<Self>()
             + self.format_label.capacity()
             + self.lines.capacity() * std::mem::size_of::<Line<'static>>()
-            + self.pixel_payload.as_ref().map_or(0, String::capacity)
+            + self.pixel_payload.as_deref().map_or(0, str::len)
             + self
                 .scroll_backing
                 .as_ref()
@@ -210,18 +211,39 @@ impl RenderedTerminalImage {
 
     /// Returns a viewport-cropped pixel protocol payload `(payload, draw_cols, draw_rows)` guaranteed
     /// to fit within `(view_cols, view_rows)` cells starting at cell offset `(scroll_x, scroll_y)`.
+    ///
+    /// An uncropped viewport shares [`Self::pixel_payload`] (an `Arc` clone, no copy).
     pub fn viewport_pixel_payload(
         &self,
         scroll_x: u16,
         scroll_y: u16,
         view_cols: u16,
         view_rows: u16,
-    ) -> Option<(String, u16, u16)> {
+    ) -> Option<(Arc<str>, u16, u16)> {
+        let (payload, cols, rows) =
+            self.viewport_pixel_payload_cow(scroll_x, scroll_y, view_cols, view_rows)?;
+        let payload = match payload {
+            Cow::Borrowed(_) => Arc::clone(self.pixel_payload.as_ref()?),
+            Cow::Owned(cropped) => Arc::from(cropped),
+        };
+        Some((payload, cols, rows))
+    }
+
+    /// Like [`Self::viewport_pixel_payload`], but borrows [`Self::pixel_payload`] when no crop is
+    /// needed and returns an owned payload only for a cropped viewport.
+    pub fn viewport_pixel_payload_cow(
+        &self,
+        scroll_x: u16,
+        scroll_y: u16,
+        view_cols: u16,
+        view_rows: u16,
+    ) -> Option<(Cow<'_, str>, u16, u16)> {
         if !self.protocol.is_pixel() || view_cols == 0 || view_rows == 0 {
             return None;
         }
         if self.can_emit_full_payload_without_crop(scroll_x, scroll_y, view_cols, view_rows) {
-            return Some((self.pixel_payload.clone()?, self.cols, self.rows));
+            let payload = self.pixel_payload.as_deref()?;
+            return Some((Cow::Borrowed(payload), self.cols, self.rows));
         }
 
         let backing = self.scroll_backing.as_ref()?;
@@ -266,7 +288,7 @@ impl RenderedTerminalImage {
                     crop_w as usize,
                     crop_h as usize,
                 );
-                Some((payload, draw_cols, draw_rows))
+                Some((Cow::Owned(payload), draw_cols, draw_rows))
             }
             PixelScrollBacking::Source {
                 image,
@@ -325,7 +347,7 @@ impl RenderedTerminalImage {
                         return None;
                     }
                 };
-                Some((payload, draw_cols, draw_rows))
+                Some((Cow::Owned(payload), draw_cols, draw_rows))
             }
         }
     }
@@ -581,7 +603,7 @@ pub fn decode_and_render_for_protocol(
         format_label,
         protocol: caps.protocol,
         lines: Vec::new(),
-        pixel_payload: Some(payload),
+        pixel_payload: Some(payload.into()),
         scroll_backing,
     })
 }
@@ -691,7 +713,11 @@ pub fn render_ansi_stdout_with_caps(
         }
         TerminalImageProtocol::Sixel => {
             let rendered = decode_and_render_for_protocol(bytes, fit, (0, 0, 0), caps)?;
-            let mut out = rendered.pixel_payload.unwrap_or_default();
+            let mut out = rendered
+                .pixel_payload
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned();
             out.push('\n');
             Ok(out)
         }

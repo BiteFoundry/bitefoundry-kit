@@ -1,6 +1,8 @@
 //! Shared pixel-layer placement helpers, `CellDiffOption::Skip` buffer masking,
 //! and elevated modal surface styling shared by HTML and Image preview modals.
 
+use std::sync::Arc;
+
 use bitefoundry_media::{ActivePixelGraphic, PixelPlacement, TerminalImageProtocol};
 use bitefoundry_theme::SemanticStyles;
 use bitefoundry_tui_chrome::{clear_box_area, truncate_width};
@@ -21,7 +23,7 @@ pub struct PixelLayerPlacement {
     pub cache_key: String,
     pub rect: Rect,
     pub protocol: TerminalImageProtocol,
-    pub payload: Option<String>,
+    pub payload: Option<Arc<str>>,
 }
 
 impl PixelLayerPlacement {
@@ -31,7 +33,7 @@ impl PixelLayerPlacement {
         cache_key: impl Into<String>,
         rect: Rect,
         protocol: TerminalImageProtocol,
-        payload: Option<String>,
+        payload: Option<Arc<str>>,
     ) -> Self {
         Self {
             cache_key: cache_key.into(),
@@ -49,7 +51,7 @@ impl PixelLayerPlacement {
             self.cache_key.clone(),
             self.rect,
             self.protocol,
-            self.payload.as_ref().map_or(0, String::len),
+            self.payload.as_deref().map_or(0, str::len),
         )
     }
 

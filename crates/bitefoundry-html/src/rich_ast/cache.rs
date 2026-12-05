@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::model::RichBlock;
 
 /// Default maximum number of cached parse results.
-pub const DEFAULT_CACHE_CAPACITY: usize = 1024;
+pub const DEFAULT_CACHE_CAPACITY: usize = 256;
 
 /// Default upper bound (in bytes) on HTML payloads eligible for caching.
 pub const DEFAULT_MAX_HTML_BYTES: usize = 256 * 1024;
