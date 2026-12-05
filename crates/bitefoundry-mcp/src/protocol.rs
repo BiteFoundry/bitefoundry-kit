@@ -12,6 +12,9 @@ pub const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// MCP protocol versions supported by this framework, ordered oldest to newest.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
+/// MCP protocol versions accepted over Streamable HTTP (introduced in `2025-03-26`), oldest first.
+pub const STREAMABLE_HTTP_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2025-06-18"];
+
 /// Newest MCP protocol version advertised when the client omits or requests an unknown version.
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -34,13 +37,20 @@ pub const INTERNAL_ERROR: i64 = -32603;
 ///
 /// Echoes `requested` if supported; otherwise falls back to [`LATEST_PROTOCOL_VERSION`].
 pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    negotiate_protocol_version_from(requested, SUPPORTED_PROTOCOL_VERSIONS)
+}
+
+/// Negotiates an MCP protocol version against `supported` (ordered oldest to newest).
+///
+/// Echoes `requested` if supported; otherwise falls back to the newest entry of `supported`
+/// (or [`LATEST_PROTOCOL_VERSION`] when `supported` is empty).
+pub fn negotiate_protocol_version_from<'a>(
+    requested: Option<&str>,
+    supported: &[&'a str],
+) -> &'a str {
     requested
-        .and_then(|req| {
-            SUPPORTED_PROTOCOL_VERSIONS
-                .iter()
-                .copied()
-                .find(|&supported| supported == req)
-        })
+        .and_then(|req| supported.iter().copied().find(|&version| version == req))
+        .or_else(|| supported.last().copied())
         .unwrap_or(LATEST_PROTOCOL_VERSION)
 }
 
@@ -298,6 +308,32 @@ mod tests {
             LATEST_PROTOCOL_VERSION
         );
         assert_eq!(negotiate_protocol_version(None), LATEST_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn negotiates_against_a_custom_supported_list() {
+        let http = STREAMABLE_HTTP_PROTOCOL_VERSIONS;
+        assert_eq!(
+            negotiate_protocol_version_from(Some("2025-03-26"), http),
+            "2025-03-26"
+        );
+        assert_eq!(
+            negotiate_protocol_version_from(Some("2025-06-18"), http),
+            "2025-06-18"
+        );
+        assert_eq!(
+            negotiate_protocol_version_from(Some("2024-11-05"), http),
+            "2025-06-18"
+        );
+        assert_eq!(negotiate_protocol_version_from(None, http), "2025-06-18");
+        assert_eq!(
+            negotiate_protocol_version_from(Some("2099-01-01"), &["2024-11-05"]),
+            "2024-11-05"
+        );
+        assert_eq!(
+            negotiate_protocol_version_from(Some("2024-11-05"), &[]),
+            LATEST_PROTOCOL_VERSION
+        );
     }
 
     #[tokio::test]
