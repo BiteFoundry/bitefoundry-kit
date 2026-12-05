@@ -13,8 +13,8 @@ use bitefoundry_runtime::daemon::{
     format_unix_rfc3339, ipc_roundtrip, is_daemon_alive_fast_at, nudge_daemon_at, ping_daemon_at,
     query_daemon_status_at, read_limited_line, stop_daemon_at,
     stop_daemon_if_incompatible_scope_at, try_connect_tui_at, write_secret_file_atomic,
-    AuthenticatedRequest, ChannelDaemonBackend, DaemonBackend, DaemonBindOutcome, DaemonHost,
-    DaemonHostConfig, DaemonPaths, DaemonRequest, DaemonResponse, DaemonRuntimeInfo,
+    AuthenticatedRequest, ChannelDaemonBackend, DaemonBackend, DaemonBindOutcome, DaemonClient,
+    DaemonHost, DaemonHostConfig, DaemonPaths, DaemonRequest, DaemonResponse, DaemonRuntimeInfo,
     DaemonStartConfig, DaemonStatus, IpcTransportConfig, ScopeMatchPolicy, SyncStatusSnapshot,
     TuiConnectOptions, AUTO_SPAWN_ENV, DEFAULT_IPC_CONNECT_TIMEOUT,
 };
@@ -452,6 +452,101 @@ async fn streaming_tui_subscribers_receive_replay_broadcasts_lag_catchup_and_tra
 
     assert!(stop_daemon_at(&paths, &transport).await.unwrap());
     server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn subscriber_command_failures_get_failed_ack_and_stream_continues() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = DaemonPaths::prefixed(tmp.path(), "sub-ack");
+    let transport = test_transport(true);
+    let backend = Arc::new(RecordingBackend::default());
+    let host_cfg =
+        DaemonHostConfig::new(paths.clone(), transport.clone(), "0.9.0").with_signals(false);
+    let host = DaemonHost::<TestCmd, TestFocus, TestEvent, _>::bind(host_cfg, Arc::clone(&backend))
+        .await
+        .unwrap();
+    let handle = host.handle();
+    let server_task = tokio::spawn(host.serve());
+    let mut client = try_connect_tui_at::<TestCmd, TestFocus, TestEvent>(
+        &paths,
+        &transport,
+        &TuiConnectOptions::new(),
+    )
+    .await
+    .expect("subscriber should attach");
+
+    client
+        .send_command(TestCmd::FailWith {
+            reason: "command boom".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_frame(&mut client).await,
+        DaemonResponse::Ack {
+            ok: false,
+            error: Some("command boom".into()),
+        }
+    );
+
+    let focus = TestFocus {
+        target: Some("chat-9".into()),
+    };
+    client
+        .send_nudge(
+            Some(TestCmd::FailWith {
+                reason: "nudge boom".into(),
+            }),
+            Some(focus.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next_frame(&mut client).await,
+        DaemonResponse::Ack {
+            ok: false,
+            error: Some("nudge boom".into()),
+        }
+    );
+    let last_focus = backend.focus_updates.lock().unwrap().last().cloned();
+    assert!(matches!(last_focus, Some((Some(_), f)) if f == focus));
+
+    // Successful commands and focus-only nudges stay silent: the next frame answers the ping.
+    client.send_command(TestCmd::SyncNow).await.unwrap();
+    client
+        .send_nudge(None, Some(TestFocus::default()))
+        .await
+        .unwrap();
+    client
+        .send_nudge(Some(TestCmd::SyncNow), None)
+        .await
+        .unwrap();
+    client.ping().await.unwrap();
+    assert_eq!(next_frame(&mut client).await, DaemonResponse::Pong);
+
+    handle.publish_event(TestEvent::ItemsUpdated { count: 3 });
+    assert_eq!(
+        next_frame(&mut client).await,
+        DaemonResponse::Event(TestEvent::ItemsUpdated { count: 3 })
+    );
+    assert_eq!(
+        *backend.commands.lock().unwrap(),
+        vec![TestCmd::SyncNow, TestCmd::SyncNow]
+    );
+
+    drop(client);
+    assert!(stop_daemon_at(&paths, &transport).await.unwrap());
+    server_task.await.unwrap().unwrap();
+}
+
+async fn next_frame(
+    client: &mut DaemonClient<TestCmd, TestFocus, TestEvent>,
+) -> DaemonResponse<TestEvent> {
+    tokio::time::timeout(Duration::from_secs(5), client.recv_frame())
+        .await
+        .expect("daemon frame within 5 s")
+        .unwrap()
+        .expect("subscriber stream still open")
 }
 
 async fn wait_for_attached_clients(
