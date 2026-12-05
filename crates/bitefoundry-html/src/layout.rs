@@ -190,7 +190,7 @@ fn clamp_prefix(prefix: &[Span<'static>], max_width: usize) -> (Vec<Span<'static
     (out, final_w)
 }
 
-fn push_or_merge_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+pub(crate) fn push_or_merge_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }

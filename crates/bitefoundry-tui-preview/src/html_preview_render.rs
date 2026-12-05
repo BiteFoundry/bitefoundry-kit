@@ -347,6 +347,13 @@ pub fn render_html_preview_modal(
     let mut pixel_skip_rects: Vec<Rect> = Vec::new();
     let mut kitty_slot_index: u32 = 0;
 
+    // Entries decoded for another width or protocol are unreachable until the terminal is resized
+    // back; dropping them keeps a resize from accumulating one decoded copy per width.
+    state
+        .graphic_cache
+        .retain(|k, _| k.1 == content_w && k.2 == ctx.graphics_caps.protocol);
+    let mut prev_cropped = std::mem::take(&mut state.cropped_payloads);
+
     for g in &visible_graphics {
         let g_start = g.line_start;
         let g_end = g.line_start.saturating_add(g.line_count);
@@ -406,44 +413,77 @@ pub fn render_html_preview_modal(
                 .y
                 .saturating_add(u16::try_from(slice_start.saturating_sub(vis_top)).unwrap_or(0));
 
-            if let Some((raw_payload, draw_cols, draw_rows)) =
-                rendered_img.viewport_pixel_payload(0, crop_y, content_w, vis_rows)
-            {
-                let draw_w = draw_cols.min(content_w);
-                let draw_h = draw_rows.min(vis_rows);
-                if draw_w > 0 && draw_h > 0 {
-                    let payload = if rendered_img.protocol == TerminalImageProtocol::Kitty {
-                        let rewritten =
-                            rewrite_kitty_image_id(Cow::Owned(raw_payload), kitty_slot_index)
-                                .into_owned();
-                        kitty_slot_index = kitty_slot_index.saturating_add(1);
-                        rewritten
-                    } else {
-                        raw_payload
-                    };
-                    let draw_rect = Rect::new(content_area.x, screen_y, draw_w, draw_h);
-                    let pixel_key = format!(
-                        "html:n{}:w{}:r{}x{}:{}:c{},{}",
-                        g.node_id.0,
-                        content_w,
-                        rendered_img.cols,
-                        rendered_img.rows,
-                        rendered_img.protocol.as_str(),
-                        crop_y,
-                        vis_rows
-                    );
-                    let placement = PixelLayerPlacement::new(
-                        pixel_key,
-                        draw_rect,
-                        rendered_img.protocol,
-                        Some(payload),
-                    );
-                    if placement.matches_active(ctx.active_pixels) {
-                        pixel_skip_rects.push(draw_rect);
-                    }
-                    pending_pixels.push(placement);
-                }
+            let Some((draw_cols, draw_rows)) =
+                rendered_img.viewport_pixel_dims(0, crop_y, content_w, vis_rows)
+            else {
+                continue;
+            };
+            let draw_w = draw_cols.min(content_w);
+            let draw_h = draw_rows.min(vis_rows);
+            if draw_w == 0 || draw_h == 0 {
+                continue;
             }
+            let pixel_key = format!(
+                "html:n{}:w{}:r{}x{}:{}:c{},{}",
+                g.node_id.0,
+                content_w,
+                rendered_img.cols,
+                rendered_img.rows,
+                rendered_img.protocol.as_str(),
+                crop_y,
+                vis_rows
+            );
+
+            // A cropped viewport costs a crop + re-encode per call; while the same crop of the
+            // same decode stays on screen, reuse last frame's payload instead.
+            let is_crop = crop_y != 0 || vis_rows < rendered_img.rows;
+            let memo_idx = (is_crop && !needs_decode)
+                .then(|| {
+                    prev_cropped
+                        .iter()
+                        .position(|(k, i, _)| *k == pixel_key && *i == kitty_slot_index)
+                })
+                .flatten();
+            let payload = if let Some(idx) = memo_idx {
+                let entry = prev_cropped.swap_remove(idx);
+                let payload = entry.2.clone();
+                state.cropped_payloads.push(entry);
+                payload
+            } else {
+                let Some((raw_payload, _, _)) =
+                    rendered_img.viewport_pixel_payload(0, crop_y, content_w, vis_rows)
+                else {
+                    continue;
+                };
+                let payload = if rendered_img.protocol == TerminalImageProtocol::Kitty {
+                    rewrite_kitty_image_id(Cow::Owned(raw_payload), kitty_slot_index).into_owned()
+                } else {
+                    raw_payload
+                };
+                if is_crop {
+                    state.cropped_payloads.push((
+                        pixel_key.clone(),
+                        kitty_slot_index,
+                        payload.clone(),
+                    ));
+                }
+                payload
+            };
+            if rendered_img.protocol == TerminalImageProtocol::Kitty {
+                kitty_slot_index = kitty_slot_index.saturating_add(1);
+            }
+
+            let draw_rect = Rect::new(content_area.x, screen_y, draw_w, draw_h);
+            let placement = PixelLayerPlacement::new(
+                pixel_key,
+                draw_rect,
+                rendered_img.protocol,
+                Some(payload),
+            );
+            if placement.matches_active(ctx.active_pixels) {
+                pixel_skip_rects.push(draw_rect);
+            }
+            pending_pixels.push(placement);
         }
     }
 
