@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthChar;
 
-use super::{draw_modal_shell, put_truncated, ModalStyles};
+use super::{draw_modal_card, put_truncated, ModalStyles};
 use crate::guard::centered_modal_rect;
 use crate::ime::{is_actionable_key, printable_text_char};
 
@@ -249,7 +249,7 @@ pub fn render_path_input_modal(
         return Rect::ZERO;
     }
     let styles = ModalStyles::from_semantic(semantic);
-    let inner = draw_modal_shell(buf, rect, &state.title, &styles);
+    let inner = draw_modal_card(buf, area, rect, &state.title, &styles);
     if inner.width == 0 || inner.height == 0 {
         return rect;
     }

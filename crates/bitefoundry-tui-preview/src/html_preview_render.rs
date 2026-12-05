@@ -167,14 +167,29 @@ pub fn render_html_preview_modal(
     }
 
     let styles = PreviewStyles::from_semantic(ctx.semantic);
-    let mode_pill = match state.mode() {
-        HtmlPreviewMode::Raw => "[m: Rich]",
-        HtmlPreviewMode::Rich => "[m: Raw]",
+    let (mode_pill, browser_pill, close_pill) = if styles.supports_tonal {
+        (
+            match state.mode() {
+                HtmlPreviewMode::Raw => " m Rich ",
+                HtmlPreviewMode::Rich => " m Raw ",
+            },
+            " o Browser ",
+            " ✕ Esc ",
+        )
+    } else {
+        (
+            match state.mode() {
+                HtmlPreviewMode::Raw => "[m: Rich]",
+                HtmlPreviewMode::Rich => "[m: Raw]",
+            },
+            "[o: Browser]",
+            "[✕ Esc]",
+        )
     };
     let pills: [(&str, HeaderPill); 3] = [
         (mode_pill, HeaderPill::Mode),
-        ("[o: Browser]", HeaderPill::Browser),
-        ("[✕ Esc]", HeaderPill::Close),
+        (browser_pill, HeaderPill::Browser),
+        (close_pill, HeaderPill::Close),
     ];
 
     let mut visible_pills: Vec<(&str, HeaderPill, u16)> = Vec::new();
@@ -206,7 +221,7 @@ pub fn render_html_preview_modal(
         ""
     };
     let title = format!(" {} [{}{}] ", state.title(), mode_badge, js_badge);
-    let inner = render_modal_frame(buf, rect, &title, title_budget, &styles);
+    let inner = render_modal_frame(buf, area, rect, &title, title_budget, &styles);
 
     let mut layout = HtmlPreviewLayout {
         modal: rect,

@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use unicode_width::UnicodeWidthStr;
 
-use super::{draw_modal_shell, fill_row, put_truncated, ModalStyles};
+use super::{draw_modal_card, fill_selected_row, put_truncated, ModalStyles};
 use crate::guard::centered_modal_rect;
 use crate::ime::{is_actionable_key, printable_text_char};
 use crate::text::{selection_offset, truncate_width};
@@ -246,7 +246,7 @@ pub fn render_palette_modal(
     } else {
         state.title.as_str()
     };
-    let inner = draw_modal_shell(buf, rect, title, &styles);
+    let inner = draw_modal_card(buf, area, rect, title, &styles);
     if inner.width == 0 || inner.height == 0 {
         return rect;
     }
@@ -289,16 +289,27 @@ pub fn render_palette_modal(
         let item = &state.entries[orig_idx];
         let is_sel = f_idx == sel;
         let row_style = if is_sel {
-            fill_row(buf, inner.x, y, inner.width, styles.selected);
+            fill_selected_row(buf, inner.x, y, inner.width, &styles);
             styles.selected
         } else {
             styles.surface
         };
         let short_w = UnicodeWidthStr::width(item.shortcut.as_str()).min(18);
         let right_reserve = if short_w > 0 { short_w + 3 } else { 1 };
-        let label_budget = w.saturating_sub(right_reserve + 1);
-        let label = format!(" {}", truncate_width(&item.label, label_budget));
-        buf.set_stringn(inner.x, y, label, label_budget + 1, row_style);
+        let lead = if styles.supports_tonal {
+            2usize
+        } else {
+            1usize
+        };
+        let label_budget = w.saturating_sub(right_reserve + lead);
+        let label = truncate_width(&item.label, label_budget);
+        buf.set_stringn(
+            inner.x.saturating_add(u16::try_from(lead).unwrap_or(1)),
+            y,
+            label,
+            label_budget,
+            row_style,
+        );
         if short_w > 0 && w > short_w + 2 {
             let sx = inner
                 .right()

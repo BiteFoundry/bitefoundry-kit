@@ -1,6 +1,6 @@
 //! Shared Ratatui editorial frame, section header, pane divider, and responsive keycap hint bar.
 
-use bitefoundry_theme::SemanticStyles;
+use bitefoundry_theme::{SemanticStyles, ThemeTokens};
 use bitefoundry_tui_mouse::HitMap;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use unicode_width::UnicodeWidthStr;
 
+use crate::guard::clear_box_area;
 use crate::text::truncate_width_ascii;
 
 /// Single-line borders for terminals limited to ASCII glyphs.
@@ -47,12 +48,16 @@ pub(crate) fn draw_frame_border(buf: &mut Buffer, area: Rect, style: Style, asci
     }
 }
 
-/// Semantic style bundle for [`draw_rounded_frame`], [`render_section_header`], and
-/// [`paint_vertical_divider`].
+/// Semantic style bundle for [`draw_surface_frame`], [`draw_borderless_top_bar`],
+/// [`draw_rounded_frame`], [`draw_pane_header`], [`draw_elevated_card`],
+/// [`render_section_header`], and [`paint_vertical_divider`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStyles {
     /// Use ASCII for chrome glyphs and truncation markers.
     pub ascii: bool,
+    /// True when tonal surface fills can separate panes, bars, pills, and floating cards
+    /// without outer box-drawing borders.
+    pub supports_tonal: bool,
     pub rule: Style,
     pub rule_focused: Style,
     pub title: Style,
@@ -64,6 +69,20 @@ pub struct FrameStyles {
     pub hover_pill: Style,
     pub hover: Style,
     pub selected: Style,
+    /// Surface fill for flat top header and bottom status bars.
+    pub bar: Style,
+    /// Surface fill for sidebar rails and inspector drawers.
+    pub sidebar: Style,
+    /// Surface fill for floating elevated modal cards.
+    pub elevated: Style,
+    /// Resting surface pill fill (replaces `[key label]` brackets on tonal themes).
+    pub pill: Style,
+    /// Accent-bold keycap painted inside a resting surface pill.
+    pub pill_keycap: Style,
+    /// Secondary label painted inside a resting surface pill.
+    pub pill_label: Style,
+    /// Continuous left accent rail (`▎`) painted on selected list rows.
+    pub accent_rail: Style,
 }
 
 impl FrameStyles {
@@ -87,6 +106,7 @@ impl FrameStyles {
         };
         Self {
             ascii: false,
+            supports_tonal: t.supports_tonal_surfaces(),
             rule: styles.rule_style(false),
             rule_focused: styles.rule_style(true),
             title: styles.title(true),
@@ -98,8 +118,514 @@ impl FrameStyles {
             hover_pill: styles.brand_pill_style(true),
             hover,
             selected: styles.editorial_selected_style(),
+            bar: t.surface_bar_style(),
+            sidebar: t.surface_sidebar_style(),
+            elevated: t.surface_elevated_style(),
+            pill: styles.surface_pill_style(false),
+            pill_keycap: styles.surface_keycap_style(false),
+            pill_label: styles.surface_pill_label_style(false),
+            accent_rail: styles.accent_rail_style(),
         }
     }
+
+    /// Returns `true` when borderless tonal chrome (surface pills, flat bars, borderless cards)
+    /// should be painted instead of ASCII / monochrome bracketed borders.
+    #[must_use]
+    pub const fn use_tonal_chrome(&self) -> bool {
+        self.supports_tonal && !self.ascii
+    }
+}
+
+/// Fills every cell in `area` (clamped to `buf.area`) with `" "` and `style`.
+pub fn fill_surface(buf: &mut Buffer, area: Rect, style: Style) {
+    let clipped = area.intersection(buf.area);
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
+            buf[(x, y)].set_symbol(" ").set_style(style);
+        }
+    }
+}
+
+/// Dims every existing cell inside `area` using [`ThemeTokens::scrim_colors`] so floating
+/// modals visually pop above the underlying workspace.
+///
+/// No-op on `no_color`, `ansi16`, and `default` (terminal-inherit) themes.
+pub fn apply_backdrop_scrim(buf: &mut Buffer, area: Rect, tokens: &ThemeTokens) {
+    let Some((dim_fg, dim_bg)) = tokens.scrim_colors() else {
+        return;
+    };
+    let clipped = area.intersection(buf.area);
+    for y in clipped.y..clipped.bottom() {
+        for x in clipped.x..clipped.right() {
+            buf[(x, y)].set_fg(dim_fg).set_bg(dim_bg);
+        }
+    }
+}
+
+/// Display width of a surface pill (` key label ` or `[key label]`, or ` label ` / `[label]`
+/// when `key` is empty).
+#[must_use]
+pub fn pill_display_width(key: &str, label: &str) -> u16 {
+    let kw = UnicodeWidthStr::width(key);
+    let lw = UnicodeWidthStr::width(label);
+    let total = if kw == 0 {
+        lw.saturating_add(2)
+    } else if lw == 0 {
+        kw.saturating_add(2)
+    } else {
+        kw.saturating_add(lw).saturating_add(3)
+    };
+    u16::try_from(total).unwrap_or(u16::MAX)
+}
+
+/// Paints a padded action surface pill (` key label ` on tonal surfaces, `[key label]` on
+/// monochrome/ASCII) starting at `(x, y)` up to exclusive column `max_x`.
+///
+/// Returns the painted [`Rect`] (or [`Rect::ZERO`] if it does not fit) for direct `HitMap`
+/// registration.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_surface_pill(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    key: &str,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    styles: &FrameStyles,
+) -> Rect {
+    if y < buf.area.y || y >= buf.area.bottom() {
+        return Rect::ZERO;
+    }
+    let limit = max_x.min(buf.area.right());
+    let w = pill_display_width(key, label);
+    if w == 0 || x < buf.area.x || x.saturating_add(w) > limit {
+        return Rect::ZERO;
+    }
+    let rect = Rect::new(x, y, w, 1);
+    let kw = u16::try_from(UnicodeWidthStr::width(key)).unwrap_or(0);
+    let lw = u16::try_from(UnicodeWidthStr::width(label)).unwrap_or(0);
+
+    if styles.use_tonal_chrome() {
+        let (pad_st, key_st, lbl_st) = if hovered {
+            (styles.hover_pill, styles.hover_pill, styles.hover_pill)
+        } else if active {
+            (styles.active_pill, styles.active_pill, styles.active_pill)
+        } else {
+            (styles.pill, styles.pill_keycap, styles.pill_label)
+        };
+        let mut cx = x;
+        buf.set_stringn(cx, y, " ", 1, pad_st);
+        cx = cx.saturating_add(1);
+        if kw > 0 {
+            buf.set_stringn(cx, y, key, usize::from(kw), key_st);
+            cx = cx.saturating_add(kw);
+            if lw > 0 {
+                buf.set_stringn(cx, y, " ", 1, pad_st);
+                cx = cx.saturating_add(1);
+            }
+        }
+        if lw > 0 {
+            buf.set_stringn(cx, y, label, usize::from(lw), lbl_st);
+            cx = cx.saturating_add(lw);
+        }
+        buf.set_stringn(cx, y, " ", 1, pad_st);
+    } else if hovered {
+        let full = if kw == 0 {
+            format!("[{label}]")
+        } else if lw == 0 {
+            format!("[{key}]")
+        } else {
+            format!("[{key} {label}]")
+        };
+        buf.set_stringn(x, y, &full, usize::from(w), styles.hover_pill);
+    } else if active {
+        let full = if kw == 0 {
+            format!(" {label} ")
+        } else if lw == 0 {
+            format!(" {key} ")
+        } else {
+            format!(" {key} {label} ")
+        };
+        buf.set_stringn(x, y, &full, usize::from(w), styles.active_pill);
+    } else {
+        let mut cx = x;
+        buf.set_stringn(cx, y, "[", 1, styles.rule);
+        cx = cx.saturating_add(1);
+        if kw > 0 {
+            buf.set_stringn(cx, y, key, usize::from(kw), styles.keycap);
+            cx = cx.saturating_add(kw);
+            if lw > 0 {
+                buf.set_stringn(cx, y, " ", 1, styles.body);
+                cx = cx.saturating_add(1);
+            }
+        }
+        if lw > 0 {
+            buf.set_stringn(cx, y, label, usize::from(lw), styles.body);
+            cx = cx.saturating_add(lw);
+        }
+        buf.set_stringn(cx, y, "]", 1, styles.rule);
+    }
+    rect
+}
+
+/// Paints a single-label padded surface chip (` label ` on tonal surfaces, `[label]` on
+/// monochrome/ASCII) starting at `(x, y)` up to exclusive column `max_x`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_surface_chip(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    styles: &FrameStyles,
+) -> Rect {
+    draw_surface_pill(buf, x, y, max_x, "", label, active, hovered, styles)
+}
+
+/// Renders a flat 1-row borderless top bar filled with `styles.bar`, featuring a left-aligned
+/// title, optional mode badge, clickable tab pills, and right-aligned padded surface-pill hints.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_borderless_top_bar<B: Copy, T: Copy>(
+    buf: &mut Buffer,
+    area: Rect,
+    header: &FrameHeader<'_, B>,
+    styles: &FrameStyles,
+    hover_pos: Option<Position>,
+    hitmap: &mut HitMap<T>,
+    map_tab: impl Fn(usize) -> T,
+    map_btn: impl Fn(B) -> T,
+) {
+    let area = area.intersection(buf.area);
+    if area.width < 4 || area.height == 0 {
+        return;
+    }
+    let y0 = area.y;
+    let bar_rect = Rect::new(area.x, y0, area.width, 1);
+    fill_surface(buf, bar_rect, styles.bar);
+    let bar_bg = styles.bar.bg;
+    let with_bar_bg = |st: Style| match bar_bg {
+        Some(bg) if st.bg.is_none() => st.bg(bg),
+        _ => st,
+    };
+
+    let x0 = area.x;
+    let x1 = area.right();
+    let badge_w = header.mode_badge.map_or(0u16, |(b, _)| {
+        u16::try_from(UnicodeWidthStr::width(b)).unwrap_or(0) + 3
+    });
+    let tabs_w: usize = if header.tabs.len() > 1 {
+        header
+            .tabs
+            .iter()
+            .map(|tab| UnicodeWidthStr::width(tab.label.as_str()).min(24) + 3)
+            .sum()
+    } else {
+        0
+    };
+    let title_min = u16::try_from(UnicodeWidthStr::width(header.title_prefix))
+        .unwrap_or(10)
+        .min(18)
+        .saturating_add(badge_w);
+    let min_left_reserve = x0
+        .saturating_add(4)
+        .saturating_add(title_min)
+        .saturating_add(u16::try_from(tabs_w).unwrap_or(u16::MAX))
+        .min(x1);
+
+    // Measure and place right-aligned surface-pill hints first so left content never collides.
+    let mut placed_hints: Vec<(&FrameHint<B>, u16, u16)> = Vec::new();
+    let mut right_cursor = x1.saturating_sub(1);
+    for hint in header.hints.iter().rev() {
+        let w = pill_display_width(&hint.key, &hint.label);
+        if w == 0 {
+            continue;
+        }
+        let needed = w.saturating_add(1);
+        if right_cursor <= min_left_reserve.saturating_add(needed) {
+            break;
+        }
+        let start_x = right_cursor.saturating_sub(w);
+        placed_hints.push((hint, start_x, w));
+        right_cursor = start_x.saturating_sub(1);
+    }
+
+    for (hint, hx, hw) in placed_hints {
+        let rect = Rect::new(hx, y0, hw, 1);
+        let hovered = hover_pos.is_some_and(|p| rect.contains(p));
+        let painted = draw_surface_pill(
+            buf,
+            hx,
+            y0,
+            hx.saturating_add(hw),
+            &hint.key,
+            &hint.label,
+            hint.active,
+            hovered,
+            styles,
+        );
+        if !painted.is_empty() {
+            hitmap.push(painted, map_btn(hint.button));
+        }
+    }
+
+    // Left-aligned title + padded mode badge + clickable tabs.
+    let left_limit = right_cursor;
+    let mut cx = x0.saturating_add(2);
+    if cx < left_limit {
+        let max_title = usize::from(left_limit.saturating_sub(cx));
+        let title_budget = if header.tabs.len() > 1 {
+            let reserve = (max_title / 2).min(36).max(tabs_w + usize::from(badge_w));
+            max_title.saturating_sub(reserve).max(8)
+        } else {
+            max_title
+        };
+        let rendered_title = truncate_width_ascii(header.title_prefix, title_budget, styles.ascii);
+        let tw = u16::try_from(UnicodeWidthStr::width(rendered_title.as_str())).unwrap_or(0);
+        buf.set_stringn(
+            cx,
+            y0,
+            &rendered_title,
+            usize::from(tw),
+            with_bar_bg(styles.title),
+        );
+        cx = cx.saturating_add(tw);
+
+        if let Some((badge, badge_style)) = header.mode_badge {
+            let trimmed = badge.trim();
+            let bw = u16::try_from(UnicodeWidthStr::width(trimmed)).unwrap_or(0);
+            if bw > 0 && cx.saturating_add(2).saturating_add(bw + 2) <= left_limit {
+                cx = cx.saturating_add(2);
+                let pill_text = format!(" {trimmed} ");
+                buf.set_stringn(cx, y0, &pill_text, usize::from(bw + 2), badge_style);
+                cx = cx.saturating_add(bw + 2);
+            }
+        }
+    }
+
+    if header.tabs.len() > 1 {
+        let separator = if styles.ascii { " | " } else { " · " };
+        for tab in header.tabs {
+            if cx.saturating_add(4) >= left_limit {
+                break;
+            }
+            buf.set_stringn(cx, y0, separator, 3, with_bar_bg(styles.muted));
+            cx = cx.saturating_add(3);
+
+            let avail = usize::from(left_limit.saturating_sub(cx));
+            if avail < 3 {
+                break;
+            }
+            let label = truncate_width_ascii(&tab.label, avail.min(24), styles.ascii);
+            let lw = u16::try_from(UnicodeWidthStr::width(label.as_str())).unwrap_or(0);
+            if lw == 0 {
+                break;
+            }
+            let rect = Rect::new(cx, y0, lw, 1);
+            let hovered = hover_pos.is_some_and(|p| rect.contains(p));
+            let style = if tab.active {
+                with_bar_bg(styles.accent)
+            } else if hovered {
+                with_bar_bg(styles.hover)
+            } else {
+                with_bar_bg(styles.muted)
+            };
+            buf.set_stringn(cx, y0, &label, usize::from(lw), style);
+            hitmap.push(rect, map_tab(tab.index));
+            cx = cx.saturating_add(lw);
+        }
+    }
+}
+
+/// Renders the Modern TUI v2 borderless surface frame: a flat 1-row top bar via
+/// [`draw_borderless_top_bar`] and full-bleed remaining body [`Rect`] (zero wasted side
+/// border columns), or [`Rect::ZERO`] if `area` is smaller than `4x2`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_surface_frame<B: Copy, T: Copy>(
+    buf: &mut Buffer,
+    area: Rect,
+    header: &FrameHeader<'_, B>,
+    styles: &FrameStyles,
+    hover_pos: Option<Position>,
+    hitmap: &mut HitMap<T>,
+    map_tab: impl Fn(usize) -> T,
+    map_btn: impl Fn(B) -> T,
+) -> Rect {
+    let area = area.intersection(buf.area);
+    if area.width < 4 || area.height < 2 {
+        return Rect::ZERO;
+    }
+    draw_borderless_top_bar(
+        buf,
+        Rect::new(area.x, area.y, area.width, 1),
+        header,
+        styles,
+        hover_pos,
+        hitmap,
+        map_tab,
+        map_btn,
+    );
+    Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    )
+}
+
+/// Renders a clean borderless v2 pane header (title row + 1-row breathing spacer when height
+/// permits) over `surface_style`, returning `(header_row, content_rect)`.
+#[must_use]
+pub fn draw_pane_header(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    surface_style: Style,
+    styles: &FrameStyles,
+) -> (Rect, Rect) {
+    let area = area.intersection(buf.area);
+    if area.width < 4 || area.height == 0 {
+        return (Rect::ZERO, Rect::ZERO);
+    }
+    let header_row = Rect::new(area.x, area.y, area.width, 1);
+    let mut label_style = if focused { styles.title } else { styles.muted };
+    if let Some(bg) = surface_style.bg {
+        label_style = label_style.bg(bg);
+    }
+    let clipped = truncate_width_ascii(title, usize::from(area.width), styles.ascii);
+    let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+    buf.set_stringn(area.x, area.y, &clipped, usize::from(tw), label_style);
+
+    let skip = if area.height >= 3 { 2 } else { 1 };
+    let content = Rect::new(
+        area.x,
+        area.y.saturating_add(skip),
+        area.width,
+        area.height.saturating_sub(skip),
+    );
+    (header_row, content)
+}
+
+/// Clears `rect` CJK-safely and paints a Modern TUI v2 elevated modal card (`▎ Title ... Esc`
+/// with elevated fill on tonal themes; rounded/ASCII hairline border fallback on monochrome,
+/// `ansi16`, `default`, or `ascii`), returning the 1-cell inset inner [`Rect`].
+pub fn draw_elevated_card(
+    buf: &mut Buffer,
+    rect: Rect,
+    title: &str,
+    accent_style: Option<Style>,
+    styles: &FrameStyles,
+) -> Rect {
+    let rect = rect.intersection(buf.area);
+    if rect.width < 4 || rect.height < 3 {
+        return Rect::ZERO;
+    }
+    clear_box_area(buf, rect);
+    fill_surface(buf, rect, styles.elevated);
+    let elev_bg = styles.elevated.bg;
+    let with_bg = |st: Style| match elev_bg {
+        Some(bg) => st.bg(bg),
+        None => st,
+    };
+    let bar_style = with_bg(accent_style.unwrap_or(styles.accent));
+    let title_style = with_bg(
+        accent_style
+            .map(|st| st.add_modifier(Modifier::BOLD))
+            .unwrap_or_else(|| styles.elevated.add_modifier(Modifier::BOLD)),
+    );
+
+    if styles.use_tonal_chrome() {
+        buf[(rect.x, rect.y)].set_symbol("▎").set_style(bar_style);
+        let esc = "Esc";
+        let esc_w = u16::try_from(esc.len()).unwrap_or(3);
+        let max_title_w = usize::from(rect.width.saturating_sub(esc_w + 5));
+        if max_title_w > 0 && !title.is_empty() {
+            let clipped = truncate_width_ascii(title, max_title_w, false);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            buf.set_stringn(
+                rect.x.saturating_add(2),
+                rect.y,
+                &clipped,
+                usize::from(tw),
+                title_style,
+            );
+        }
+        if rect.width > esc_w + 4 {
+            let ex = rect.right().saturating_sub(esc_w + 2);
+            buf.set_stringn(ex, rect.y, esc, usize::from(esc_w), with_bg(styles.muted));
+        }
+    } else {
+        draw_frame_border(buf, rect, with_bg(styles.rule_focused), styles.ascii);
+        let max_title_w = usize::from(rect.width.saturating_sub(6));
+        if max_title_w > 0 && !title.is_empty() {
+            let clipped = truncate_width_ascii(title, max_title_w, styles.ascii);
+            let tw = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(0);
+            let tx = rect.x.saturating_add(2);
+            buf[(tx, rect.y)].set_symbol(" ").set_style(styles.elevated);
+            buf.set_stringn(
+                tx.saturating_add(1),
+                rect.y,
+                &clipped,
+                usize::from(tw),
+                with_bg(styles.title),
+            );
+            let after = tx.saturating_add(1).saturating_add(tw);
+            if after < rect.right().saturating_sub(1) {
+                buf[(after, rect.y)]
+                    .set_symbol(" ")
+                    .set_style(styles.elevated);
+            }
+        }
+    }
+
+    Rect::new(
+        rect.x.saturating_add(1),
+        rect.y.saturating_add(1),
+        rect.width.saturating_sub(2),
+        rect.height.saturating_sub(2),
+    )
+}
+
+/// Paints a full-width selection highlight and continuous left accent rail (`▎`, or `>` in
+/// ASCII) on row `y` across `area` when `selected` is true.
+pub fn paint_accent_row(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    selected: bool,
+    focused: bool,
+    styles: &FrameStyles,
+) {
+    if !selected || area.width == 0 || y < buf.area.y || y >= buf.area.bottom() {
+        return;
+    }
+    let row_area = Rect::new(area.x, y, area.width, 1).intersection(buf.area);
+    if row_area.width == 0 {
+        return;
+    }
+    let fill_style = if focused {
+        styles.selected
+    } else if styles.use_tonal_chrome() {
+        styles.elevated
+    } else {
+        styles.selected
+    };
+    fill_surface(buf, row_area, fill_style);
+    let glyph = if styles.ascii { ">" } else { "▎" };
+    let rail_style = if focused {
+        styles.accent_rail
+    } else {
+        let mut st = styles.muted;
+        if let Some(bg) = fill_style.bg {
+            st = st.bg(bg);
+        }
+        st
+    };
+    buf[(row_area.x, y)].set_symbol(glyph).set_style(rail_style);
 }
 
 /// Tab pill descriptor embedded directly into the outer frame's top border.
@@ -497,7 +1023,7 @@ pub fn render_responsive_keycap_hints_with_ascii(
         buf.set_stringn(hx, y, k, usize::from(kw), keycap_style);
         hx = hx.saturating_add(kw);
         if !lbl.is_empty() {
-            buf.set_stringn(hx, y, " ", 1, Style::default());
+            buf.set_stringn(hx, y, " ", 1, label_style);
             hx = hx.saturating_add(1);
             let lw = u16::try_from(UnicodeWidthStr::width(*lbl)).unwrap_or(0);
             buf.set_stringn(hx, y, lbl, usize::from(lw), label_style);
@@ -574,7 +1100,7 @@ where
         buf.set_stringn(hx, y, k, usize::from(kw), keycap_style);
         hx = hx.saturating_add(kw);
         if !lbl.is_empty() {
-            buf.set_stringn(hx, y, " ", 1, Style::default());
+            buf.set_stringn(hx, y, " ", 1, label_style);
             hx = hx.saturating_add(1);
             let lw = u16::try_from(UnicodeWidthStr::width(*lbl)).unwrap_or(0);
             buf.set_stringn(hx, y, lbl, usize::from(lw), label_style);
@@ -634,6 +1160,13 @@ mod tests {
                 fs.hover_pill,
                 fs.hover,
                 fs.selected,
+                fs.bar,
+                fs.sidebar,
+                fs.elevated,
+                fs.pill,
+                fs.pill_keycap,
+                fs.pill_label,
+                fs.accent_rail,
             ] {
                 assert!(
                     !style.add_modifier.contains(Modifier::DIM),
@@ -900,5 +1433,100 @@ mod tests {
         assert_eq!(hits.hit(32, 1), Some(Target::Button(Btn::Quit)));
         assert_eq!(hits.hit(37, 1), Some(Target::Button(Btn::Quit)));
         assert_eq!(hits.hit(41, 1), None); // None button
+    }
+
+    #[test]
+    fn surface_frame_pills_elevated_card_and_scrim_render_cleanly() {
+        let sem = SemanticStyles::new(editorial_light());
+        let styles = FrameStyles::from_semantic(&sem);
+        assert!(styles.use_tonal_chrome());
+
+        let area = Rect::new(0, 0, 80, 14);
+        let mut buf = Buffer::empty(area);
+        let tabs = [
+            FrameTab {
+                index: 0,
+                label: "Focus".into(),
+                active: true,
+            },
+            FrameTab {
+                index: 1,
+                label: "Board".into(),
+                active: false,
+            },
+        ];
+        let hints = [
+            FrameHint {
+                key: "Ctrl+K".into(),
+                label: "Cmd".into(),
+                button: Btn::Refresh,
+                active: false,
+            },
+            FrameHint {
+                key: "q".into(),
+                label: "Quit".into(),
+                button: Btn::Quit,
+                active: false,
+            },
+        ];
+        let header = FrameHeader {
+            title_prefix: "WorkStack",
+            mode_badge: Some(("DEMO", styles.active_pill)),
+            tabs: &tabs,
+            hints: &hints,
+        };
+        let mut hits = HitMap::new();
+        let body = draw_surface_frame(
+            &mut buf,
+            area,
+            &header,
+            &styles,
+            None,
+            &mut hits,
+            Target::Tab,
+            Target::Button,
+        );
+        // Borderless frame keeps full width and only consumes 1 top bar row.
+        assert_eq!(body, Rect::new(0, 1, 80, 13));
+        let top = row_text(&buf, 0);
+        assert!(!top.contains('╭') && !top.contains('╮'));
+        assert!(top.contains("WorkStack"));
+        assert!(top.contains("DEMO"));
+        assert!(top.contains("Ctrl+K Cmd"));
+        assert!(
+            !top.contains("[q Quit]"),
+            "tonal bar uses padded pills: {top}"
+        );
+        assert!(hits.find_rect(|t| *t == Target::Tab(0)).is_some());
+        assert!(hits
+            .find_rect(|t| *t == Target::Button(Btn::Quit))
+            .is_some());
+
+        // Pane header & accent row
+        let (hdr, content) =
+            draw_pane_header(&mut buf, body, "Queue", true, styles.sidebar, &styles);
+        assert_eq!(hdr.height, 1);
+        assert_eq!(content.y, body.y + 2);
+        paint_accent_row(&mut buf, content, content.y, true, true, &styles);
+        assert_eq!(buf[(content.x, content.y)].symbol(), "▎");
+
+        // Backdrop scrim dims outside cells while elevated card renders borderless `▎ Title ... Esc`.
+        apply_backdrop_scrim(&mut buf, area, sem.tokens());
+        let card = Rect::new(10, 3, 60, 8);
+        let inner = draw_elevated_card(&mut buf, card, "Details", None, &styles);
+        assert_eq!(inner, Rect::new(11, 4, 58, 6));
+        assert_eq!(buf[(10, 3)].symbol(), "▎");
+        let card_top = row_text(&buf, 3);
+        assert!(card_top.contains("Details") && card_top.contains("Esc"));
+        assert!(!card_top.contains('╭'));
+
+        // Monochrome fallback restores brackets and rounded borders cleanly.
+        let mono_sem = SemanticStyles::new(no_color());
+        let mono = FrameStyles::from_semantic(&mono_sem);
+        assert!(!mono.use_tonal_chrome());
+        let mut mono_buf = Buffer::empty(area);
+        let mono_inner = draw_elevated_card(&mut mono_buf, card, "Mono", None, &mono);
+        assert_eq!(mono_inner, inner);
+        assert_eq!(mono_buf[(10, 3)].symbol(), "╭");
     }
 }

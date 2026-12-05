@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
+use crate::frame::apply_backdrop_scrim;
 use crate::guard::{centered_modal_rect, clear_box_area};
 use crate::ime::{is_actionable_key, normalize_ime_key};
 use crate::text::{truncate_width, wrap_plain_text};
@@ -160,11 +161,21 @@ pub fn render_confirm_modal_with_layout(
         return ConfirmModalLayout::default();
     }
 
-    let (confirm_key, footer_plain) = match spec.friction {
-        ConfirmFriction::DestructiveUppercaseY => {
-            ("[Shift+Y]", "[Shift+Y] Confirm   [Esc/n] Cancel")
+    let t = semantic.tokens();
+    let tonal = t.supports_tonal_surfaces();
+    let (confirm_key, cancel_key, footer_plain) = match (spec.friction, tonal) {
+        (ConfirmFriction::DestructiveUppercaseY, true) => {
+            ("Shift+Y", "Esc/n", " Shift+Y Confirm   Esc/n Cancel ")
         }
-        ConfirmFriction::Standard => ("[Enter/y]", "[Enter/y] Confirm   [Esc/n] Cancel"),
+        (ConfirmFriction::Standard, true) => {
+            ("Enter/y", "Esc/n", " Enter/y Confirm   Esc/n Cancel ")
+        }
+        (ConfirmFriction::DestructiveUppercaseY, false) => {
+            ("[Shift+Y]", "[Esc/n]", "[Shift+Y] Confirm   [Esc/n] Cancel")
+        }
+        (ConfirmFriction::Standard, false) => {
+            ("[Enter/y]", "[Esc/n]", "[Enter/y] Confirm   [Esc/n] Cancel")
+        }
     };
 
     let key_col_w = spec
@@ -216,10 +227,12 @@ pub fn render_confirm_modal_with_layout(
         return ConfirmModalLayout::default();
     }
 
+    apply_backdrop_scrim(buf, area, t);
     clear_box_area(buf, rect);
 
-    let t = semantic.tokens();
-    let surface_bg = if t.no_color {
+    let surface_bg = if tonal {
+        t.elevated_surface_bg()
+    } else if t.no_color {
         Color::Reset
     } else if t.bg_elevated != Color::Reset {
         t.bg_elevated
@@ -240,43 +253,57 @@ pub fn render_confirm_modal_with_layout(
         }
     }
 
-    let (border_style, title_style, confirm_key_style) = match spec.friction {
-        ConfirmFriction::DestructiveUppercaseY => {
-            if t.no_color {
-                let bold = Style::default().add_modifier(Modifier::BOLD);
-                (
-                    bold,
-                    bold,
-                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-                )
-            } else {
-                let tone = if t.error != Color::Reset {
-                    t.error
-                } else {
-                    t.warning
-                };
-                let border = Style::default().fg(tone).bg(surface_bg);
-                let title = Style::default()
-                    .fg(tone)
-                    .bg(surface_bg)
-                    .add_modifier(Modifier::BOLD);
-                (border, title, title)
-            }
-        }
-        ConfirmFriction::Standard => {
-            if t.no_color {
-                let bold = Style::default().add_modifier(Modifier::BOLD);
-                (bold, bold, bold)
-            } else {
-                let border = Style::default().fg(t.accent).bg(surface_bg);
-                let title = Style::default()
-                    .fg(t.accent)
-                    .bg(surface_bg)
-                    .add_modifier(Modifier::BOLD);
-                (border, title, title)
-            }
-        }
+    let pill_bg = if tonal {
+        t.pill_surface_bg()
+    } else {
+        surface_bg
     };
+
+    let (border_style, title_style, confirm_key_style, confirm_lbl_style, cancel_pill_bg) =
+        match spec.friction {
+            ConfirmFriction::DestructiveUppercaseY => {
+                if t.no_color {
+                    let bold = Style::default().add_modifier(Modifier::BOLD);
+                    let rev = Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                    (bold, bold, rev, Style::default(), Color::Reset)
+                } else {
+                    let tone = if t.error != Color::Reset {
+                        t.error
+                    } else {
+                        t.warning
+                    };
+                    let border = Style::default().fg(tone).bg(surface_bg);
+                    let title = Style::default()
+                        .fg(tone)
+                        .bg(surface_bg)
+                        .add_modifier(Modifier::BOLD);
+                    let ok_key = Style::default()
+                        .fg(tone)
+                        .bg(pill_bg)
+                        .add_modifier(Modifier::BOLD);
+                    let ok_lbl = Style::default().fg(t.fg_primary).bg(pill_bg);
+                    (border, title, ok_key, ok_lbl, pill_bg)
+                }
+            }
+            ConfirmFriction::Standard => {
+                if t.no_color {
+                    let bold = Style::default().add_modifier(Modifier::BOLD);
+                    (bold, bold, bold, Style::default(), Color::Reset)
+                } else {
+                    let border = Style::default().fg(t.accent).bg(surface_bg);
+                    let title = Style::default()
+                        .fg(t.accent)
+                        .bg(surface_bg)
+                        .add_modifier(Modifier::BOLD);
+                    let ok_key = Style::default()
+                        .fg(t.accent)
+                        .bg(pill_bg)
+                        .add_modifier(Modifier::BOLD);
+                    let ok_lbl = Style::default().fg(t.fg_primary).bg(pill_bg);
+                    (border, title, ok_key, ok_lbl, pill_bg)
+                }
+            }
+        };
 
     let body_style = if t.no_color {
         Style::default()
@@ -294,44 +321,82 @@ pub fn render_confirm_modal_with_layout(
     } else {
         Style::default().fg(t.divider).bg(surface_bg)
     };
-    let cancel_key_style = semantic.keycap_style().bg(surface_bg);
+    let cancel_key_style = if t.no_color {
+        semantic.keycap_style()
+    } else if tonal {
+        Style::default()
+            .fg(t.fg_primary)
+            .bg(cancel_pill_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        semantic.keycap_style().bg(surface_bg)
+    };
+    let cancel_lbl_style = if t.no_color {
+        Style::default()
+    } else if tonal {
+        Style::default().fg(t.fg_secondary).bg(cancel_pill_bg)
+    } else {
+        label_style
+    };
 
-    // Draw rounded hairline border.
     let x0 = rect.x;
     let y0 = rect.y;
     let x1 = rect.right() - 1;
     let y1 = rect.bottom() - 1;
 
-    buf[(x0, y0)].set_symbol("╭").set_style(border_style);
-    buf[(x1, y0)].set_symbol("╮").set_style(border_style);
-    buf[(x0, y1)].set_symbol("╰").set_style(border_style);
-    buf[(x1, y1)].set_symbol("╯").set_style(border_style);
-    for x in (x0 + 1)..x1 {
-        buf[(x, y0)].set_symbol("─").set_style(border_style);
-        buf[(x, y1)].set_symbol("─").set_style(border_style);
-    }
-    for y in (y0 + 1)..y1 {
-        buf[(x0, y)].set_symbol("│").set_style(border_style);
-        buf[(x1, y)].set_symbol("│").set_style(border_style);
-    }
+    if tonal {
+        buf[(x0, y0)].set_symbol("▎").set_style(border_style);
+        let esc = "Esc";
+        let esc_w = u16::try_from(esc.len()).unwrap_or(3);
+        let max_title_w = usize::from(rect.width.saturating_sub(esc_w + 5));
+        if max_title_w > 0 && !spec.title.is_empty() {
+            let title = truncate_width(&spec.title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(title.as_str())).unwrap_or(0);
+            buf.set_stringn(
+                x0.saturating_add(2),
+                y0,
+                &title,
+                usize::from(tw),
+                title_style,
+            );
+        }
+        if rect.width > esc_w + 4 {
+            let ex = rect.right().saturating_sub(esc_w + 2);
+            buf.set_stringn(ex, y0, esc, usize::from(esc_w), label_style);
+        }
+    } else {
+        // Draw rounded hairline border fallback on non-tonal terminals.
+        buf[(x0, y0)].set_symbol("╭").set_style(border_style);
+        buf[(x1, y0)].set_symbol("╮").set_style(border_style);
+        buf[(x0, y1)].set_symbol("╰").set_style(border_style);
+        buf[(x1, y1)].set_symbol("╯").set_style(border_style);
+        for x in (x0 + 1)..x1 {
+            buf[(x, y0)].set_symbol("─").set_style(border_style);
+            buf[(x, y1)].set_symbol("─").set_style(border_style);
+        }
+        for y in (y0 + 1)..y1 {
+            buf[(x0, y)].set_symbol("│").set_style(border_style);
+            buf[(x1, y)].set_symbol("│").set_style(border_style);
+        }
 
-    // Embedded title on top border: `╭─ Title ───╮`
-    let max_title_w = usize::from(rect.width.saturating_sub(6));
-    if max_title_w > 0 && !spec.title.is_empty() {
-        let title = truncate_width(&spec.title, max_title_w);
-        let tw = u16::try_from(UnicodeWidthStr::width(title.as_str())).unwrap_or(0);
-        let tx = x0.saturating_add(2);
-        buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
-        buf.set_stringn(
-            tx.saturating_add(1),
-            y0,
-            &title,
-            usize::from(tw),
-            title_style,
-        );
-        let after = tx.saturating_add(1).saturating_add(tw);
-        if after < x1 {
-            buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+        // Embedded title on top border: `╭─ Title ───╮`
+        let max_title_w = usize::from(rect.width.saturating_sub(6));
+        if max_title_w > 0 && !spec.title.is_empty() {
+            let title = truncate_width(&spec.title, max_title_w);
+            let tw = u16::try_from(UnicodeWidthStr::width(title.as_str())).unwrap_or(0);
+            let tx = x0.saturating_add(2);
+            buf[(tx, y0)].set_symbol(" ").set_style(surface_style);
+            buf.set_stringn(
+                tx.saturating_add(1),
+                y0,
+                &title,
+                usize::from(tw),
+                title_style,
+            );
+            let after = tx.saturating_add(1).saturating_add(tw);
+            if after < x1 {
+                buf[(after, y0)].set_symbol(" ").set_style(surface_style);
+            }
         }
     }
 
@@ -415,6 +480,10 @@ pub fn render_confirm_modal_with_layout(
         if content_w >= footer_w {
             let mut fx = content_x;
             let ok_start = fx;
+            if tonal {
+                buf.set_stringn(fx, footer_y, " ", 1, confirm_lbl_style);
+                fx = fx.saturating_add(1);
+            }
             let ck_w = u16::try_from(UnicodeWidthStr::width(confirm_key)).unwrap_or(0);
             buf.set_stringn(
                 fx,
@@ -425,32 +494,41 @@ pub fn render_confirm_modal_with_layout(
             );
             fx = fx.saturating_add(ck_w);
 
-            let confirm_lbl = " Confirm";
+            let confirm_lbl = if tonal { " Confirm " } else { " Confirm" };
             let confirm_lbl_w = u16::try_from(UnicodeWidthStr::width(confirm_lbl)).unwrap_or(0);
             buf.set_stringn(
                 fx,
                 footer_y,
                 confirm_lbl,
                 usize::from(confirm_lbl_w),
-                body_style,
+                confirm_lbl_style,
             );
             fx = fx.saturating_add(confirm_lbl_w);
             ok_button = Rect::new(ok_start, footer_y, fx.saturating_sub(ok_start), 1);
 
-            let gap = "   ";
+            let gap = if tonal { "  " } else { "   " };
             let gap_w = u16::try_from(UnicodeWidthStr::width(gap)).unwrap_or(0);
-            buf.set_stringn(fx, footer_y, gap, usize::from(gap_w), body_style);
+            buf.set_stringn(fx, footer_y, gap, usize::from(gap_w), surface_style);
             fx = fx.saturating_add(gap_w);
 
             let cancel_start = fx;
-            let esc = "[Esc/n]";
-            let esc_w = u16::try_from(UnicodeWidthStr::width(esc)).unwrap_or(0);
-            buf.set_stringn(fx, footer_y, esc, usize::from(esc_w), cancel_key_style);
+            if tonal {
+                buf.set_stringn(fx, footer_y, " ", 1, cancel_lbl_style);
+                fx = fx.saturating_add(1);
+            }
+            let esc_w = u16::try_from(UnicodeWidthStr::width(cancel_key)).unwrap_or(0);
+            buf.set_stringn(
+                fx,
+                footer_y,
+                cancel_key,
+                usize::from(esc_w),
+                cancel_key_style,
+            );
             fx = fx.saturating_add(esc_w);
 
-            let tail = " Cancel";
+            let tail = if tonal { " Cancel " } else { " Cancel" };
             let tail_w = u16::try_from(UnicodeWidthStr::width(tail)).unwrap_or(0);
-            buf.set_stringn(fx, footer_y, tail, usize::from(tail_w), label_style);
+            buf.set_stringn(fx, footer_y, tail, usize::from(tail_w), cancel_lbl_style);
             fx = fx.saturating_add(tail_w);
             cancel_button = Rect::new(cancel_start, footer_y, fx.saturating_sub(cancel_start), 1);
         } else {
@@ -655,12 +733,12 @@ mod tests {
         assert!(rendered.contains("#eng-release"), "rendered:\n{rendered}");
         assert!(rendered.contains("42 members"), "rendered:\n{rendered}");
         assert!(
-            rendered.contains("[Shift+Y] Confirm"),
+            rendered.contains("Shift+Y Confirm"),
             "rendered:\n{rendered}"
         );
-        assert!(rendered.contains("[Esc/n] Cancel"), "rendered:\n{rendered}");
+        assert!(rendered.contains("Esc/n Cancel"), "rendered:\n{rendered}");
 
-        // Standard modal renders `[Enter/y] Confirm`.
+        // Standard modal renders `Enter/y Confirm`.
         let std_spec = ConfirmSpec::standard("Quit", "Close workspace?");
         let dark = SemanticStyles::new(editorial_dark());
         let std_area = Rect::new(0, 0, 80, 20);
@@ -669,7 +747,7 @@ mod tests {
         assert!(!std_rect.is_empty());
         let std_text = buf_text(&buf);
         assert!(
-            std_text.contains("[Enter/y] Confirm"),
+            std_text.contains("Enter/y Confirm"),
             "rendered:\n{std_text}"
         );
 
@@ -705,8 +783,8 @@ mod tests {
         let cancel_str: String = (layout.cancel_button.left()..layout.cancel_button.right())
             .map(|x| buf[(x, layout.cancel_button.y)].symbol())
             .collect();
-        assert_eq!(ok_str, "[Shift+Y] Confirm");
-        assert_eq!(cancel_str, "[Esc/n] Cancel");
+        assert_eq!(ok_str, " Shift+Y Confirm ");
+        assert_eq!(cancel_str, " Esc/n Cancel ");
 
         // Zero-sized area yields all-zero layout.
         let mut tiny = Buffer::empty(Rect::new(0, 0, 2, 2));

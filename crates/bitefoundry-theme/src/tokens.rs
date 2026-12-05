@@ -885,6 +885,229 @@ impl ThemeTokens {
         out.tag_bg = pill_bg;
         out
     }
+
+    // -------------------------------------------------------------------------
+    // v0.7 Modern TUI v2 hybrid tonal surfaces, pills, backdrop scrim & app dots
+    // -------------------------------------------------------------------------
+
+    /// Infers the active [`TerminalColorTier`] carried by these tokens so synthesized
+    /// surface/scrim/dot colors never leak `Color::Rgb` into 256- or 16-color palettes.
+    pub(crate) fn effective_tier(&self) -> TerminalColorTier {
+        if self.no_color {
+            return TerminalColorTier::NoColor;
+        }
+        if self.ansi16_only {
+            return TerminalColorTier::Ansi16;
+        }
+        let samples = [self.fg_primary, self.accent, self.success, self.bg_selected];
+        if samples.iter().any(|c| matches!(c, Color::Rgb(_, _, _))) {
+            TerminalColorTier::TrueColor
+        } else if samples.iter().any(|c| matches!(c, Color::Indexed(_))) {
+            TerminalColorTier::Ansi256
+        } else {
+            TerminalColorTier::TrueColor
+        }
+    }
+
+    fn quantize_for_self(&self, color: Color) -> Color {
+        quantize_color(color, self.effective_tier())
+    }
+
+    /// Returns `true` when tonal surface fills can separate panes, bars, pills, and floating
+    /// cards without outer box-drawing borders.
+    ///
+    /// True for all curated opaque themes, `editorial-dark`/`editorial-light` (hybrid Acrylic
+    /// mode), and `ansi256`; false for `no_color`, `ansi16`, and `default` (terminal-inherit).
+    pub fn supports_tonal_surfaces(&self) -> bool {
+        !self.no_color && !self.ansi16_only && !self.is_terminal_inherit()
+    }
+
+    /// Calibrated surface fill for side rails and inspector drawers.
+    ///
+    /// Uses `bg_sidebar` on opaque palettes and a subtle calibrated tint on hybrid transparent
+    /// presets (`editorial-dark`/`editorial-light`) while `bg_canvas` stays `Color::Reset` so
+    /// terminal translucency shines through the primary content area.
+    pub fn sidebar_surface_bg(&self) -> Color {
+        if !self.supports_tonal_surfaces() {
+            return Color::Reset;
+        }
+        if self.bg_sidebar != Color::Reset {
+            return self.bg_sidebar;
+        }
+        let raw = if self.is_light() {
+            Color::Rgb(243, 244, 247)
+        } else {
+            Color::Rgb(22, 24, 29)
+        };
+        self.quantize_for_self(raw)
+    }
+
+    /// Calibrated surface fill for flat top header bars and bottom status bars.
+    pub fn bar_surface_bg(&self) -> Color {
+        if !self.supports_tonal_surfaces() {
+            return Color::Reset;
+        }
+        if self.bg_header != Color::Reset {
+            return self.bg_header;
+        }
+        let raw = if self.is_light() {
+            Color::Rgb(236, 238, 243)
+        } else {
+            Color::Rgb(28, 30, 37)
+        };
+        self.quantize_for_self(raw)
+    }
+
+    /// Calibrated surface fill for floating modals, command palettes, and toast cards.
+    pub fn elevated_surface_bg(&self) -> Color {
+        if !self.supports_tonal_surfaces() {
+            return Color::Reset;
+        }
+        if self.bg_elevated != Color::Reset && !self.is_neutral_preset() {
+            return self.bg_elevated;
+        }
+        let raw = if self.is_light() {
+            Color::Rgb(247, 248, 251)
+        } else {
+            Color::Rgb(33, 36, 44)
+        };
+        self.quantize_for_self(raw)
+    }
+
+    /// Calibrated resting fill for padded surface action pills (replaces `[key label]` brackets).
+    ///
+    /// Guarantees visible tonal lift against both `bg_canvas` and `bar_surface_bg()`.
+    pub fn pill_surface_bg(&self) -> Color {
+        if !self.supports_tonal_surfaces() {
+            return Color::Reset;
+        }
+        if self.is_neutral_preset() {
+            let raw = if self.is_light() {
+                Color::Rgb(225, 229, 238)
+            } else {
+                Color::Rgb(40, 44, 54)
+            };
+            return self.quantize_for_self(raw);
+        }
+        let bar = self.bar_surface_bg();
+        let elev = self.elevated_surface_bg();
+        if elev != bar {
+            elev
+        } else if self.bg_selected != Color::Reset && self.bg_selected != bar {
+            self.bg_selected
+        } else {
+            elev
+        }
+    }
+
+    /// Sidebar / inspector surface style (`sidebar_surface_bg()` + `fg_primary`).
+    pub fn surface_sidebar_style(&self) -> Style {
+        self.surface_style(self.sidebar_surface_bg())
+    }
+
+    /// Top header / bottom status bar surface style (`bar_surface_bg()` + `fg_primary`).
+    pub fn surface_bar_style(&self) -> Style {
+        self.surface_style(self.bar_surface_bg())
+    }
+
+    /// Floating elevated modal / card surface style (`elevated_surface_bg()` + `fg_primary`).
+    pub fn surface_elevated_style(&self) -> Style {
+        self.surface_style(self.elevated_surface_bg())
+    }
+
+    /// Softened `(fg, bg)` backdrop scrim colors applied behind floating modals.
+    ///
+    /// Returns `None` when tonal surfaces are unavailable (`no_color`, `ansi16`, `default`).
+    pub fn scrim_colors(&self) -> Option<(Color, Color)> {
+        if !self.supports_tonal_surfaces() {
+            return None;
+        }
+        let (fg, bg) = if self.is_light() {
+            (Color::Rgb(168, 172, 180), Color::Rgb(224, 226, 232))
+        } else {
+            (Color::Rgb(62, 66, 76), Color::Rgb(13, 14, 18))
+        };
+        Some((self.quantize_for_self(fg), self.quantize_for_self(bg)))
+    }
+
+    /// Curated muted brand dot color for each BiteFoundry app (`outlook`, `teams`, `linear`,
+    /// `atlassian`, `obsidian`, `notion`, `gdocs`, `onenote`, `sharepoint`, `workstack`).
+    ///
+    /// Replaces OS color emojis in chrome/sidebars with crisp monochrome-aligned colored dots.
+    pub fn app_dot_color(&self, app_id: &str) -> Color {
+        if self.no_color {
+            return Color::Reset;
+        }
+        let light = self.is_light();
+        let raw = match app_id {
+            "outlook" => {
+                if light {
+                    Color::Rgb(2, 132, 199)
+                } else {
+                    Color::Rgb(56, 189, 248)
+                }
+            }
+            "teams" => {
+                if light {
+                    Color::Rgb(79, 70, 229)
+                } else {
+                    Color::Rgb(129, 140, 248)
+                }
+            }
+            "linear" => {
+                if light {
+                    Color::Rgb(124, 58, 237)
+                } else {
+                    Color::Rgb(167, 139, 250)
+                }
+            }
+            "atlassian" => {
+                if light {
+                    Color::Rgb(37, 99, 235)
+                } else {
+                    Color::Rgb(96, 165, 250)
+                }
+            }
+            "obsidian" => {
+                if light {
+                    Color::Rgb(147, 51, 234)
+                } else {
+                    Color::Rgb(192, 132, 252)
+                }
+            }
+            "notion" => return self.fg_secondary,
+            "gdocs" | "google" => {
+                if light {
+                    Color::Rgb(29, 78, 216)
+                } else {
+                    Color::Rgb(96, 165, 250)
+                }
+            }
+            "onenote" => {
+                if light {
+                    Color::Rgb(126, 34, 206)
+                } else {
+                    Color::Rgb(216, 180, 254)
+                }
+            }
+            "sharepoint" => {
+                if light {
+                    Color::Rgb(13, 148, 136)
+                } else {
+                    Color::Rgb(45, 212, 191)
+                }
+            }
+            "workstack" => {
+                if light {
+                    Color::Rgb(5, 150, 105)
+                } else {
+                    Color::Rgb(52, 211, 153)
+                }
+            }
+            _ => return self.accent,
+        };
+        self.quantize_for_self(raw)
+    }
 }
 
 struct TierFallbacks {
