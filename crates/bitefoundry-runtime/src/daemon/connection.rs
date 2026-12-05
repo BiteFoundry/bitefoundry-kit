@@ -94,6 +94,22 @@ fn encode_response<Ev: Serialize>(resp: &DaemonResponse<Ev>) -> Result<Vec<u8>> 
     serialize_json_line(resp)
 }
 
+/// Tells a subscriber its command failed with `Ack { ok: false }`; returns `false` once the
+/// subscriber can no longer be written to.
+async fn write_command_failure<Ev: Serialize>(
+    write_half: &mut WriteHalf<IpcStream>,
+    error: String,
+) -> bool {
+    let reply = DaemonResponse::<Ev>::Ack {
+        ok: false,
+        error: Some(error),
+    };
+    match encode_response(&reply) {
+        Ok(bytes) => write_frame_bytes(write_half, bytes).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 pub(super) async fn handle_client_connection<Cmd, Focus, Ev, B>(
     stream: IpcStream,
     mut ctx: ConnectionContext<Ev, B>,
@@ -279,7 +295,11 @@ where
                     Ok(Some(raw)) => {
                         match serde_json::from_str::<DaemonRequest<Cmd, Focus>>(&raw) {
                             Ok(DaemonRequest::Command { cmd }) => {
-                                let _ = ctx.backend.on_command(cmd);
+                                if let Err(error) = ctx.backend.on_command(cmd) {
+                                    if !write_command_failure::<Ev>(write_half, error).await {
+                                        break;
+                                    }
+                                }
                             }
                             Ok(DaemonRequest::SetFocus { focus }) => {
                                 ctx.backend.on_focus(Some(client_id), focus);
@@ -288,8 +308,10 @@ where
                                 if let Some(f) = focus {
                                     ctx.backend.on_focus(Some(client_id), f);
                                 }
-                                if let Some(c) = cmd {
-                                    let _ = ctx.backend.on_command(c);
+                                if let Some(Err(error)) = cmd.map(|c| ctx.backend.on_command(c)) {
+                                    if !write_command_failure::<Ev>(write_half, error).await {
+                                        break;
+                                    }
                                 }
                             }
                             Ok(DaemonRequest::Ping) => {

@@ -310,6 +310,135 @@ fn skip_st_or_bel_terminated(
     }
 }
 
+/// Maximum UTF-8 byte length of a name returned by [`sanitize_filename`].
+pub const MAX_FILENAME_BYTES: usize = 200;
+
+/// Longest final extension (including the dot) kept when a long file name is shortened.
+const MAX_KEPT_EXTENSION_BYTES: usize = 20;
+
+/// Returns `true` if `stem` (a file name without its extension) is a Windows reserved device name:
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, or the superscript forms
+/// `COM¹`/`COM²`/`COM³`/`LPT¹`/`LPT²`/`LPT³`, ignoring ASCII case and trailing spaces or dots.
+///
+/// ```
+/// use bitefoundry_runtime::safe_text::is_windows_reserved_name;
+///
+/// assert!(is_windows_reserved_name("con"));
+/// assert!(is_windows_reserved_name("LPT\u{00B9} ."));
+/// assert!(!is_windows_reserved_name("CONSOLE"));
+/// ```
+pub fn is_windows_reserved_name(stem: &str) -> bool {
+    let name = stem.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || name
+            .strip_prefix("COM")
+            .or_else(|| name.strip_prefix("LPT"))
+            .is_some_and(|digit| {
+                let mut chars = digit.chars();
+                matches!(
+                    (chars.next(), chars.next()),
+                    (Some('1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}'), None)
+                )
+            })
+}
+
+/// Turns untrusted text (a title, an attachment name, a path) into one file name that is safe on
+/// Windows, macOS and Linux. When nothing usable remains, `fallback` is sanitized the same way,
+/// and `"file"` is used if that is empty too.
+///
+/// ```
+/// use bitefoundry_runtime::safe_text::sanitize_filename;
+///
+/// assert_eq!(sanitize_filename("../../etc/pass:wd", "note"), "pass_wd");
+/// assert_eq!(sanitize_filename("CON.txt", "note"), "_CON.txt");
+/// assert_eq!(sanitize_filename("...", "note"), "note");
+/// ```
+pub fn sanitize_filename(raw: &str, fallback: &str) -> String {
+    sanitize_filename_with_extra_forbidden(raw, fallback, &[])
+}
+
+/// Like [`sanitize_filename`], and also replaces every character in `extra_forbidden` with `'_'`
+/// (for example `&['[', ']', '#', '^']` for Obsidian note names).
+///
+/// The result is the last `/` or `\` segment of the input with OS-forbidden (`< > : " / \ | ? *`),
+/// control, Bidi, Unicode Tag, line/paragraph separator and fullwidth slash characters replaced by
+/// `'_'`, surrounding whitespace and trailing dots removed, a `'_'` prefix on Windows reserved
+/// device names (`CON.txt` becomes `_CON.txt`), and at most [`MAX_FILENAME_BYTES`] bytes, cut on
+/// a UTF-8 boundary while keeping a short final extension.
+pub fn sanitize_filename_with_extra_forbidden(
+    raw: &str,
+    fallback: &str,
+    extra_forbidden: &[char],
+) -> String {
+    sanitize_leaf(raw, extra_forbidden)
+        .or_else(|| sanitize_leaf(fallback, extra_forbidden))
+        .unwrap_or_else(|| "file".to_string())
+}
+
+fn sanitize_leaf(input: &str, extra_forbidden: &[char]) -> Option<String> {
+    let leaf = input.rsplit(['/', '\\']).next().unwrap_or_default();
+    let replaced: String = leaf
+        .chars()
+        .map(|ch| {
+            if is_forbidden_in_filename(ch, extra_forbidden) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut name = trim_filename_end(replaced.trim_start()).to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if has_reserved_stem(&name) {
+        name.insert(0, '_');
+    }
+    let name = fit_filename(&name)?;
+    if has_reserved_stem(&name) {
+        return fit_filename(&format!("_{name}"));
+    }
+    Some(name)
+}
+
+fn is_forbidden_in_filename(ch: char, extra_forbidden: &[char]) -> bool {
+    "<>:\"/\\|?*\u{2028}\u{2029}\u{FF0F}\u{FF3C}".contains(ch)
+        || ch.is_control()
+        || is_bidi_control(ch)
+        || is_unicode_tag(ch)
+        || extra_forbidden.contains(&ch)
+}
+
+/// Strips trailing dots and whitespace, which Windows silently drops from file names.
+pub(crate) fn trim_filename_end(name: &str) -> &str {
+    name.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
+}
+
+/// Splits `name` into its stem and a final extension of at most 20 bytes including the dot.
+/// A leading dot (`.env`) belongs to the stem.
+pub(crate) fn split_short_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && name.len() - dot <= MAX_KEPT_EXTENSION_BYTES => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
+fn has_reserved_stem(name: &str) -> bool {
+    is_windows_reserved_name(name.split('.').next().unwrap_or_default())
+}
+
+/// Cuts an end-trimmed `name` to [`MAX_FILENAME_BYTES`] on a UTF-8 boundary, keeping a short final
+/// extension and dropping trailing dots or spaces the cut exposes.
+fn fit_filename(name: &str) -> Option<String> {
+    if name.len() <= MAX_FILENAME_BYTES {
+        return Some(name.to_string());
+    }
+    let (stem, ext) = split_short_extension(name);
+    let stem = trim_filename_end(&stem[..stem.floor_char_boundary(MAX_FILENAME_BYTES - ext.len())]);
+    let fitted = format!("{stem}{ext}");
+    (!fitted.is_empty()).then_some(fitted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +616,167 @@ mod tests {
         // Non-adjacent Jamo and archaic Jamo outside modern L/V/T ranges
         assert_eq!(compose_hangul_nfd("\u{1100}a\u{1161}"), "\u{1100}a\u{1161}");
         assert_eq!(compose_hangul_nfd("\u{1113}\u{1161}"), "\u{1113}\u{1161}");
+    }
+
+    #[test]
+    fn windows_reserved_names_include_superscripts_and_ignore_case_and_trailing_dots() {
+        for name in [
+            "CON",
+            "prn",
+            "Aux",
+            "nul",
+            "COM1",
+            "com9",
+            "LPT5",
+            "COM\u{00B9}",
+            "COM\u{00B2}",
+            "COM\u{00B3}",
+            "lpt\u{00B9}",
+            "LPT\u{00B2}",
+            "LPT\u{00B3}",
+            "CON ",
+            "NUL. .",
+        ] {
+            assert!(is_windows_reserved_name(name), "{name:?}");
+        }
+        for name in [
+            "",
+            "CONSOLE",
+            "COM",
+            "COM0",
+            "COM10",
+            "LPT\u{2074}",
+            "_CON",
+            " CON",
+            "AUX1",
+        ] {
+            assert!(!is_windows_reserved_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_keeps_only_the_last_path_segment() {
+        assert_eq!(sanitize_filename("../a/b", "x"), "b");
+        assert_eq!(sanitize_filename("a\\b", "x"), "b");
+        assert_eq!(
+            sanitize_filename("..\\..\\Windows\\win.ini", "x"),
+            "win.ini"
+        );
+        assert_eq!(sanitize_filename("dir/", "fallback.txt"), "fallback.txt");
+        assert_eq!(sanitize_filename("a/..", "x"), "x");
+        assert_eq!(sanitize_filename(".", "x"), "x");
+    }
+
+    #[test]
+    fn sanitize_filename_prefixes_reserved_stems() {
+        assert_eq!(sanitize_filename("CON.txt", "x"), "_CON.txt");
+        assert_eq!(sanitize_filename("CON .txt", "x"), "_CON .txt");
+        assert_eq!(sanitize_filename("con.tar.gz", "x"), "_con.tar.gz");
+        assert_eq!(
+            sanitize_filename("COM\u{00B9}.txt", "x"),
+            "_COM\u{00B9}.txt"
+        );
+        assert_eq!(
+            sanitize_filename("LPT\u{00B2}.log", "x"),
+            "_LPT\u{00B2}.log"
+        );
+        assert_eq!(sanitize_filename("NUL", "x"), "_NUL");
+        assert_eq!(sanitize_filename("CONSOLE.txt", "x"), "CONSOLE.txt");
+    }
+
+    #[test]
+    fn sanitize_filename_trims_edges_and_keeps_dotfiles() {
+        assert_eq!(sanitize_filename("  report. . ", "x"), "report");
+        assert_eq!(sanitize_filename("notes...", "x"), "notes");
+        assert_eq!(sanitize_filename(".env", "x"), ".env");
+        assert_eq!(sanitize_filename(" .gitignore ", "x"), ".gitignore");
+        assert_eq!(sanitize_filename("...", "x"), "x");
+        assert_eq!(sanitize_filename("   ", "x"), "x");
+    }
+
+    #[test]
+    fn sanitize_filename_replaces_forbidden_and_invisible_characters() {
+        assert_eq!(
+            sanitize_filename("a<b>c:d\"e|f?g*h", "x"),
+            "a_b_c_d_e_f_g_h"
+        );
+        assert_eq!(
+            sanitize_filename("tab\there\nline\u{7f}", "x"),
+            "tab_here_line_"
+        );
+        assert_eq!(
+            sanitize_filename("a\u{061C}b\u{200E}c\u{202E}d\u{2066}e", "x"),
+            "a_b_c_d_e"
+        );
+        assert_eq!(
+            sanitize_filename("note\u{E0001}\u{E0069}.md", "x"),
+            "note__.md"
+        );
+        assert_eq!(sanitize_filename("p\u{2028}q\u{2029}r", "x"), "p_q_r");
+        assert_eq!(
+            sanitize_filename("evil\u{FF0F}..\u{FF3C}x", "x"),
+            "evil_.._x"
+        );
+        assert_eq!(
+            sanitize_filename_with_extra_forbidden(
+                "[[link]] #tag ^block",
+                "x",
+                &['[', ']', '#', '^']
+            ),
+            "__link__ _tag _block"
+        );
+    }
+
+    #[test]
+    fn sanitize_filename_truncates_on_utf8_boundary_keeping_extension() {
+        let long = format!("{}.txt", "가".repeat(100));
+        let out = sanitize_filename(&long, "x");
+        assert!(out.len() <= MAX_FILENAME_BYTES, "{}", out.len());
+        assert_eq!(out, format!("{}.txt", "가".repeat(65)));
+
+        let no_ext = "한".repeat(80);
+        let out = sanitize_filename(&no_ext, "x");
+        assert_eq!(out, "한".repeat(66));
+
+        let long_ext = format!("a.{}", "b".repeat(250));
+        assert_eq!(sanitize_filename(&long_ext, "x").len(), MAX_FILENAME_BYTES);
+
+        let dotfile = format!(".{}", "e".repeat(250));
+        assert_eq!(
+            sanitize_filename(&dotfile, "x"),
+            format!(".{}", "e".repeat(199))
+        );
+    }
+
+    #[test]
+    fn sanitize_filename_revalidates_after_truncation() {
+        let exposed_dots = format!("{}...{}.md", "x".repeat(194), "z".repeat(30));
+        assert_eq!(
+            sanitize_filename(&exposed_dots, "f"),
+            format!("{}.md", "x".repeat(194))
+        );
+
+        let reserved_after_cut = format!("CON{}x", " ".repeat(250));
+        assert_eq!(sanitize_filename(&reserved_after_cut, "f"), "_CON");
+
+        let reserved_with_ext = format!("COM\u{00B3}{}x.txt", " ".repeat(250));
+        assert_eq!(
+            sanitize_filename(&reserved_with_ext, "f"),
+            "_COM\u{00B3}.txt"
+        );
+
+        let only_dots_after_cut = format!("{}{}", ".".repeat(300), "x".repeat(30));
+        assert_eq!(sanitize_filename(&only_dots_after_cut, "f"), "f");
+    }
+
+    #[test]
+    fn sanitize_filename_sanitizes_fallback_and_defaults_to_file() {
+        assert_eq!(
+            sanitize_filename("", "../ev\u{202E}il:name.txt"),
+            "ev_il_name.txt"
+        );
+        assert_eq!(sanitize_filename("///", "CON"), "_CON");
+        assert_eq!(sanitize_filename("..", ""), "file");
+        assert_eq!(sanitize_filename("", "  ..  "), "file");
     }
 }

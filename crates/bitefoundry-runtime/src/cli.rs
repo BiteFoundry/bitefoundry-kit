@@ -1,9 +1,10 @@
 //! CLI startup helpers: adaptive single/multi-thread Tokio runtime selection, fast-path
-//! version/help checks, Windows debug 8 MiB stack guard, and structured JSON error envelopes.
+//! version/help checks, Windows debug 8 MiB stack guard, structured JSON error envelopes, and
+//! inline/file/stdin text input.
 
-use std::{ffi::OsStr, future::Future};
+use std::{ffi::OsStr, future::Future, io::Read, path::Path};
 
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -181,6 +182,51 @@ where
     {
         run()
     }
+}
+
+/// Reads a text argument given either inline (`--body TEXT`) or from a file (`--body-file PATH`,
+/// where `-` reads stdin).
+///
+/// Inline text is returned verbatim. File and stdin input must be UTF-8 and lose at most one
+/// leading byte-order mark. Passing both is an error; passing neither returns `Ok(None)`.
+pub fn read_text_input(inline: Option<&str>, file: Option<&Path>) -> Result<Option<String>> {
+    match (inline, file) {
+        (Some(_), Some(_)) => bail!("inline text and a text file cannot be used together"),
+        (Some(text), None) => Ok(Some(text.to_string())),
+        (None, Some(path)) if path.as_os_str() == "-" => {
+            read_text_input_from_reader(std::io::stdin().lock(), "stdin").map(Some)
+        }
+        (None, Some(path)) => {
+            let source = path.display().to_string();
+            let file =
+                std::fs::File::open(path).with_context(|| format!("failed to open {source}"))?;
+            read_text_input_from_reader(file, &source).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// Like [`read_text_input`], but fails with a message naming `label` when no input was given.
+pub fn read_required_text_input(
+    inline: Option<&str>,
+    file: Option<&Path>,
+    label: &str,
+) -> Result<String> {
+    read_text_input(inline, file)?
+        .ok_or_else(|| anyhow!("{label} is required: pass it inline or as a file (`-` for stdin)"))
+}
+
+fn read_text_input_from_reader(mut reader: impl Read, source: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {source}"))?;
+    let mut text =
+        String::from_utf8(bytes).with_context(|| format!("{source} is not valid UTF-8"))?;
+    if text.starts_with('\u{FEFF}') {
+        text.drain(..'\u{FEFF}'.len_utf8());
+    }
+    Ok(text)
 }
 
 /// Structured inner `"error"` object inside [`JsonErrorEnvelope`].
@@ -435,5 +481,74 @@ mod tests {
         );
         assert_eq!(parsed_full["error"]["details"]["query"], json!("Alpha"));
         assert_eq!(full.to_value(), parsed_full);
+    }
+
+    #[test]
+    fn read_text_input_handles_inline_none_and_mutual_exclusion() {
+        assert_eq!(read_text_input(None, None).unwrap(), None);
+        for inline in ["", "  spaced\n", "\u{FEFF}bom kept"] {
+            assert_eq!(
+                read_text_input(Some(inline), None).unwrap().as_deref(),
+                Some(inline)
+            );
+        }
+        let err = read_text_input(Some("x"), Some(Path::new("body.md"))).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be used together"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn read_text_input_reads_files_and_strips_one_bom() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("body.md");
+        std::fs::write(&path, "\u{FEFF}\u{FEFF}# 제목\r\n본문\n").unwrap();
+        assert_eq!(
+            read_text_input(None, Some(&path)).unwrap().as_deref(),
+            Some("\u{FEFF}# 제목\r\n본문\n")
+        );
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            read_required_text_input(None, Some(&path), "body").unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn read_text_input_reports_source_on_read_and_utf8_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.md");
+        let err = read_text_input(None, Some(&missing)).unwrap_err();
+        assert!(format!("{err:#}").contains("missing.md"), "{err:#}");
+
+        let invalid = tmp.path().join("latin1.txt");
+        std::fs::write(&invalid, b"caf\xe9").unwrap();
+        let err = format!("{:#}", read_text_input(None, Some(&invalid)).unwrap_err());
+        assert!(err.contains("latin1.txt") && err.contains("UTF-8"), "{err}");
+
+        let err = read_text_input_from_reader(&b"\xff\xfe"[..], "stdin").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("stdin is not valid UTF-8"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn read_text_input_from_reader_strips_single_bom_for_stdin() {
+        let text = read_text_input_from_reader("\u{FEFF}piped\n".as_bytes(), "stdin").unwrap();
+        assert_eq!(text, "piped\n");
+        let text = read_text_input_from_reader("plain".as_bytes(), "stdin").unwrap();
+        assert_eq!(text, "plain");
+    }
+
+    #[test]
+    fn read_required_text_input_names_the_missing_label() {
+        let err = read_required_text_input(None, None, "--body").unwrap_err();
+        assert!(err.to_string().contains("--body is required"), "{err:#}");
+        assert_eq!(
+            read_required_text_input(Some(""), None, "--body").unwrap(),
+            ""
+        );
     }
 }

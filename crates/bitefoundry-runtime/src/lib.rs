@@ -2,8 +2,10 @@
 //!
 //! Provides:
 //! - [`safe_text`]: Zero-allocation terminal/agent output sanitization, Hangul NFD-to-NFC
-//!   composition, safe OS-openable URL validation, and SQL `LIKE` escaping.
-//! - [`util`]: Hex encoding, constant-time comparison, and path canonicalization helpers.
+//!   composition, safe OS-openable URL validation, SQL `LIKE` escaping, and Windows-safe file
+//!   name sanitization.
+//! - [`util`]: Hex encoding, constant-time comparison, path canonicalization, and
+//!   collision-free file creation helpers.
 //! - [`updater`] (feature `updater`, enabled by default): Verified GitHub Releases self-updater
 //!   with SHA-256 verification and atomic Windows/Unix binary replacement.
 //! - [`daemon`] (feature `daemon`, enabled by default): Generic single-instance local IPC
@@ -19,8 +21,8 @@
 //!   exponential jittered error backoff, periodic idle throttling, and generic per-endpoint
 //!   circuit breakers with `Retry-After` parsing.
 //! - [`cli`] (feature `cli`, optional): Adaptive single/multi-thread Tokio runtime selection,
-//!   fast-path version/help inspection, 8 MiB Windows debug stack guard, and structured JSON error
-//!   envelopes.
+//!   fast-path version/help inspection, 8 MiB Windows debug stack guard, structured JSON error
+//!   envelopes, and inline/file/stdin text input.
 //!
 //! ```
 //! use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
@@ -67,11 +69,14 @@ pub mod sync;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+#[cfg(feature = "cli")]
+pub use cli::{read_required_text_input, read_text_input};
 pub use safe_text::{
-    compose_hangul_nfd, escape_like, is_http_url, is_openable_url, sanitize_terminal_inline,
-    sanitize_terminal_text,
+    compose_hangul_nfd, escape_like, is_http_url, is_openable_url, is_windows_reserved_name,
+    sanitize_filename, sanitize_filename_with_extra_forbidden, sanitize_terminal_inline,
+    sanitize_terminal_text, MAX_FILENAME_BYTES,
 };
 pub use util::{
-    canonicalize_existing_ancestor, constant_time_eq, hex_encode, strip_verbatim_prefix,
-    write_atomic_config, write_atomic_no_follow,
+    canonicalize_existing_ancestor, constant_time_eq, create_unique_file, hex_encode,
+    strip_verbatim_prefix, write_atomic_config, write_atomic_no_follow,
 };

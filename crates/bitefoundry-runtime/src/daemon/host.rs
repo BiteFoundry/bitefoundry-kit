@@ -126,8 +126,8 @@ where
     Ev: Clone + Send + 'static,
 {
     /// Handles a command arriving from a one-shot RPC (`Command` / `Nudge`) or a subscribed TUI
-    /// stream. Returning `Err(message)` reports `Ack { ok: false, error: Some(message) }` on RPC
-    /// calls.
+    /// stream. Returning `Err(message)` reports `Ack { ok: false, error: Some(message) }` to the
+    /// sender in both cases; subscribed streams get no reply for successful commands.
     fn on_command(&self, _cmd: Cmd) -> std::result::Result<(), String> {
         Ok(())
     }

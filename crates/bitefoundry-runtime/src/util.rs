@@ -5,9 +5,11 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use crate::safe_text::{split_short_extension, trim_filename_end, MAX_FILENAME_BYTES};
 
 static ATOMIC_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -208,6 +210,44 @@ pub fn write_atomic_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a new file named `safe_name` in `dir` without replacing an existing one, trying
+/// `stem-1.ext`, `stem-2.ext`, ... while the name is taken (`note` becomes `note-1`, `.env`
+/// becomes `.env-1`). The stem is shortened on a UTF-8 boundary so the counter and a short
+/// extension stay within [`MAX_FILENAME_BYTES`].
+///
+/// `safe_name` must be a single file name such as one returned by
+/// [`crate::safe_text::sanitize_filename`]: empty names, `.`, `..` and paths fail with
+/// [`io::ErrorKind::InvalidInput`]. Other errors, such as a missing `dir`, are returned as is.
+pub fn create_unique_file(dir: &Path, safe_name: &str) -> io::Result<(PathBuf, fs::File)> {
+    let mut components = Path::new(safe_name).components();
+    let single_leaf = matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && !safe_name.contains(['/', '\\']);
+    if !single_leaf {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected a single file name, got {safe_name:?}"),
+        ));
+    }
+    let (stem, ext) = split_short_extension(safe_name);
+    let mut candidate = safe_name.to_string();
+    let mut counter: u64 = 0;
+    loop {
+        let path = dir.join(&candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        counter += 1;
+        let suffix = format!("-{counter}");
+        let budget = MAX_FILENAME_BYTES.saturating_sub(suffix.len() + ext.len());
+        // The stem is always followed by `-N`, so a shortened stem cannot form a reserved name.
+        let stem = trim_filename_end(&stem[..stem.floor_char_boundary(budget)]);
+        candidate = format!("{stem}{suffix}{ext}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +408,95 @@ mod tests {
             let err = write_atomic_config(&dir_link, b"x = 1\n").unwrap_err();
             assert!(err.to_string().contains("directory"), "{err}");
         }
+    }
+
+    fn leaf_name(path: &Path) -> String {
+        path.file_name().unwrap().to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn create_unique_file_rejects_non_leaf_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["", ".", "..", "a/b", "a\\b", "../escape.txt"] {
+            let err = create_unique_file(tmp.path(), name).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn create_unique_file_reports_missing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = create_unique_file(&tmp.path().join("missing"), "note.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn create_unique_file_numbers_collisions_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("report.txt"), b"keep").unwrap();
+        let names: Vec<String> = ["report.txt", "report.txt", "note", "note", ".env", ".env"]
+            .iter()
+            .map(|name| leaf_name(&create_unique_file(tmp.path(), name).unwrap().0))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "report-1.txt",
+                "report-2.txt",
+                "note",
+                "note-1",
+                ".env",
+                ".env-1"
+            ]
+        );
+        assert_eq!(fs::read(tmp.path().join("report.txt")).unwrap(), b"keep");
+
+        let (path, mut file) = create_unique_file(tmp.path(), "report.txt").unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn create_unique_file_keeps_counter_within_max_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = format!("{}.txt", "a".repeat(196));
+        assert_eq!(name.len(), MAX_FILENAME_BYTES);
+        let names: Vec<String> = (0..11)
+            .map(|_| leaf_name(&create_unique_file(tmp.path(), &name).unwrap().0))
+            .collect();
+        assert!(
+            names.iter().all(|n| n.len() <= MAX_FILENAME_BYTES),
+            "{names:?}"
+        );
+        assert_eq!(names[9], format!("{}-9.txt", "a".repeat(194)));
+        assert_eq!(names[10], format!("{}-10.txt", "a".repeat(193)));
+
+        let korean = format!("a{}.md", "가".repeat(65));
+        assert_eq!(korean.len(), 199);
+        create_unique_file(tmp.path(), &korean).unwrap();
+        let (path, _) = create_unique_file(tmp.path(), &korean).unwrap();
+        assert_eq!(leaf_name(&path), format!("a{}-1.md", "가".repeat(64)));
+    }
+
+    #[test]
+    fn create_unique_file_concurrent_callers_get_distinct_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        create_unique_file(tmp.path(), "race.txt").unwrap().0
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = paths.iter().collect();
+        assert_eq!(unique.len(), 8);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 8);
     }
 }
