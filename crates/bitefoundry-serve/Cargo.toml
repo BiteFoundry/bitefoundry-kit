@@ -6,8 +6,13 @@ description = "Hardened loopback-first Axum HTTP server security middleware (DNS
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+mcp = ["dep:bitefoundry-mcp"]
+
 [dependencies]
 axum = "0.8"
+bitefoundry-mcp = { workspace = true, optional = true }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
