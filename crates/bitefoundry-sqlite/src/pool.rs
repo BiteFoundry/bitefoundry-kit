@@ -359,8 +359,9 @@ impl SqlitePool {
         }
     }
 
-    /// Runs `PRAGMA optimize` (on read-write pools) and `PRAGMA shrink_memory` on the writer
-    /// and every idle reader connection to release unused page-cache memory back to the OS.
+    /// Runs `PRAGMA optimize` (on read-write pools) and `PRAGMA shrink_memory` on the writer,
+    /// and closes idle reader connections (the next [`Self::read_conn`] reopens one lazily) to
+    /// release unused page-cache memory back to the OS.
     pub fn shrink_memory(&self) -> Result<()> {
         {
             let conn = self.writer.lock().map_err(|_| {
@@ -374,14 +375,9 @@ impl SqlitePool {
                 .context("Failed to run PRAGMA shrink_memory on writer")?;
         }
         if let Some(pool) = &self.readers {
-            let guard = pool.lock().map_err(|_| {
-                anyhow!("Failed to acquire SQLite reader pool lock (poisoned mutex)")
-            })?;
-            for reader in guard.iter() {
-                reader
-                    .execute_batch("PRAGMA shrink_memory;")
-                    .context("Failed to run PRAGMA shrink_memory on reader")?;
-            }
+            pool.lock()
+                .map_err(|_| anyhow!("Failed to acquire SQLite reader pool lock (poisoned mutex)"))?
+                .clear();
         }
         Ok(())
     }

@@ -359,12 +359,37 @@ pub fn inspect_extra_cas(cfg: &ExtraCaConfig) -> Result<Vec<CaReport>> {
     Ok(load_extra_cas_with(cfg, |name| std::env::var(name).ok())?.reports)
 }
 
-/// Applies all configured extra root CA certificates from the process environment to an existing
-/// [`reqwest::ClientBuilder`].
+/// Native OS root certificates, loaded once per process instead of on every client build.
+static NATIVE_ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
+
+fn native_roots() -> &'static [reqwest::Certificate] {
+    NATIVE_ROOTS.get_or_init(|| {
+        rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .filter(|der| rustls::RootCertStore::empty().add(der.clone()).is_ok())
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect()
+    })
+}
+
+/// Replaces reqwest's per-build native root loading with the per-process cache (bundled Mozilla
+/// roots stay built in).
+fn with_cached_native_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    native_roots()
+        .iter()
+        .fold(builder.tls_built_in_native_certs(false), |builder, cert| {
+            builder.add_root_certificate(cert.clone())
+        })
+}
+
+/// Applies the cached OS roots and all configured extra root CA certificates from the process
+/// environment to an existing [`reqwest::ClientBuilder`].
 pub fn apply_extra_ca_to_builder(
     builder: reqwest::ClientBuilder,
     cfg: &ExtraCaConfig,
 ) -> Result<reqwest::ClientBuilder> {
+    let builder = with_cached_native_roots(builder);
     let loaded = load_extra_cas(cfg)?;
     loaded.apply_to_builder(builder)
 }
@@ -390,7 +415,7 @@ pub fn client_builder_with(
     if let Some(ref ua) = cfg.user_agent {
         builder = builder.user_agent(ua.as_str());
     }
-    let builder = loaded.apply_to_builder(builder)?;
+    let builder = loaded.apply_to_builder(with_cached_native_roots(builder))?;
     Ok((builder, loaded.reports))
 }
 
@@ -725,6 +750,27 @@ ML51SCZp6W9ArN6b813CPGlfCIJiMUsrQFjm5Q==\n\
         assert!(!is_unknown_issuer(&refused));
         let passthrough = annotate_tls_error(anyhow::Error::new(refused), "TEAMS_EXTRA_CA_PEM");
         assert!(!format!("{passthrough:#}").contains(TLS_UNTRUSTED_MARKER));
+    }
+
+    #[test]
+    fn cached_native_roots_layer_with_extra_ca_builder() {
+        let cfg = ExtraCaConfig::new("BITEFOUNDRY_TEST_UNSET_EXTRA_CA_PEM")
+            .with_shared_env_vars(Vec::<String>::new());
+        let loaded = load_extra_cas_with(
+            &cfg,
+            fake_env(&[("BITEFOUNDRY_TEST_UNSET_EXTRA_CA_PEM", TEST_ROOT_A)]),
+        )
+        .unwrap();
+        assert_eq!(loaded.cert_count(), 1);
+
+        for _ in 0..2 {
+            loaded
+                .apply_to_builder(client_builder(&cfg).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+        }
+        assert!(std::ptr::eq(native_roots(), native_roots()));
     }
 
     #[cfg(feature = "tls-ws")]

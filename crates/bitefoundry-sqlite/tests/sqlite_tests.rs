@@ -281,6 +281,13 @@ fn file_backed_pool_pragmas_concurrent_readers_and_raii_return() {
     );
 
     pool.shrink_memory().unwrap();
+    assert_eq!(pool.idle_reader_count(), 0);
+    let count: i64 = pool
+        .read_conn()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
 }
 
 #[test]

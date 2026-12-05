@@ -246,7 +246,7 @@ pub fn parse_request(line: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>>
         ))
     })?;
 
-    let Some(object) = value.as_object() else {
+    let Value::Object(mut object) = value else {
         return Err(Box::new(error_response(
             Value::Null,
             INVALID_REQUEST,
@@ -254,31 +254,30 @@ pub fn parse_request(line: &str) -> Result<JsonRpcRequest, Box<JsonRpcResponse>>
         )));
     };
 
-    let id = object.get("id").cloned();
-    let error_id = id.clone().unwrap_or(Value::Null);
+    let id = object.remove("id");
 
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(Box::new(error_response(
-            error_id,
+            id.unwrap_or(Value::Null),
             INVALID_REQUEST,
             "invalid request: jsonrpc must be \"2.0\"",
         )));
     }
 
-    let Some(method) = object.get("method").and_then(Value::as_str) else {
+    let Some(Value::String(method)) = object.remove("method") else {
         return Err(Box::new(error_response(
-            error_id,
+            id.unwrap_or(Value::Null),
             INVALID_REQUEST,
             "invalid request: method must be a string",
         )));
     };
 
-    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let params = object.remove("params").unwrap_or(Value::Null);
 
     Ok(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id,
-        method: method.to_string(),
+        method,
         params,
     })
 }

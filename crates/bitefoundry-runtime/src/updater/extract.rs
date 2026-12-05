@@ -26,7 +26,9 @@ pub fn resolve_target_executable(path: &Path) -> PathBuf {
 }
 
 /// Silently cleans up any `<current_exe>.old` left behind by a previous Windows self-update.
+/// No-op elsewhere: Unix updates unlink `.old` right after the swap.
 pub fn cleanup_stale_old_binary() {
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
         let exe = resolve_target_executable(&exe);
         let old_path = append_ext_suffix(&exe, ".old");

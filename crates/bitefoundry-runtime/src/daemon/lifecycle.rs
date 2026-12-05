@@ -25,6 +25,18 @@ use super::{
 /// Default upper bound for readiness polling backoff inside [`ensure_daemon_started_at`].
 pub const DEFAULT_MAX_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Environment variable set on daemons started through [`DaemonStartConfig::auto_spawned`].
+pub const AUTO_SPAWN_ENV: &str = "BITEFOUNDRY_DAEMON_AUTO_SPAWNED";
+
+/// Idle time without attached clients after which an auto-spawned daemon exits.
+pub const AUTO_SPAWN_IDLE_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
+
+/// Returns [`AUTO_SPAWN_IDLE_SHUTDOWN`] when this process was auto-spawned (for
+/// `DaemonHostConfig::with_idle_shutdown_after`), otherwise `None`.
+pub fn auto_spawn_idle_shutdown() -> Option<Duration> {
+    std::env::var_os(AUTO_SPAWN_ENV).map(|_| AUTO_SPAWN_IDLE_SHUTDOWN)
+}
+
 /// Configuration controlling detached daemon spawning and readiness verification in
 /// [`ensure_daemon_started_at`].
 #[derive(Debug, Clone)]
@@ -93,6 +105,12 @@ impl DaemonStartConfig {
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
+    }
+
+    /// Marks the spawned daemon as auto-spawned ([`AUTO_SPAWN_ENV`]) so it may exit after
+    /// [`AUTO_SPAWN_IDLE_SHUTDOWN`] without attached clients.
+    pub fn auto_spawned(self) -> Self {
+        self.with_env(AUTO_SPAWN_ENV, "1")
     }
 
     /// Requires an already-running daemon to match `version`, replacing it otherwise.
@@ -318,6 +336,17 @@ where
     let current = query_daemon_status_at(paths, transport).await?;
     if current.running {
         if config.is_reusable(&current) {
+            // An explicit (non-auto) start keeps a running auto-spawned daemon alive. Older
+            // daemons reject the unknown request; the reply is ignored either way.
+            if !config.env.iter().any(|(key, _)| key == AUTO_SPAWN_ENV) {
+                let _ = ipc_roundtrip::<(), (), ()>(
+                    paths,
+                    transport,
+                    DaemonRequest::DisableIdleShutdown,
+                    DEFAULT_IPC_CONNECT_TIMEOUT,
+                )
+                .await;
+            }
             return Ok(current);
         }
         let _ = stop_daemon_at(paths, transport).await?;
