@@ -329,7 +329,7 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
 }
 
 #[cfg(feature = "svg-graphics")]
-fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
+pub(crate) fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     use std::sync::OnceLock;
     static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(FONTDB.get_or_init(|| {

@@ -9,6 +9,7 @@ publish = false
 anyhow = "1"
 axum = "0.8"
 bitefoundry-mcp = { workspace = true }
+bitefoundry-media = { workspace = true, features = ["svg-graphics"] }
 bitefoundry-runtime = { workspace = true, features = ["cli"] }
 bitefoundry-serve = { workspace = true }
 bitefoundry-sqlite = { workspace = true, features = ["bundled"] }

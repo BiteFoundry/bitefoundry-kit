@@ -458,6 +458,7 @@ dependencies = [
  "anyhow",
  "axum",
  "bitefoundry-mcp",
+ "bitefoundry-media",
  "bitefoundry-runtime",
  "bitefoundry-serve",
  "bitefoundry-sqlite",
