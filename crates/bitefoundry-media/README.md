@@ -5,11 +5,11 @@ Shared terminal image preview engine for BiteFoundry Rust TUI & CLI apps (`obsid
 ## Features
 
 - **Multi-protocol terminal rendering**:
-  - **Kitty Graphics Protocol** (single-axis constraining dimension `c=` or `r=` so native aspect ratio is preserved; full-resolution pass-through for GPU scaling; chunked APC transfer; fixed preview placement ID delete sequences)
+  - **Kitty Graphics Protocol** (single-axis constraining dimension `c=` or `r=` so native aspect ratio is preserved; source held at the placement's pixel size, 2x while the cell size is unprobed; chunked APC transfer; fixed preview placement ID delete sequences)
   - **iTerm2 Inline Images** (`OSC 1337` with TUI `doNotMoveCursor=1` and CLI stdout modes)
   - **Sixel (`DCS q`)** with fast exact-palette path (<= 256 colors), flat 32K 5-5-5 RGB histogram median-cut quantization, lazily-populated 5-5-5 perceptual Redmean LUT, serpentine Q4 fixed-point Floyd-Steinberg dithering with flat-region noise suppression, and 6-pixel-band-safe cropping
   - **Truecolor Unicode Half-Blocks (`▀` U+2580)** for `ratatui::text::Line` and 24-bit ANSI stdout, with span run-coalescing and cell-pixel aspect-ratio correction
-- **Viewport-cropped scrolling & zooming**: native source-resolution cropping for Kitty/iTerm2 and pre-quantized indexed slicing for Sixel via `RenderedTerminalImage::viewport_pixel_payload` and O(1) `viewport_pixel_dims` / `viewport_cell_dims`
+- **Viewport-cropped scrolling & zooming**: placement-resolution cropping for Kitty/iTerm2 and pre-quantized indexed slicing for Sixel via `RenderedTerminalImage::viewport_pixel_payload` and O(1) `viewport_pixel_dims` / `viewport_cell_dims`
 - **Terminal capability & cell-pixel probing**:
   - Timeout-bounded (`150ms`) `CSI 16t` / `CSI 14t` / Kitty `a=q` / DA1 `;4` probing
   - Safe Windows ConPTY VT input RAII restore (never clobbers QuickEdit / mouse capture)

@@ -446,18 +446,23 @@ pub fn decode_and_render_for_protocol(
     let (target_px_w, target_px_h, occ_cols, occ_rows) =
         compute_pixel_fit_for_protocol(width_px, height_px, fit, caps.cell_px, caps.protocol);
 
+    // Kitty and iTerm2 scale the transmitted image to the placement, so decoded pixels beyond the
+    // placement's pixel size only cost memory. An unprobed cell size can underestimate a HiDPI
+    // cell, so it keeps 2x headroom.
+    let headroom = if caps.cell_px_exact { 1 } else { 2 };
+    let cap_w = target_px_w.saturating_mul(headroom).min(MAX_RENDER_PX_W);
+    let cap_h = target_px_h.saturating_mul(headroom).min(MAX_RENDER_PX_H);
+    let within_cap = width_px <= cap_w && height_px <= cap_h;
+
     let (payload, scroll_backing) = match caps.protocol {
         TerminalImageProtocol::Kitty => {
-            let source_img = if width_px <= MAX_RENDER_PX_W && height_px <= MAX_RENDER_PX_H {
+            let source_img = if within_cap {
                 dyn_img
             } else {
-                fit_within_max_bounds(&dyn_img, MAX_RENDER_PX_W, MAX_RENDER_PX_H)
+                fit_within_max_bounds(&dyn_img, cap_w, cap_h)
             };
             let png_owned;
-            let png_bytes: &[u8] = if matches!(guessed, Some(ImageFormat::Png))
-                && width_px <= MAX_RENDER_PX_W
-                && height_px <= MAX_RENDER_PX_H
-            {
+            let png_bytes: &[u8] = if matches!(guessed, Some(ImageFormat::Png)) && within_cap {
                 decode_bytes
             } else {
                 png_owned = encode_png(&source_img)?;
@@ -479,12 +484,14 @@ pub fn decode_and_render_for_protocol(
             (encode_kitty_tui_payload(png_bytes, fit_axis), Some(backing))
         }
         TerminalImageProtocol::ITerm2 => {
-            let source_img = if width_px <= MAX_RENDER_PX_W && height_px <= MAX_RENDER_PX_H {
+            let source_img = if within_cap {
                 dyn_img
             } else {
-                fit_within_max_bounds(&dyn_img, MAX_RENDER_PX_W, MAX_RENDER_PX_H)
+                fit_within_max_bounds(&dyn_img, cap_w, cap_h)
             };
             let encoded_owned;
+            // The original file still passes through whole (it is size-capped and keeps GIF
+            // animation); only the decoded scroll backing is held at placement size.
             let raw_bytes: &[u8] = if matches!(
                 guessed,
                 Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP)
