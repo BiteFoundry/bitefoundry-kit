@@ -17,8 +17,8 @@ use crate::graphics::{
     decode_data_image_uri, probe_raster_dimensions, rasterize_svg_to_png, RasterizedImage,
 };
 use crate::layout::{
-    render_wrapped_table, windowed_single_line_input, wrap_styled_spans, TableAlign, TableBorder,
-    TableSpec, WrapPrefix,
+    push_or_merge_span, render_wrapped_table, windowed_single_line_input, wrap_styled_spans,
+    TableAlign, TableBorder, TableSpec, WrapPrefix,
 };
 
 /// Plain `ratatui_core::style::Color` theme for HTML rendering so any BiteFoundry app can pass its palette.
@@ -506,7 +506,7 @@ impl<'a> RenderCtx<'a> {
                     continue;
                 }
                 if self.cur_col < self.width {
-                    self.cur_spans.push(Span::styled(" ".to_string(), style));
+                    push_or_merge_span(&mut self.cur_spans, " ", style);
                     self.cur_col += 1;
                 }
                 continue;
@@ -515,14 +515,14 @@ impl<'a> RenderCtx<'a> {
             self.ensure_prefix();
             let tok_w = UnicodeWidthStr::width(token.as_str());
             if self.cur_col + tok_w <= self.width {
-                self.cur_spans.push(Span::styled(token, style));
+                push_or_merge_span(&mut self.cur_spans, &token, style);
                 self.cur_col += tok_w;
             } else if self.prefix_width() + tok_w <= self.width
                 && self.cur_col > self.prefix_width()
             {
                 self.flush_line(false);
                 self.ensure_prefix();
-                self.cur_spans.push(Span::styled(token, style));
+                push_or_merge_span(&mut self.cur_spans, &token, style);
                 self.cur_col += tok_w;
             } else {
                 // Lossless wrap for tokens wider than line budget via `wrap_styled_spans`.
@@ -1780,6 +1780,40 @@ mod tests {
         // "Press " is 6 cols, "[ Launch ]" is 10 cols -> cols 6..16
         assert_eq!(ctrl.col_start, 6);
         assert_eq!(ctrl.col_end, 16);
+    }
+
+    #[test]
+    fn adjacent_same_style_words_share_a_span_without_crossing_link_or_style_boundaries() {
+        let html = r#"<p>alpha beta gamma <a href="https://example.com">two words</a> delta <b>bold text</b> omega</p>"#;
+        let doc = DomDocument::parse(html);
+        let r = render_dom(&doc, 80, &HtmlTheme::dark(), None, None, false);
+        let line = r.lines.iter().find(|l| !l.spans.is_empty()).unwrap();
+
+        // 15 word/space tokens collapse to one span per style run.
+        let texts: Vec<&str> = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            texts,
+            [
+                "alpha beta gamma ",
+                "two words ↗",
+                " delta ",
+                "bold text",
+                " omega"
+            ]
+        );
+        assert!(line.spans[3].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!line.spans[4].style.add_modifier.contains(Modifier::BOLD));
+
+        // The link keeps its own span and exact hit columns.
+        let link = &r.controls[0];
+        assert_eq!(link.label, "two words");
+        assert_eq!((link.col_start, link.col_end), (17, 28));
+        assert_eq!(
+            line.spans[1].style,
+            Style::default()
+                .fg(HtmlTheme::dark().link)
+                .add_modifier(Modifier::UNDERLINED)
+        );
     }
 
     #[test]

@@ -48,16 +48,14 @@ impl ElementData {
     }
 
     pub fn get_attr(&self, name: &str) -> Option<&str> {
-        let lower = name.to_ascii_lowercase();
         self.attrs
             .iter()
-            .find(|(k, _)| *k == lower)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
     pub fn has_attr(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        self.attrs.iter().any(|(k, _)| *k == lower)
+        self.attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
     }
 
     pub fn input_type(&self) -> &str {
@@ -117,7 +115,8 @@ pub struct DomNode {
 
 #[derive(Debug, Clone)]
 struct StyleRule {
-    selector: String,
+    /// Selector tokenized once at parse time; matching runs per element per rule.
+    chain: Vec<SelectorStep>,
     display_none: Option<bool>,
     color: Option<String>,
 }
@@ -368,15 +367,12 @@ impl DomDocument {
                         }
                     }
                     if display_none.is_some() || color.is_some() {
-                        for sel in selectors_str.split(',') {
-                            let sel = sel.trim();
-                            if !sel.is_empty() {
-                                self.style_rules.push(StyleRule {
-                                    selector: sel.to_string(),
-                                    display_none,
-                                    color: color.clone(),
-                                });
-                            }
+                        for chain in tokenize_selector_list(selectors_str) {
+                            self.style_rules.push(StyleRule {
+                                chain,
+                                display_none,
+                                color: color.clone(),
+                            });
                         }
                     }
                 }
@@ -486,7 +482,7 @@ impl DomDocument {
         let mut hidden_by_css = false;
         for rule in &self.style_rules {
             if let Some(dn) = rule.display_none {
-                if self.matches_selector(id, &rule.selector) {
+                if self.matches_chain(id, &rule.chain) {
                     hidden_by_css = dn;
                 }
             }
@@ -503,7 +499,7 @@ impl DomDocument {
         let mut result = None;
         for rule in &self.style_rules {
             if let Some(ref c) = rule.color {
-                if self.matches_selector(id, &rule.selector) {
+                if self.matches_chain(id, &rule.chain) {
                     result = Some(c.clone());
                 }
             }
@@ -550,43 +546,27 @@ impl DomDocument {
     }
 
     pub fn query_selector_from(&self, root: DomNodeId, selector: &str) -> Option<DomNodeId> {
-        let parts: Vec<&str> = selector
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
+        let chains = tokenize_selector_list(selector);
+        if chains.is_empty() {
             return None;
         }
         self.descendants_preorder(root).into_iter().find(|&id| {
-            self.element(id).is_some() && parts.iter().any(|s| self.matches_selector(id, s))
+            self.element(id).is_some() && chains.iter().any(|c| self.matches_chain(id, c))
         })
     }
 
     pub fn query_selector_all_from(&self, root: DomNodeId, selector: &str) -> Vec<DomNodeId> {
-        let parts: Vec<&str> = selector
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
+        let chains = tokenize_selector_list(selector);
+        if chains.is_empty() {
             return Vec::new();
         }
         let mut matches = Vec::new();
         for id in self.descendants_preorder(root) {
-            if self.element(id).is_some() && parts.iter().any(|s| self.matches_selector(id, s)) {
+            if self.element(id).is_some() && chains.iter().any(|c| self.matches_chain(id, c)) {
                 matches.push(id);
             }
         }
         matches
-    }
-
-    fn matches_selector(&self, node_id: DomNodeId, selector: &str) -> bool {
-        let tokens = tokenize_selector_chain(selector);
-        if tokens.is_empty() {
-            return false;
-        }
-        self.matches_chain(node_id, &tokens)
     }
 
     fn matches_chain(&self, node_id: DomNodeId, chain: &[SelectorStep]) -> bool {
@@ -1443,6 +1423,15 @@ struct SelectorStep {
     compound: String,
 }
 
+/// Tokenizes a comma-separated selector list, dropping empty selectors (which match nothing).
+fn tokenize_selector_list(selectors: &str) -> Vec<Vec<SelectorStep>> {
+    selectors
+        .split(',')
+        .map(tokenize_selector_chain)
+        .filter(|chain| !chain.is_empty())
+        .collect()
+}
+
 fn tokenize_selector_chain(selector: &str) -> Vec<SelectorStep> {
     let mut steps = Vec::new();
     let mut chars = selector.trim().chars().peekable();
@@ -1539,6 +1528,45 @@ mod tests {
 
         let both = doc.query_selector_all("p.intro, button[data-action]");
         assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn stylesheet_rules_match_pretokenized_chains_and_attr_names_ignore_case() {
+        let html = r#"
+            <style>
+              .card > p.note, #gone { display: none }
+              section .warn { color: red }
+            </style>
+            <section>
+              <div class="card">
+                <p class="note" id="direct">a</p>
+                <span><p class="note" id="nested">b</p></span>
+              </div>
+              <em class="warn" DATA-Kind="x">c</em>
+            </section>
+            <p id="gone">d</p>
+            <em class="warn" id="outside">e</em>
+        "#;
+        let doc = DomDocument::parse(html);
+        let by_id = |id: &str| doc.get_element_by_id(id).unwrap();
+
+        // Child combinator, compound, and comma-separated selectors resolve per rule.
+        assert!(doc.is_effectively_hidden(by_id("direct")));
+        assert!(!doc.is_effectively_hidden(by_id("nested")));
+        assert!(doc.is_effectively_hidden(by_id("gone")));
+
+        // Descendant combinator.
+        let warn = doc.query_selector("section .warn").unwrap();
+        assert_eq!(doc.effective_color(warn).as_deref(), Some("red"));
+        assert_eq!(doc.effective_color(by_id("outside")), None);
+        assert_eq!(doc.query_selector_all("p.note, #gone, , ").len(), 3);
+
+        // Attribute names are stored lowercase and looked up case-insensitively.
+        let el = doc.element(warn).unwrap();
+        assert_eq!(el.get_attr("data-kind"), Some("x"));
+        assert_eq!(el.get_attr("DATA-KIND"), Some("x"));
+        assert!(el.has_attr("Data-Kind"));
+        assert!(!el.has_attr("data-kin"));
     }
 
     #[test]

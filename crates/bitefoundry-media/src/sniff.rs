@@ -336,6 +336,13 @@ pub(crate) fn shared_fontdb() -> Arc<resvg::usvg::fontdb::Database> {
     Arc::clone(FONTDB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
+        // Without shared data, usvg re-reads and copies the whole font file on every text
+        // render (24 MB per Korean typography slot). Only the curated stacks are mapped.
+        for id in crate::typography::curated_stack_face_ids(&db) {
+            // SAFETY: maps an installed OS font file read-only; the mapping stays valid because
+            // system font files are not truncated or rewritten in place while the process runs.
+            let _ = unsafe { db.make_shared_face_data(id) };
+        }
         Arc::new(db)
     }))
 }

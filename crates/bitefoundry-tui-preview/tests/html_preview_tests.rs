@@ -410,3 +410,67 @@ fn inline_svg_emits_pixel_placement_and_masks_active_cells_with_skip() {
     let _ = render_html_preview_modal(&mut hb_buf, area, &mut state, &hb_ctx, &mut hb_pixels);
     assert!(hb_pixels.is_empty());
 }
+
+#[cfg(feature = "html-graphics")]
+#[test]
+fn graphic_cache_drops_stale_width_and_protocol_entries_and_reuses_cropped_payload() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    // Banded so every row-offset crop holds different pixels.
+    let bands: String = (0..20)
+        .map(|i| {
+            format!(
+                r##"<rect y="{}" width="120" height="20" fill="#{:02x}40c0"/>"##,
+                i * 20,
+                i * 12
+            )
+        })
+        .collect();
+    let html = format!(
+        r#"<html><body><p>Before</p>
+        <svg xmlns="http://www.w3.org/2000/svg" width="120" height="400">{bands}</svg>
+        <p>After</p></body></html>"#
+    );
+    let mut state = HtmlPreviewState::new(Some("Resize".to_string()), html);
+    let kitty = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: (8, 16),
+        cell_px_exact: true,
+    };
+    let render = |state: &mut HtmlPreviewState, width: u16, caps: TerminalGraphicsCaps| {
+        let area = Rect::new(0, 0, width, 14);
+        let ctx = HtmlRenderContext::new(&semantic).with_graphics_caps(caps);
+        let mut buf = Buffer::empty(area);
+        let mut pending = Vec::new();
+        let _ = render_html_preview_modal(&mut buf, area, state, &ctx, &mut pending);
+        pending
+    };
+
+    // Every terminal width used to leave one more decoded copy of each graphic behind.
+    for width in [90, 84, 78, 72] {
+        assert_eq!(render(&mut state, width, kitty).len(), 1);
+        assert_eq!(state.cached_graphic_count(), 1, "width {width}");
+    }
+    let sixel = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Sixel,
+        ..kitty
+    };
+    assert_eq!(render(&mut state, 72, sixel).len(), 1);
+    assert_eq!(state.cached_graphic_count(), 1, "protocol switch");
+
+    // Scrolled so the graphic is cropped at the top: an unchanged redraw yields the same
+    // payload, and a further scroll yields a different crop rather than the remembered one.
+    let crop_y = |p: &PixelLayerPlacement| -> u16 {
+        let (_, crop) = p.cache_key.rsplit_once(":c").unwrap();
+        crop.split_once(',').unwrap().0.parse().unwrap()
+    };
+    state.set_scroll_y(4);
+    let first = render(&mut state, 72, kitty);
+    assert!(crop_y(&first[0]) > 0);
+    assert!(first[0].payload.is_some());
+    let again = render(&mut state, 72, kitty);
+    assert_eq!(first[0], again[0]);
+    state.set_scroll_y(6);
+    let scrolled = render(&mut state, 72, kitty);
+    assert!(crop_y(&scrolled[0]) > crop_y(&first[0]));
+    assert_ne!(first[0].payload, scrolled[0].payload);
+}

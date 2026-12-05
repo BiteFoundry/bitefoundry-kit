@@ -491,6 +491,35 @@ fn resolve_stack_face_ids(
     ids
 }
 
+/// Faces the built-in [`FontRole`] stacks resolve to (Latin and CJK order, regular / semibold /
+/// bold, upright and italic): the only faces [`render_typo_slot`] loads for those roles.
+#[cfg(feature = "svg-graphics")]
+pub(crate) fn curated_stack_face_ids(
+    db: &resvg::usvg::fontdb::Database,
+) -> Vec<resvg::usvg::fontdb::ID> {
+    let mut ids = Vec::new();
+    for role in [
+        FontRole::DisplaySans,
+        FontRole::EditorialSerif,
+        FontRole::UiSans,
+        FontRole::GeometricSans,
+        FontRole::MonoDisplay,
+    ] {
+        for stack in [role.css_stack(), role.cjk_css_stack()] {
+            for weight in [400, 600, 700] {
+                for italic in [false, true] {
+                    for id in resolve_stack_face_ids(db, stack, weight, italic) {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
 /// Rasterizes (or retrieves from `cache`) a [`TypoSlot`] for `rect` under `caps`.
 ///
 /// Returns `Ok(None)` (telling the caller to keep native terminal text) whenever:
@@ -797,6 +826,31 @@ mod tests {
             t0.elapsed()
         );
         assert!(p.payload_len > 32);
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    #[test]
+    fn only_curated_stack_font_files_share_mapped_data() {
+        use resvg::usvg::fontdb::Source;
+
+        let db = crate::sniff::shared_fontdb();
+        let mut curated_files = Vec::new();
+        for id in curated_stack_face_ids(&db) {
+            match &db.face(id).unwrap().source {
+                Source::SharedFile(path, _) => curated_files.push(path.clone()),
+                other => panic!("curated face must use shared mapped data, got {other:?}"),
+            }
+        }
+        // Every other system face stays a lazy `Source::File`: nothing outside the stacks is mapped.
+        for face in db.faces() {
+            if let Source::SharedFile(path, _) = &face.source {
+                assert!(
+                    curated_files.contains(path),
+                    "non-curated font file was mapped: {}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[cfg(feature = "svg-graphics")]
