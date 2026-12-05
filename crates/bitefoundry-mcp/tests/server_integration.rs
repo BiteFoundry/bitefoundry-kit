@@ -2,10 +2,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bitefoundry_mcp::{
-    handle_json_line, run_io, tool_catalog, truncate_output_chars,
+    dispatch_request, handle_json_line, run_io, tool_catalog, truncate_output_chars,
     validate_schema_additional_properties, Args, BoxFuture, LazyMcpHandler, McpError, McpHandler,
     McpServerConfig, McpToolDef, ReadOnlyPolicy, ToolAnnotations, ToolCallOutput, INVALID_PARAMS,
     INVALID_REQUEST, LATEST_PROTOCOL_VERSION, MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR,
+    STREAMABLE_HTTP_PROTOCOL_VERSIONS,
 };
 use serde_json::{json, Value};
 use tokio::io::BufReader;
@@ -735,6 +736,107 @@ async fn lazy_handler_sync_factory_retries_after_transient_error() {
     assert!(lazy.is_initialized());
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn yielding_lazy_handler(
+    attempts: &Arc<AtomicUsize>,
+    fail_first: bool,
+) -> LazyMcpHandler<DemoHandler> {
+    let attempts = Arc::clone(attempts);
+    LazyMcpHandler::new_async(sample_tools(), move || {
+        let attempts = Arc::clone(&attempts);
+        async move {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            if fail_first && attempt == 0 {
+                return Err(McpError::internal("transient backend offline"));
+            }
+            Ok(DemoHandler::new(Arc::new(AtomicUsize::new(0))))
+        }
+    })
+}
+
+#[tokio::test]
+async fn lazy_handler_initializes_once_for_concurrent_first_calls_and_retries_errors() {
+    let cfg = McpServerConfig::new("demo-mcp", "0.1.0");
+    let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_item","arguments":{"id":"1"}}}"#;
+    for (fail_first, expected_attempts, expected_errors) in [(false, 1, 0), (true, 2, 1)] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let lazy = yielding_lazy_handler(&attempts, fail_first);
+        let (cfg, handler) = (&cfg, &lazy);
+        let call = || async move {
+            let response = handle_json_line(line, cfg, handler).await.unwrap();
+            serde_json::from_str::<Value>(&response).unwrap()
+        };
+        let responses = tokio::join!(call(), call(), call(), call());
+        let responses = [responses.0, responses.1, responses.2, responses.3];
+        let errors: Vec<_> = responses
+            .iter()
+            .filter(|r| r["result"]["isError"] == true)
+            .collect();
+        assert_eq!(errors.len(), expected_errors);
+        for error in errors {
+            assert!(error["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("transient backend offline"));
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+        assert!(lazy.is_initialized());
+    }
+}
+
+#[tokio::test]
+async fn dispatch_request_serves_each_method_with_the_given_protocol_versions() {
+    let handler = DemoHandler::new(Arc::new(AtomicUsize::new(0)));
+    let cfg = McpServerConfig::new("demo-mcp", "0.1.0").with_instructions("Be brief.");
+    let dispatch = |id: u64, method: &'static str, params: Value| {
+        let (cfg, handler) = (&cfg, &handler);
+        async move {
+            dispatch_request(
+                json!(id),
+                method,
+                params,
+                cfg,
+                handler,
+                STREAMABLE_HTTP_PROTOCOL_VERSIONS,
+            )
+            .await
+        }
+    };
+
+    for (requested, negotiated) in [
+        (json!({ "protocolVersion": "2025-03-26" }), "2025-03-26"),
+        (json!({ "protocolVersion": "2024-11-05" }), "2025-06-18"),
+        (Value::Null, "2025-06-18"),
+    ] {
+        let init = dispatch(1, "initialize", requested).await;
+        assert_eq!(init.id, json!(1));
+        let result = init.result.unwrap();
+        assert_eq!(result["protocolVersion"], negotiated);
+        assert_eq!(result["serverInfo"]["name"], "demo-mcp");
+        assert_eq!(result["instructions"], "Be brief.");
+    }
+
+    assert_eq!(
+        dispatch(2, "ping", Value::Null).await.result,
+        Some(json!({}))
+    );
+    let list = dispatch(3, "tools/list", Value::Null).await.result.unwrap();
+    assert_eq!(list["tools"].as_array().unwrap().len(), 4);
+
+    let call = dispatch(
+        4,
+        "tools/call",
+        json!({ "name": "get_item", "arguments": { "id": "42" } }),
+    )
+    .await;
+    assert_eq!(call.id, json!(4));
+    assert_eq!(call.result.unwrap()["structuredContent"]["id"], "42");
+
+    let unknown = dispatch(5, "resources/list", Value::Null).await;
+    assert_eq!(unknown.id, json!(5));
+    assert_eq!(unknown.error.unwrap().code, METHOD_NOT_FOUND);
 }
 
 #[test]

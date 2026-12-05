@@ -258,6 +258,56 @@ impl ToolCallOutput {
         self.structured_content = Some(value);
         self
     }
+
+    /// Appends one warning; see [`ToolCallOutput::with_warnings`].
+    pub fn with_warning(self, warning: impl Into<String>) -> Self {
+        self.with_warnings([warning])
+    }
+
+    /// Appends warnings while keeping JSON outputs valid JSON.
+    ///
+    /// `structuredContent` and JSON `text` objects gain a `"warnings"` array (an existing
+    /// non-array value becomes its first item); other JSON values are wrapped as
+    /// `{"data": value, "warnings": [...]}`. Plain text gets one `"\nWarning: ..."` line per
+    /// warning. Multi-line JSON text stays pretty-printed; no warnings leaves `self` unchanged.
+    pub fn with_warnings(mut self, warnings: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let warnings: Vec<String> = warnings.into_iter().map(Into::into).collect();
+        if warnings.is_empty() {
+            return self;
+        }
+        if let Some(value) = self.structured_content.take() {
+            self.structured_content = Some(add_warnings(value, &warnings));
+        }
+        match serde_json::from_str::<Value>(&self.text) {
+            Ok(value) if self.text.contains('\n') => {
+                self.text = format!("{:#}", add_warnings(value, &warnings));
+            }
+            Ok(value) => self.text = add_warnings(value, &warnings).to_string(),
+            Err(_) => {
+                for warning in &warnings {
+                    self.text.push_str("\nWarning: ");
+                    self.text.push_str(warning);
+                }
+            }
+        }
+        self
+    }
+}
+
+fn add_warnings(value: Value, warnings: &[String]) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            let slot = map.entry("warnings").or_insert_with(|| json!([]));
+            if !slot.is_array() {
+                *slot = Value::Array(vec![slot.take()]);
+            }
+            if let Some(items) = slot.as_array_mut() {
+                items.extend(warnings.iter().map(|w| Value::from(w.as_str())));
+            }
+            Value::Object(map)
+        }
+        other => json!({ "data": other, "warnings": warnings }),
+    }
 }
 
 /// Projects tool definitions into the MCP `tools/list` JSON catalog.
@@ -358,5 +408,97 @@ mod tests {
         assert_eq!(out.structured_content, Some(payload.clone()));
         assert_eq!(serde_json::from_str::<Value>(&out.text).unwrap(), payload);
         assert!(!out.text.contains('\n'));
+    }
+
+    #[test]
+    fn with_warnings_without_items_is_a_no_op() {
+        let outputs = [
+            ToolCallOutput::text("done"),
+            ToolCallOutput::error("boom"),
+            ToolCallOutput::json_pretty(&json!({ "a": [1, 2] })).unwrap(),
+            ToolCallOutput::json_structured(&json!([1, 2])).unwrap(),
+            ToolCallOutput::coded_error("not_found", "X missing"),
+        ];
+        for out in outputs {
+            assert_eq!(out.clone().with_warnings(Vec::<String>::new()), out);
+            assert_eq!(out.clone().with_warnings(std::iter::empty::<&str>()), out);
+        }
+    }
+
+    #[test]
+    fn with_warnings_adds_a_warnings_array_to_json_objects() {
+        let payload = json!({ "ok": true });
+        let expected = json!({ "ok": true, "warnings": ["w"] });
+        let parse = |out: &ToolCallOutput| serde_json::from_str::<Value>(&out.text).unwrap();
+
+        let out = ToolCallOutput::json(&payload).unwrap().with_warning("w");
+        assert_eq!(
+            (parse(&out), &out.structured_content, out.is_error),
+            (expected.clone(), &None, false)
+        );
+        assert!(!out.text.contains('\n'));
+
+        let out = ToolCallOutput::json_pretty(&payload)
+            .unwrap()
+            .with_warning("w");
+        assert_eq!(
+            (parse(&out), &out.structured_content, out.is_error),
+            (expected.clone(), &None, false)
+        );
+        assert!(out.text.contains('\n'));
+
+        let out = ToolCallOutput::json_structured(&payload)
+            .unwrap()
+            .with_warning("w");
+        assert_eq!(out.structured_content, Some(expected.clone()));
+        assert_eq!((parse(&out), out.is_error), (expected, false));
+
+        let out = ToolCallOutput::coded_error("not_found", "X missing").with_warning("w");
+        let expected = json!({
+            "ok": false,
+            "error": { "code": "not_found", "message": "X missing" },
+            "warnings": ["w"],
+        });
+        assert_eq!(out.structured_content, Some(expected.clone()));
+        assert_eq!((parse(&out), out.is_error), (expected, true));
+    }
+
+    #[test]
+    fn with_warnings_merges_existing_warnings_without_losing_them() {
+        for (existing, merged) in [
+            (json!(["a"]), json!(["a", "b", "c"])),
+            (json!("a"), json!(["a", "b", "c"])),
+            (json!({ "k": 1 }), json!([{ "k": 1 }, "b", "c"])),
+        ] {
+            let out = ToolCallOutput::json_structured(&json!({ "warnings": existing }))
+                .unwrap()
+                .with_warnings(["b", "c"]);
+            let expected = json!({ "warnings": merged });
+            assert_eq!(out.structured_content, Some(expected.clone()));
+            assert_eq!(serde_json::from_str::<Value>(&out.text).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn with_warnings_wraps_non_object_json_and_appends_to_plain_text() {
+        let out = ToolCallOutput::json_structured(&json!([1, 2]))
+            .unwrap()
+            .with_warning("w");
+        let expected = json!({ "data": [1, 2], "warnings": ["w"] });
+        assert_eq!(out.structured_content, Some(expected.clone()));
+        assert_eq!(serde_json::from_str::<Value>(&out.text).unwrap(), expected);
+
+        let out = ToolCallOutput::json(&3).unwrap().with_warning("w");
+        assert_eq!(out.structured_content, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.text).unwrap(),
+            json!({ "data": 3, "warnings": ["w"] })
+        );
+
+        let out = ToolCallOutput::text("done").with_warnings(["a", "b"]);
+        assert_eq!(out, ToolCallOutput::text("done\nWarning: a\nWarning: b"));
+
+        let out = ToolCallOutput::error("boom").with_warning(String::from("a"));
+        assert_eq!(out, ToolCallOutput::error("boom\nWarning: a"));
     }
 }

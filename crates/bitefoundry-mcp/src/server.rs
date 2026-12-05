@@ -3,15 +3,17 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::OnceCell;
 
 use crate::error::McpError;
 use crate::protocol::{
-    error_response, negotiate_protocol_version, parse_request, read_line_bounded, success_response,
-    BoundedLine, INVALID_PARAMS, INVALID_REQUEST, MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND,
+    error_response, negotiate_protocol_version_from, parse_request, read_line_bounded,
+    success_response, BoundedLine, JsonRpcResponse, INVALID_PARAMS, INVALID_REQUEST,
+    MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use crate::tool::{tool_catalog, McpToolDef, ToolCallOutput};
 
@@ -118,10 +120,12 @@ type LazyInitFn<H> = Box<dyn Fn() -> BoxFuture<'static, Result<H, McpError>> + S
 ///
 /// Protocol methods (`initialize`, `ping`, `tools/list`, notifications) and rejected calls
 /// (`--read-only`, missing `"confirm": true`, unknown tool) never trigger the initializer.
+/// Concurrent first calls share a single initializer run; a failed run leaves the handler
+/// uninitialized so the next call retries.
 pub struct LazyMcpHandler<H> {
     tools: Vec<McpToolDef>,
     init: LazyInitFn<H>,
-    inner: Mutex<Option<Arc<H>>>,
+    inner: OnceCell<Arc<H>>,
 }
 
 impl<H: McpHandler + 'static> LazyMcpHandler<H> {
@@ -137,7 +141,7 @@ impl<H: McpHandler + 'static> LazyMcpHandler<H> {
                 let init = Arc::clone(&init);
                 Box::pin(async move { init() })
             }),
-            inner: Mutex::new(None),
+            inner: OnceCell::new(),
         }
     }
 
@@ -150,35 +154,20 @@ impl<H: McpHandler + 'static> LazyMcpHandler<H> {
         Self {
             tools,
             init: Box::new(move || Box::pin(init())),
-            inner: Mutex::new(None),
+            inner: OnceCell::new(),
         }
     }
 
     /// Returns `true` if the underlying backend handler has already been initialized.
     pub fn is_initialized(&self) -> bool {
-        self.inner
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        self.inner.initialized()
     }
 
     async fn get_or_init(&self) -> Result<Arc<H>, McpError> {
-        {
-            let guard = self
-                .inner
-                .lock()
-                .map_err(|_| McpError::internal("lazy MCP handler lock poisoned"))?;
-            if let Some(existing) = guard.as_ref() {
-                return Ok(Arc::clone(existing));
-            }
-        }
-
-        let created = Arc::new((self.init)().await?);
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| McpError::internal("lazy MCP handler lock poisoned"))?;
-        Ok(Arc::clone(guard.get_or_insert(created)))
+        self.inner
+            .get_or_try_init(|| async { (self.init)().await.map(Arc::new) })
+            .await
+            .map(Arc::clone)
     }
 }
 
@@ -240,11 +229,35 @@ pub async fn handle_json_line<H: McpHandler + ?Sized>(
     }
 
     let id = req.id.unwrap_or(Value::Null);
+    let response = dispatch_request(
+        id,
+        &req.method,
+        req.params,
+        config,
+        handler,
+        SUPPORTED_PROTOCOL_VERSIONS,
+    )
+    .await;
+    Some(response.to_json_string())
+}
 
-    let response = match req.method.as_str() {
+/// Dispatches one parsed MCP request (`initialize`, `ping`, `tools/list`, `tools/call`) and
+/// negotiates `initialize` against `supported_versions` (ordered oldest to newest).
+///
+/// Transports call this after framing and notification filtering; [`handle_json_line`] passes
+/// [`SUPPORTED_PROTOCOL_VERSIONS`] for stdio. Unknown methods return [`METHOD_NOT_FOUND`].
+pub async fn dispatch_request<H: McpHandler + ?Sized>(
+    id: Value,
+    method: &str,
+    params: Value,
+    config: &McpServerConfig,
+    handler: &H,
+    supported_versions: &[&str],
+) -> JsonRpcResponse {
+    match method {
         "initialize" => {
-            let requested = req.params.get("protocolVersion").and_then(Value::as_str);
-            let protocol_version = negotiate_protocol_version(requested);
+            let requested = params.get("protocolVersion").and_then(Value::as_str);
+            let protocol_version = negotiate_protocol_version_from(requested, supported_versions);
             let mut result = Map::new();
             result.insert(
                 "protocolVersion".to_string(),
@@ -276,11 +289,9 @@ pub async fn handle_json_line<H: McpHandler + ?Sized>(
             let tools = tool_catalog(handler.tools(), hide_writes);
             success_response(id, json!({ "tools": tools }))
         }
-        "tools/call" => handle_tool_call(id, req.params, config, handler).await,
+        "tools/call" => handle_tool_call(id, params, config, handler).await,
         other => error_response(id, METHOD_NOT_FOUND, format!("Method not found: {other}")),
-    };
-
-    Some(response.to_json_string())
+    }
 }
 
 async fn handle_tool_call<H: McpHandler + ?Sized>(
@@ -364,9 +375,13 @@ fn format_tool_output(
         let json = structured.or_else(|| serde_json::from_str(&output.text).ok());
         if let Some(mut value) = json {
             if truncate_json_array(&mut value, max_output_chars).is_none() {
-                value = truncate_json_string(value, max_output_chars).unwrap_or_else(
-                    || json!({ "truncated": omitted_chars_marker(original_chars) }),
-                );
+                let warnings = value
+                    .get("warnings")
+                    .filter(|w| w.as_array().is_some_and(|items| !items.is_empty()))
+                    .cloned();
+                value = truncate_json_string(value, max_output_chars).unwrap_or_else(|| {
+                    omission_fallback(warnings, original_chars, max_output_chars)
+                });
             }
             output.text = value.to_string();
             output.structured_content = had_structured.then_some(value);
@@ -391,7 +406,9 @@ fn truncate_json_array(value: &mut Value, max_chars: usize) -> Option<()> {
     let (key, mut array_chars) = object
         .iter()
         .filter(|(key, v)| {
-            *key != "truncated" && v.as_array().is_some_and(|items| !items.is_empty())
+            *key != "truncated"
+                && *key != "warnings"
+                && v.as_array().is_some_and(|items| !items.is_empty())
         })
         .map(|(key, v)| (key.clone(), v.to_string().chars().count()))
         .max_by_key(|&(_, width)| width)?;
@@ -425,6 +442,15 @@ fn omitted_chars_marker(count: usize) -> Value {
     json!({ "omitted_chars": count, "hint": TRUNCATION_HINT })
 }
 
+/// Last-resort output: the omission marker, plus root `"warnings"` when both fit `max_chars`.
+fn omission_fallback(warnings: Option<Value>, omitted_chars: usize, max_chars: usize) -> Value {
+    let marker = omitted_chars_marker(omitted_chars);
+    warnings
+        .map(|warnings| json!({ "warnings": warnings, "truncated": marker }))
+        .filter(|candidate| candidate.to_string().chars().count() <= max_chars)
+        .unwrap_or_else(|| json!({ "truncated": marker }))
+}
+
 fn truncate_json_string(value: Value, max_chars: usize) -> Option<Value> {
     let Value::Object(mut object) = value else {
         return None;
@@ -439,8 +465,10 @@ fn truncate_json_string(value: Value, max_chars: usize) -> Option<Value> {
     let body = body.as_str()?;
     object.insert("truncated".into(), omitted_chars_marker(total));
     if serde_json::to_string(&object).ok()?.chars().count() > max_chars {
-        for items in object.values_mut().filter_map(Value::as_array_mut) {
-            items.clear();
+        for (_, items) in object.iter_mut().filter(|(k, _)| *k != "warnings") {
+            if let Some(items) = items.as_array_mut() {
+                items.clear();
+            }
         }
     }
 
@@ -507,4 +535,73 @@ pub async fn run_stdio<H: McpHandler>(config: McpServerConfig, handler: H) -> Re
     let reader = BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
     run_io(config, handler, reader, writer).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn truncate(payload: &Value, max_chars: usize) -> Value {
+        let output = ToolCallOutput::json_structured(payload).unwrap();
+        let result = format_tool_output(Value::Null, output, max_chars)
+            .result
+            .unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(result["structuredContent"], value);
+        value
+    }
+
+    fn marker(payload: &Value) -> Value {
+        omitted_chars_marker(payload.to_string().chars().count())
+    }
+
+    #[test]
+    fn string_truncation_keeps_warnings_while_clearing_other_arrays() {
+        let payload = json!({
+            "body": "x".repeat(500),
+            "links": vec![1; 300],
+            "warnings": ["partial"],
+        });
+        let value = truncate(&payload, 300);
+        assert!(value.to_string().chars().count() <= 300);
+        assert!(!value["body"].as_str().unwrap().is_empty());
+        assert_eq!(value["links"], json!([]));
+        assert_eq!(value["warnings"], json!(["partial"]));
+    }
+
+    #[test]
+    fn array_truncation_never_picks_the_warnings_array() {
+        let warnings = vec!["w".repeat(40); 10];
+        let payload = json!({ "items": vec![1; 100], "warnings": warnings });
+        let value = truncate(&payload, 600);
+        assert!(value.to_string().chars().count() <= 600);
+        assert_eq!(value["warnings"], json!(warnings));
+        let kept = value["items"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 100);
+        assert_eq!(value["truncated"]["omitted_items"], 100 - kept);
+    }
+
+    #[test]
+    fn final_fallback_keeps_short_warnings_beside_the_marker() {
+        let payload = json!({ "a": vec![1; 300], "b": vec![2; 300], "warnings": ["partial"] });
+        let value = truncate(&payload, 200);
+        assert_eq!(
+            value,
+            json!({ "warnings": ["partial"], "truncated": marker(&payload) })
+        );
+        assert!(value.to_string().chars().count() <= 200);
+    }
+
+    #[test]
+    fn final_fallback_drops_warnings_that_do_not_fit() {
+        let short = json!({ "a": vec![1; 300], "b": vec![2; 300], "warnings": ["partial"] });
+        let long = json!({ "a": vec![1; 300], "b": vec![2; 300], "warnings": ["w".repeat(300)] });
+        for (payload, max_chars) in [(&long, 200), (&short, 32), (&short, 0)] {
+            assert_eq!(
+                truncate(payload, max_chars),
+                json!({ "truncated": marker(payload) })
+            );
+        }
+    }
 }

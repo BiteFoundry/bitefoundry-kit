@@ -56,14 +56,15 @@ pub mod tool;
 pub use args::Args;
 pub use error::{McpError, McpResult};
 pub use protocol::{
-    error_response, error_response_with_data, negotiate_protocol_version, parse_request,
-    read_line_bounded, success_response, BoundedLine, JsonRpcError, JsonRpcRequest,
-    JsonRpcResponse, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION,
-    MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR, SUPPORTED_PROTOCOL_VERSIONS,
+    error_response, error_response_with_data, negotiate_protocol_version,
+    negotiate_protocol_version_from, parse_request, read_line_bounded, success_response,
+    BoundedLine, JsonRpcError, JsonRpcRequest, JsonRpcResponse, INTERNAL_ERROR, INVALID_PARAMS,
+    INVALID_REQUEST, LATEST_PROTOCOL_VERSION, MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR,
+    STREAMABLE_HTTP_PROTOCOL_VERSIONS, SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use server::{
-    handle_json_line, run_io, run_stdio, truncate_output_chars, BoxFuture, LazyMcpHandler,
-    McpHandler, McpServerConfig, ReadOnlyPolicy, DEFAULT_MAX_OUTPUT_CHARS,
+    dispatch_request, handle_json_line, run_io, run_stdio, truncate_output_chars, BoxFuture,
+    LazyMcpHandler, McpHandler, McpServerConfig, ReadOnlyPolicy, DEFAULT_MAX_OUTPUT_CHARS,
 };
 pub use tool::{
     tool_catalog, validate_schema_additional_properties, McpToolDef, ToolAnnotations,
