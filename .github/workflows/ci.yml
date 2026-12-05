@@ -26,9 +26,42 @@ jobs:
       check-no-default-features: false
       post-check: sync-catalog
 
+  all-features:
+    name: Kit CI (all-features)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout kit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install CI tools
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest
+      - name: Cache Rust build # zizmor: ignore[cache-poisoning] - non-publishing CI check
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: kit-all-features
+      - name: Check (all-features)
+        run: cargo check --workspace --profile ci --locked --all-features --all-targets
+      - name: Clippy (all-features)
+        run: cargo clippy --workspace --profile ci --all-features --all-targets -- -D warnings
+      - name: Test (all-features)
+        run: cargo nextest run --workspace --cargo-profile ci --all-features --all-targets
+      - name: Doc tests (all-features)
+        run: cargo test --workspace --profile ci --all-features --doc
+
   smoke-apps:
     name: Smoke ${{ matrix.app }}
-    needs: kit
+    needs: [kit, all-features]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -42,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '["teams","outlook","onenote","sharepoint","atlassian","notion","obsidian","google","linear"]' || '["teams","linear","obsidian"]') }}
+        app: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '["teams","outlook","onenote","sharepoint","atlassian","notion","obsidian","google","linear","workstack"]' || '["teams","linear","obsidian"]') }}
     steps:
       - name: Checkout kit
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
