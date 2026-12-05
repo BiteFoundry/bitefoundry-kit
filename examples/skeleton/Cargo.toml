@@ -11,7 +11,7 @@ axum = "0.8"
 bitefoundry-mcp = { workspace = true }
 bitefoundry-media = { workspace = true, features = ["svg-graphics"] }
 bitefoundry-runtime = { workspace = true, features = ["cli"] }
-bitefoundry-serve = { workspace = true }
+bitefoundry-serve = { workspace = true, features = ["mcp"] }
 bitefoundry-sqlite = { workspace = true, features = ["bundled"] }
 bitefoundry-theme = { workspace = true }
 bitefoundry-tui-chrome = { workspace = true }
@@ -23,5 +23,6 @@ serde_json = "1"
 
 [dev-dependencies]
 http-body-util = "0.1"
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }
 tower = { version = "0.5", features = ["util"] }

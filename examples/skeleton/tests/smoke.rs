@@ -2,7 +2,8 @@ use std::process::Command;
 
 use axum::{
     body::Body,
-    http::{header, Request, StatusCode},
+    http::{header, HeaderValue, Request, StatusCode},
+    Router,
 };
 use bitefoundry_mcp::{
     handle_json_line, run_io, validate_schema_additional_properties, McpHandler,
@@ -10,9 +11,10 @@ use bitefoundry_mcp::{
 use bitefoundry_serve::{HardenedServeConfig, ServeOptions};
 use bitefoundry_skeleton::{
     demo::DemoStore,
-    server::{build_http_router, mcp_config, DemoMcpHandler},
+    server::{build_http_router, mcp_config, raw_http_router, DemoMcpHandler},
     tui::{HitTarget, TuiState},
 };
+use bitefoundry_sqlite::SqlitePool;
 use http_body_util::BodyExt;
 use ratatui::{
     backend::TestBackend,
@@ -36,6 +38,29 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         out.push('\n');
     }
     out
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+fn json_request(method: &str, uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "127.0.0.1:8788")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+fn rpc(method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
 }
 
 #[test]
@@ -176,6 +201,82 @@ async fn http_enforces_health_bearer_auth_and_csrf_guards() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn http_mcp_is_hardened_and_read_only_by_default() {
+    let (_addr, config) = HardenedServeConfig::from_options(&ServeOptions::loopback(8788)).unwrap();
+    let token = config.auth.auth.token().unwrap().to_string();
+    let app = build_http_router(DemoStore::in_memory().unwrap(), &config);
+    let mcp = |token: Option<&str>, message: Value| json_request("POST", "/mcp", token, message);
+
+    let init = rpc("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    let (status, init) = send(&app, mcp(Some(&token), init)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(init["result"]["serverInfo"]["name"], "bitefoundry-skeleton");
+
+    // The default HTTP MCP config is read-only: only the 2 read tools of 4 are listed.
+    let (_, list) = send(&app, mcp(Some(&token), rpc("tools/list", json!({})))).await;
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(2));
+    let params = json!({ "name": "list_items", "arguments": {} });
+    let (_, items) = send(&app, mcp(Some(&token), rpc("tools/call", params))).await;
+    assert_eq!(items["result"]["isError"], false);
+    assert_eq!(items["result"]["structuredContent"]["items"][2]["id"], 3);
+
+    // harden_router guards /mcp exactly like the REST API.
+    let (status, _) = send(&app, mcp(None, rpc("tools/list", json!({})))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let mut foreign = mcp(Some(&token), rpc("tools/list", json!({})));
+    let evil = HeaderValue::from_static("https://evil.example");
+    foreign.headers_mut().insert(header::ORIGIN, evil);
+    assert_eq!(send(&app, foreign).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn storage_failures_return_generic_errors_over_http_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.db");
+    let store = DemoStore::open(&path).unwrap();
+    // A real SQLite failure: a second connection drops the table under the store.
+    let pool = SqlitePool::open(&path).unwrap();
+    pool.write_conn().execute_batch("DROP TABLE items").unwrap();
+
+    let app = raw_http_router(store.clone());
+    let (fail, bad) = (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_REQUEST);
+    let (storage, empty) = ("internal storage error", "title must not be empty");
+    let (title, blank) = (json!({ "title": "T" }), json!({ "title": " " }));
+    for (method, uri, body, status, message) in [
+        ("GET", "/api/items", Value::Null, fail, storage),
+        ("GET", "/api/items/1", Value::Null, fail, storage),
+        ("POST", "/api/items", title, fail, storage),
+        ("DELETE", "/api/items/1", Value::Null, fail, storage),
+        ("POST", "/api/items", blank, bad, empty),
+    ] {
+        let (got, body) = send(&app, json_request(method, uri, None, body)).await;
+        assert_eq!(got, status, "{method} {uri}");
+        assert_eq!(body["error"]["message"], message, "{method} {uri}");
+        assert!(!body.to_string().contains("no such table"));
+    }
+
+    let (handler, rw) = (DemoMcpHandler::new(store), mcp_config(false));
+    let internal = "internal error: internal storage error";
+    let blank_title = "invalid params: 'title' must not be empty";
+    let create = |title: &str| json!({ "title": title, "confirm": true });
+    let delete = json!({ "id": 1, "confirm": true });
+    for (name, arguments, text) in [
+        ("list_items", json!({}), internal),
+        ("get_item", json!({ "id": 1 }), internal),
+        ("create_item", create("T"), internal),
+        ("delete_item", delete, internal),
+        ("create_item", create(" "), blank_title),
+    ] {
+        let params = json!({ "name": name, "arguments": arguments });
+        let line = rpc("tools/call", params).to_string();
+        let reply = handle_json_line(&line, &rw, &handler).await;
+        let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{name}");
+        assert_eq!(reply["result"]["content"][0]["text"], text, "{name}");
+    }
 }
 
 #[tokio::test]

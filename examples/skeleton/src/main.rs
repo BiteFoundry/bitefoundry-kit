@@ -37,7 +37,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run hardened loopback HTTP server
+    /// Run hardened loopback HTTP server (REST API and read-only POST /mcp)
     Serve,
     /// Run stdio MCP server
     Mcp {
