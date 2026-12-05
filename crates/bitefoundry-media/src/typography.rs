@@ -74,19 +74,19 @@ impl<'a> FontRole<'a> {
     pub fn css_stack(self) -> &'a str {
         match self {
             Self::DisplaySans => {
-                "Pretendard, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, sans-serif"
+                "Pretendard, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Noto Sans, Ubuntu, Liberation Sans, DejaVu Sans, FreeSans, sans-serif"
             }
             Self::EditorialSerif => {
-                "Newsreader, Georgia, Charter, Times New Roman, RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, serif"
+                "Newsreader, Georgia, Charter, Times New Roman, RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, Noto Serif, Liberation Serif, DejaVu Serif, FreeSerif, serif"
             }
             Self::UiSans => {
-                "Pretendard, Segoe UI Variable Text, SF Pro Text, Inter, Segoe UI, Malgun Gothic, Noto Sans CJK KR, sans-serif"
+                "Pretendard, Segoe UI Variable Text, SF Pro Text, Inter, Segoe UI, Malgun Gothic, Noto Sans CJK KR, Noto Sans, Ubuntu, Liberation Sans, DejaVu Sans, FreeSans, sans-serif"
             }
             Self::GeometricSans => {
-                "Bahnschrift, Avenir Next, Futura, Trebuchet MS, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, sans-serif"
+                "Bahnschrift, Avenir Next, Futura, Trebuchet MS, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Noto Sans, Ubuntu, Liberation Sans, DejaVu Sans, FreeSans, sans-serif"
             }
             Self::MonoDisplay => {
-                "Cascadia Code, JetBrains Mono, Fira Code, D2Coding, Consolas, Malgun Gothic, monospace"
+                "Cascadia Code, JetBrains Mono, Fira Code, D2Coding, Consolas, Malgun Gothic, DejaVu Sans Mono, Liberation Mono, Ubuntu Mono, FreeMono, monospace"
             }
             Self::Custom(stack) => stack,
         }
@@ -98,16 +98,16 @@ impl<'a> FontRole<'a> {
     pub fn cjk_css_stack(self) -> &'a str {
         match self {
             Self::DisplaySans | Self::UiSans => {
-                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, sans-serif"
+                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Segoe UI Variable Display, SF Pro Display, Inter, Segoe UI, Noto Sans, Ubuntu, Liberation Sans, DejaVu Sans, FreeSans, sans-serif"
             }
             Self::EditorialSerif => {
-                "RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, Newsreader, Georgia, Charter, Times New Roman, serif"
+                "RIDIBatang, Batang, AppleMyungjo, Noto Serif CJK KR, Newsreader, Georgia, Charter, Times New Roman, Noto Serif, Liberation Serif, DejaVu Serif, FreeSerif, serif"
             }
             Self::GeometricSans => {
-                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Bahnschrift, Avenir Next, Futura, Trebuchet MS, sans-serif"
+                "Pretendard, Malgun Gothic, Apple SD Gothic Neo, Noto Sans CJK KR, Bahnschrift, Avenir Next, Futura, Trebuchet MS, Noto Sans, Ubuntu, Liberation Sans, DejaVu Sans, FreeSans, sans-serif"
             }
             Self::MonoDisplay => {
-                "D2Coding, Malgun Gothic, Cascadia Code, JetBrains Mono, Fira Code, Consolas, monospace"
+                "D2Coding, Malgun Gothic, Cascadia Code, JetBrains Mono, Fira Code, Consolas, DejaVu Sans Mono, Liberation Mono, Ubuntu Mono, FreeMono, monospace"
             }
             Self::Custom(stack) => stack,
         }
