@@ -95,13 +95,13 @@ pub enum ServeConfigError {
         port: u16,
         detail: String,
     },
-    #[error("refusing to bind non-loopback address {addr} without an explicit --token <SECRET>")]
+    #[error("refusing to bind non-loopback address {addr} without an explicit auth token")]
     NonLoopbackRequiresToken { addr: SocketAddr },
     #[error(
-        "refusing to bind non-loopback address {addr} with --allow-keyless; non-loopback binds always require an explicit --token <SECRET>"
+        "refusing to bind non-loopback address {addr} with --allow-keyless; non-loopback binds always require an explicit auth token"
     )]
     NonLoopbackKeylessForbidden { addr: SocketAddr },
-    #[error("--allow-keyless cannot be combined with an explicit --token")]
+    #[error("--allow-keyless cannot be combined with an explicit auth token")]
     TokenAndKeylessConflict,
     #[error(
         "invalid allowed origin '{origin}': expected exact http(s)://host[:port] with no path, query, fragment, credentials, or wildcard"
@@ -302,6 +302,20 @@ mod tests {
             validate_bind_and_auth(&opts).unwrap_err(),
             ServeConfigError::TokenAndKeylessConflict
         );
+    }
+
+    #[test]
+    fn auth_errors_do_not_name_an_app_specific_token_flag() {
+        let addr: SocketAddr = "0.0.0.0:8788".parse().unwrap();
+        for err in [
+            ServeConfigError::NonLoopbackRequiresToken { addr },
+            ServeConfigError::NonLoopbackKeylessForbidden { addr },
+            ServeConfigError::TokenAndKeylessConflict,
+        ] {
+            let message = err.to_string();
+            assert!(!message.contains("--token"), "{message}");
+            assert!(message.contains("explicit auth token"), "{message}");
+        }
     }
 
     #[test]

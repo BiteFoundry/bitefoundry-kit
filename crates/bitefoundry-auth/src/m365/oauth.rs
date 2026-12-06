@@ -193,7 +193,8 @@ impl M365AuthManager {
             .append_pair("code_challenge_method", pkce.method());
 
         let no_browser_env = self.spec.no_browser_env();
-        let _ = open_browser_if_allowed(auth_url.as_str(), Some(&no_browser_env));
+        let opened = open_browser_if_allowed(auth_url.as_str(), Some(&no_browser_env));
+        eprintln!("{}", format_pkce_browser_notice(auth_url.as_str(), opened));
 
         let callback = await_loopback_callback(
             listener,
@@ -508,5 +509,38 @@ impl M365AuthManager {
                 .as_ref()
                 .and_then(|c| c.account_hint().map(str::to_string)),
         }
+    }
+}
+
+/// Sign-in notice for the PKCE loopback flow: always shows `auth_url` (the browser may be
+/// suppressed or fail to open) with the cancel and `--device-code` alternatives.
+fn format_pkce_browser_notice(auth_url: &str, opened: bool) -> String {
+    if opened {
+        format!(
+            "Opened browser for sign-in. If it did not open, visit:\n  {auth_url}\nPress Ctrl+C to cancel (over SSH/headless, run login with --device-code)."
+        )
+    } else {
+        format!(
+            "Could not open a browser automatically. Open this URL in a browser, or press Ctrl+C and run login with --device-code:\n  {auth_url}"
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_pkce_browser_notice;
+
+    #[test]
+    fn pkce_notice_shows_url_cancel_and_device_code_whether_or_not_browser_opened() {
+        let url =
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=x&state=y";
+        for opened in [true, false] {
+            let notice = format_pkce_browser_notice(url, opened);
+            assert!(notice.contains(&format!("\n  {url}")), "{notice}");
+            assert!(notice.contains("Ctrl+C"), "{notice}");
+            assert!(notice.contains("--device-code"), "{notice}");
+        }
+        assert!(format_pkce_browser_notice(url, true).starts_with("Opened browser"));
+        assert!(format_pkce_browser_notice(url, false).starts_with("Could not open a browser"));
     }
 }

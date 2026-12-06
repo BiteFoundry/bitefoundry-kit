@@ -10,8 +10,22 @@ mod event_reader;
 mod pacer;
 #[forbid(unsafe_code)]
 mod safe_backend;
+#[cfg(unix)]
+mod sigint;
 #[cfg(windows)]
 mod win_console;
+
+/// Outside Unix there is no SIGINT disposition to swap around a suspended TUI.
+#[cfg(not(unix))]
+mod sigint {
+    pub(super) struct SuspendSigintGuard;
+
+    impl SuspendSigintGuard {
+        pub(super) fn install() -> Self {
+            Self
+        }
+    }
+}
 
 pub(crate) use editor::split_command_line;
 pub use editor::{

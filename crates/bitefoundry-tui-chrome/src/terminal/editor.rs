@@ -114,6 +114,9 @@ pub(crate) fn split_command_line(cmd: &str) -> Vec<String> {
 /// Suspends the TUI ([`EventReader::pause`], [`TerminalGuard::restore`]), runs `edit_fn`,
 /// and always re-enters the alternate screen ([`TerminalGuard::reenter`], `terminal.clear()`,
 /// [`EventReader::resume`]) even if `edit_fn` returns an error.
+///
+/// On Unix, Ctrl+C while suspended stops a child spawned by `edit_fn` but not the app: a
+/// default SIGINT disposition is swapped for a no-op handler until the TUI is back.
 pub fn run_with_suspended_tui<B, T, F>(
     terminal: &mut Terminal<B>,
     guard: &mut TerminalGuard,
@@ -127,6 +130,7 @@ where
     if let Some(reader) = events {
         reader.pause();
     }
+    let _sigint = super::sigint::SuspendSigintGuard::install();
     if let Err(err) = guard.restore() {
         if let Some(reader) = events {
             reader.resume();
