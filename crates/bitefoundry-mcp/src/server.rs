@@ -47,8 +47,9 @@ pub struct McpServerConfig {
     pub read_only: bool,
     /// Determines whether write tools are also hidden from `tools/list` in read-only mode.
     pub read_only_policy: ReadOnlyPolicy,
-    /// Character budget for `content[0].text`. Longer JSON outputs shrink a top-level array
-    /// or string when possible and use the same JSON for `structuredContent` if provided.
+    /// Character budget for `content[0].text`. Longer JSON outputs shrink the largest top-level
+    /// array, or known body/message/query text, when possible and use the same JSON for
+    /// `structuredContent` if provided.
     /// A minimal JSON omission marker may exceed extremely small budgets.
     pub max_output_chars: usize,
     /// Maximum incoming JSON-RPC frame size in bytes (default: 8 MiB).
@@ -363,7 +364,12 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
             Some(reason) => format!("tool '{}' is blocked: {reason}", tool_def.name),
             None => McpError::read_only_blocked(&tool_def.name).to_string(),
         };
-        return format_tool_output(id, ToolCallOutput::error(message), config.max_output_chars);
+        return format_tool_output(
+            id,
+            ToolCallOutput::error(message),
+            config.max_output_chars,
+            tool_def.is_read_only(),
+        );
     }
 
     if tool_def.requires_confirm {
@@ -376,6 +382,7 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
                 id,
                 ToolCallOutput::error(McpError::confirmation_required(&tool_def.name).to_string()),
                 config.max_output_chars,
+                tool_def.is_read_only(),
             );
         }
     }
@@ -385,13 +392,14 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
         Err(McpError::Coded { code, message }) => ToolCallOutput::coded_error(&code, &message),
         Err(err) => ToolCallOutput::error(err.to_string()),
     };
-    format_tool_output(id, output, config.max_output_chars)
+    format_tool_output(id, output, config.max_output_chars, tool_def.is_read_only())
 }
 
 fn format_tool_output(
     id: Value,
     mut output: ToolCallOutput,
     max_output_chars: usize,
+    is_read_only: bool,
 ) -> crate::protocol::JsonRpcResponse {
     let original_chars = output.text.chars().count();
     if original_chars > max_output_chars {
@@ -399,14 +407,14 @@ fn format_tool_output(
         let had_structured = structured.is_some();
         let json = structured.or_else(|| serde_json::from_str(&output.text).ok());
         if let Some(mut value) = json {
-            if truncate_json_array(&mut value, max_output_chars).is_none() {
+            if truncate_json_array(&mut value, max_output_chars, is_read_only).is_none() {
                 let warnings = value
                     .get("warnings")
                     .filter(|w| w.as_array().is_some_and(|items| !items.is_empty()))
                     .cloned();
-                value = truncate_json_string(value, max_output_chars).unwrap_or_else(|| {
-                    omission_fallback(warnings, original_chars, max_output_chars)
-                });
+                value = truncate_json_string(value, max_output_chars, is_read_only).unwrap_or_else(
+                    || omission_fallback(warnings, original_chars, max_output_chars),
+                );
             }
             output.text = value.to_string();
             output.structured_content = had_structured.then_some(value);
@@ -426,41 +434,73 @@ fn format_tool_output(
     success_response(id, Value::Object(result))
 }
 
-fn truncate_json_array(value: &mut Value, max_chars: usize) -> Option<()> {
+fn truncate_json_array(value: &mut Value, max_chars: usize, is_read_only: bool) -> Option<()> {
     let object = value.as_object_mut()?;
-    let (key, mut array_chars) = object
+    let lists: Vec<_> = object
         .iter()
-        .filter(|(key, v)| {
-            *key != "truncated"
-                && *key != "warnings"
-                && v.as_array().is_some_and(|items| !items.is_empty())
-        })
+        .filter(|(key, v)| is_list(key, v))
         .map(|(key, v)| (key.clone(), v.to_string().chars().count()))
-        .max_by_key(|&(_, width)| width)?;
+        .collect();
+    let (key, mut array_chars) = lists.iter().max_by_key(|(_, width)| *width)?.clone();
+    let len = object[&key].as_array()?.len();
+    let count_key = list_count_key(object, lists.len(), len, is_read_only);
     let mut marker = json!({ "omitted_items": 0, "hint": TRUNCATION_HINT });
     let empty_array = Value::Array(Vec::new());
+    let zero = json!(0);
     // Measure the surrounding object without changing the payload on failure.
     let mut envelope: BTreeMap<_, _> = object.iter().map(|(k, v)| (k.as_str(), v)).collect();
     envelope.insert(&key, &empty_array);
     envelope.insert("truncated", &marker);
-    let fixed_chars = serde_json::to_string(&envelope).ok()?.chars().count() - 3;
+    if let Some(count_key) = count_key {
+        envelope.insert(count_key, &zero);
+    }
+    // Less "[]" and each "0", which the loop adds back at their real widths.
+    let fixed_chars = serde_json::to_string(&envelope).ok()?.chars().count()
+        - 3
+        - usize::from(count_key.is_some());
     drop(envelope);
 
     let items = object.get_mut(&key)?.as_array_mut()?;
-    let mut kept = items.len();
-    while fixed_chars
-        + array_chars
-        + (items.len() - kept).checked_ilog10().unwrap_or(0) as usize
-        + 1
+    let mut kept = len;
+    while fixed_chars + array_chars + digits(len - kept) + count_key.map_or(0, |_| digits(kept))
         > max_chars
     {
         kept = kept.checked_sub(1)?;
         array_chars -= items[kept].to_string().chars().count() + usize::from(kept > 0);
     }
-    marker["omitted_items"] = json!(items.len() - kept);
+    marker["omitted_items"] = json!(len - kept);
     items.truncate(kept);
+    if let Some(count_key) = count_key {
+        object.insert(count_key.into(), json!(kept));
+    }
     object.insert("truncated".into(), marker);
     Some(())
+}
+
+fn digits(n: usize) -> usize {
+    n.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
+/// A non-empty root array other than `warnings`: a list the output budget may shorten.
+fn is_list(key: &str, value: &Value) -> bool {
+    key != "truncated" && key != "warnings" && value.as_array().is_some_and(|v| !v.is_empty())
+}
+
+/// The root `returned` (else `count`) that echoes the length of the only list in a read-only
+/// response. Write results (created counts), multi-list responses, `total` and the
+/// `has_more`/`next_cursor` pair are never rewritten; `truncated` reports the omission.
+fn list_count_key(
+    object: &Map<String, Value>,
+    lists: usize,
+    len: usize,
+    is_read_only: bool,
+) -> Option<&'static str> {
+    if !is_read_only || lists != 1 {
+        return None;
+    }
+    ["returned", "count"]
+        .into_iter()
+        .find(|key| object.get(*key).and_then(Value::as_u64) == Some(len as u64))
 }
 
 fn omitted_chars_marker(count: usize) -> Value {
@@ -476,44 +516,150 @@ fn omission_fallback(warnings: Option<Value>, omitted_chars: usize, max_chars: u
         .unwrap_or_else(|| json!({ "truncated": marker }))
 }
 
-fn truncate_json_string(value: Value, max_chars: usize) -> Option<Value> {
-    let Value::Object(mut object) = value else {
-        return None;
-    };
-    let (key, total) = object
-        .iter()
-        .filter(|(key, _)| *key != "truncated")
-        .filter_map(|(key, v)| Some((key, v.as_str()?.chars().count())))
-        .max_by_key(|&(_, count)| count)?;
-    let key = key.clone();
-    let body = object.insert(key.clone(), Value::String(String::new()))?;
-    let body = body.as_str()?;
-    object.insert("truncated".into(), omitted_chars_marker(total));
-    if serde_json::to_string(&object).ok()?.chars().count() > max_chars {
-        for (_, items) in object.iter_mut().filter(|(k, _)| *k != "warnings") {
-            if let Some(items) = items.as_array_mut() {
-                items.clear();
-            }
+/// Root string fields holding body, message or query text: the only text the budget shortens.
+const BODY_KEYS: &[&str] = &[
+    "body",
+    "markdown",
+    "raw_markdown",
+    "raw_xhtml",
+    "body_markdown",
+    "body_plain",
+    "content",
+    "text",
+    "description",
+    "html",
+    "message",
+];
+/// Root objects whose [`BODY_KEYS`] strings are body text too (`issue.description`, ...).
+const BODY_CONTAINERS: &[&str] = &[
+    "issue", "page", "message", "document", "note", "item", "error",
+];
+
+/// A body text field: a root key, or a root container plus its inner key.
+type BodyPath = (String, Option<String>);
+
+/// Shortens body text so ids, titles, cursors and `warnings` survive: empties the longest
+/// bodies one by one (and once, the root lists) until the rest fits, then keeps the longest
+/// prefix of the last body that still fits. `None` when no body text can make it fit.
+fn truncate_json_string(mut value: Value, max_chars: usize, is_read_only: bool) -> Option<Value> {
+    let mut bodies = body_fields(value.as_object()?);
+    bodies.sort_by_key(|(_, text)| std::cmp::Reverse(text.chars().count()));
+    let (mut omitted_chars, mut omitted_items) = (0, 0);
+    let mut last = None;
+    for (i, (path, text)) in bodies.iter().enumerate() {
+        omitted_chars += text.chars().count();
+        *body_mut(&mut value, path) = Value::String(String::new());
+        last = Some((path, text));
+        if i == 0 && !fits(&mut value, omitted_chars, omitted_items, max_chars) {
+            omitted_items = clear_lists(&mut value, is_read_only);
         }
+        if fits(&mut value, omitted_chars, omitted_items, max_chars) {
+            break;
+        }
+    }
+    let (path, text) = last?;
+    if !fits(&mut value, omitted_chars, omitted_items, max_chars) {
+        return None;
     }
 
     // Search character boundaries against the serialized width, including escapes and metadata.
-    let ends: Vec<_> = body
-        .char_indices()
-        .map(|(i, _)| i)
-        .chain([body.len()])
-        .take(max_chars.saturating_add(1))
-        .enumerate()
+    let total = text.chars().count();
+    let earlier = omitted_chars - total;
+    let keep = |value: &mut Value, end: usize, kept: usize| {
+        *body_mut(value, path) = json!(&text[..end]);
+        fits(value, earlier + total - kept, omitted_items, max_chars)
+    };
+    if !keep(&mut value, text.len(), total) {
+        let ends: Vec<_> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .take(max_chars.saturating_add(1))
+            .enumerate()
+            .collect();
+        let fitting = ends.partition_point(|&(kept, end)| keep(&mut value, end, kept));
+        let (kept, end) = ends[fitting.checked_sub(1)?];
+        keep(&mut value, end, kept);
+    }
+    Some(value)
+}
+
+fn body_fields(object: &Map<String, Value>) -> Vec<(BodyPath, String)> {
+    let mut bodies = Vec::new();
+    for (key, value) in object {
+        match value {
+            Value::String(text) if key == "query" || BODY_KEYS.contains(&key.as_str()) => {
+                bodies.push(((key.clone(), None), text.clone()));
+            }
+            Value::Object(inner) if BODY_CONTAINERS.contains(&key.as_str()) => {
+                for (inner_key, inner_value) in inner {
+                    if let (true, Some(text)) = (
+                        BODY_KEYS.contains(&inner_key.as_str()),
+                        inner_value.as_str(),
+                    ) {
+                        bodies.push(((key.clone(), Some(inner_key.clone())), text.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    bodies.retain(|(_, text)| !text.is_empty());
+    bodies
+}
+
+fn body_mut<'a>(value: &'a mut Value, (key, inner): &BodyPath) -> &'a mut Value {
+    match inner {
+        Some(inner) => &mut value[key][inner],
+        None => &mut value[key],
+    }
+}
+
+/// Empties every root list (keeping `warnings`) and returns how many items were dropped.
+fn clear_lists(value: &mut Value, is_read_only: bool) -> usize {
+    let Some(object) = value.as_object_mut() else {
+        return 0;
+    };
+    let lists: Vec<_> = object
+        .iter()
+        .filter(|(key, v)| is_list(key, v))
+        .map(|(key, _)| key.clone())
         .collect();
-    let fits = ends.partition_point(|&(kept, end)| {
-        object[&key] = json!(&body[..end]);
-        object["truncated"]["omitted_chars"] = json!(total - kept);
-        serde_json::to_string(&object).is_ok_and(|text| text.chars().count() <= max_chars)
-    });
-    let (kept, end) = ends[fits.checked_sub(1)?];
-    object[&key] = json!(&body[..end]);
-    object["truncated"]["omitted_chars"] = json!(total - kept);
-    Some(Value::Object(object))
+    let omitted = lists
+        .iter()
+        .filter_map(|key| {
+            object
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+        })
+        .map(|items| items.len())
+        .sum();
+    if let Some(count_key) = list_count_key(object, lists.len(), omitted, is_read_only) {
+        object.insert(count_key.into(), json!(0));
+    }
+    omitted
+}
+
+/// Sets the `truncated` marker (positive counts only; none when nothing was omitted) and
+/// reports whether the serialized `value` fits `max_chars`.
+fn fits(value: &mut Value, omitted_chars: usize, omitted_items: usize, max_chars: usize) -> bool {
+    let mut marker: Map<String, Value> = [
+        ("omitted_chars", omitted_chars),
+        ("omitted_items", omitted_items),
+    ]
+    .into_iter()
+    .filter(|&(_, count)| count > 0)
+    .map(|(key, count)| (key.to_owned(), json!(count)))
+    .collect();
+    if let Some(object) = value.as_object_mut() {
+        if marker.is_empty() {
+            object.remove("truncated");
+        } else {
+            marker.insert("hint".into(), json!(TRUNCATION_HINT));
+            object.insert("truncated".into(), Value::Object(marker));
+        }
+    }
+    value.to_string().chars().count() <= max_chars
 }
 
 /// Runs the stdio MCP server over arbitrary async buffered reader and writer streams.
@@ -567,8 +713,12 @@ mod tests {
     use super::*;
 
     fn truncate(payload: &Value, max_chars: usize) -> Value {
+        truncate_for(payload, max_chars, true)
+    }
+
+    fn truncate_for(payload: &Value, max_chars: usize, is_read_only: bool) -> Value {
         let output = ToolCallOutput::json_structured(payload).unwrap();
-        let result = format_tool_output(Value::Null, output, max_chars)
+        let result = format_tool_output(Value::Null, output, max_chars, is_read_only)
             .result
             .unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
@@ -628,5 +778,115 @@ mod tests {
                 json!({ "truncated": marker(payload) })
             );
         }
+    }
+
+    fn kept_items(value: &Value, key: &str, max_chars: usize) -> usize {
+        assert!(value.to_string().chars().count() <= max_chars);
+        let kept = value[key].as_array().unwrap().len();
+        assert!(kept > 0, "{value}");
+        kept
+    }
+
+    #[test]
+    fn write_results_keep_their_count_when_the_list_is_cut() {
+        let payload = json!({ "count": 50, "issues": vec!["ENG-1 created"; 50] });
+        let value = truncate_for(&payload, 400, false);
+        let kept = kept_items(&value, "issues", 400);
+        assert_eq!(value["count"], 50);
+        assert_eq!(value["truncated"]["omitted_items"], 50 - kept);
+    }
+
+    #[test]
+    fn read_only_single_list_reports_returned_rows_and_keeps_paging() {
+        let rows = vec!["row"; 50];
+        let paged = json!({
+            "items": rows, "returned": 50, "total": 120, "has_more": true, "next_cursor": "c-50",
+        });
+        let value = truncate(&paged, 300);
+        let kept = kept_items(&value, "items", 300);
+        assert_eq!(value["returned"], kept);
+        assert_eq!(value["truncated"]["omitted_items"], 50 - kept);
+        assert_eq!(
+            (&value["total"], &value["has_more"], &value["next_cursor"]),
+            (&json!(120), &json!(true), &json!("c-50"))
+        );
+
+        let counted = truncate(&json!({ "tasks": rows, "count": 50 }), 200);
+        assert_eq!(counted["count"], kept_items(&counted, "tasks", 200));
+    }
+
+    #[test]
+    fn multi_list_read_keeps_its_count() {
+        let payload =
+            json!({ "count": 30, "issues": vec!["issue"; 30], "attachments": vec!["file"; 30] });
+        let value = truncate(&payload, 400);
+        assert!(value.to_string().chars().count() <= 400);
+        assert_eq!(value["count"], 30);
+        assert!(value["truncated"]["omitted_items"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn nested_issue_description_is_cut_while_identifier_and_title_survive() {
+        let description = "d".repeat(50_000);
+        let payload = json!({
+            "ok": true,
+            "issue": { "identifier": "ENG-100", "title": "Crash", "description": description },
+        });
+        let value = truncate(&payload, 2_000);
+        assert!(value.to_string().chars().count() <= 2_000);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["issue"]["identifier"], "ENG-100");
+        assert_eq!(value["issue"]["title"], "Crash");
+        let kept = value["issue"]["description"].as_str().unwrap().len();
+        assert!(
+            kept > 1_000
+                && description.starts_with(value["issue"]["description"].as_str().unwrap())
+        );
+        assert_eq!(value["truncated"]["omitted_chars"], 50_000 - kept);
+        assert!(value["truncated"].get("omitted_items").is_none());
+    }
+
+    #[test]
+    fn multiple_bodies_shrink_longest_first_and_keep_id_and_e_tag() {
+        let payload = json!({
+            "id": "page-1",
+            "e_tag": "W/\"etag-7\"",
+            "raw_xhtml": "x".repeat(6_000),
+            "body_markdown": "m".repeat(3_000),
+            "body_plain": "p".repeat(2_000),
+        });
+        let value = truncate(&payload, 4_000);
+        assert!(value.to_string().chars().count() <= 4_000);
+        assert_eq!(value["id"], "page-1");
+        assert_eq!(value["e_tag"], "W/\"etag-7\"");
+        assert_eq!(value["raw_xhtml"], "");
+        assert_eq!(value["body_plain"], payload["body_plain"]);
+        let kept = value["body_markdown"].as_str().unwrap().len();
+        assert!(kept > 1_000);
+        assert_eq!(value["truncated"]["omitted_chars"], 6_000 + 3_000 - kept);
+        // One more markdown character no longer fits.
+        let mut longer = value.clone();
+        longer["body_markdown"] = json!("m".repeat(kept + 1));
+        longer["truncated"]["omitted_chars"] = json!(6_000 + 3_000 - kept - 1);
+        assert!(longer.to_string().chars().count() > 4_000);
+    }
+
+    #[test]
+    fn clearing_lists_reports_items_without_a_zero_char_count() {
+        let payload = json!({ "body": "short note", "a": vec![1; 300], "b": vec![2; 300] });
+        let value = truncate(&payload, 200);
+        assert!(value.to_string().chars().count() <= 200);
+        assert_eq!(value["body"], "short note");
+        assert_eq!((&value["a"], &value["b"]), (&json!([]), &json!([])));
+        assert_eq!(
+            value["truncated"],
+            json!({ "omitted_items": 600, "hint": TRUNCATION_HINT })
+        );
+
+        let single = json!({ "body": "b".repeat(500), "items": vec![1; 300], "count": 300 });
+        let value = truncate(&single, 300);
+        assert_eq!((&value["items"], &value["count"]), (&json!([]), &json!(0)));
+        assert_eq!(value["truncated"]["omitted_items"], 300);
+        assert!(value["truncated"]["omitted_chars"].as_u64().unwrap() > 0);
     }
 }
