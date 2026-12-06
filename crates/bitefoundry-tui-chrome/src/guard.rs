@@ -18,6 +18,10 @@ pub fn clear_box_area(buf: &mut Buffer, rect: Rect) {
 /// Expands each clipped rect 1 column left (when `clipped.x > buf.area.x`) for CJK wide-glyph
 /// edge safety, replacing full `terminal.clear()` + double redraw flicker when dismissing pixel
 /// graphics or floating overlays.
+///
+/// Callers erasing terminal pixel graphics (Sixel, Kitty, iTerm2) must use
+/// `bitefoundry_media::pixel_layer::mark_always_update_rects` instead: it covers the `+2/+2`
+/// Sixel erase extent and preserves `CellDiffOption::Skip` cells.
 pub fn mark_always_update_rects(buf: &mut Buffer, rects: &[Rect]) {
     let area = buf.area;
     for rect in rects {

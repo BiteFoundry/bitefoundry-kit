@@ -389,6 +389,21 @@ pub fn prewarm_fonts() {
     }
 }
 
+/// Loads the shared system font database on the calling thread, for one-shot renders that cannot
+/// wait for [`prewarm_fonts`]. Returns `true` once fonts are ready; `false` without the
+/// `svg-graphics` feature.
+pub fn warm_fonts_blocking() -> bool {
+    #[cfg(feature = "svg-graphics")]
+    {
+        let _ = shared_fontdb();
+        true
+    }
+    #[cfg(not(feature = "svg-graphics"))]
+    {
+        false
+    }
+}
+
 /// Returns `true` once the shared system font database has finished loading.
 pub fn fonts_ready() -> bool {
     #[cfg(feature = "svg-graphics")]
@@ -534,12 +549,20 @@ pub(crate) fn rasterize_svg_png(
     )
 }
 
-#[cfg(all(test, feature = "svg-graphics"))]
+#[cfg(test)]
 mod tests {
-    use super::svg_needs_fonts;
+    #[test]
+    fn warm_fonts_blocking_loads_fonts_only_with_svg_graphics() {
+        let warmed = super::warm_fonts_blocking();
+        assert_eq!(warmed, cfg!(feature = "svg-graphics"));
+        assert_eq!(super::fonts_ready(), warmed);
+    }
 
+    #[cfg(feature = "svg-graphics")]
     #[test]
     fn svg_needs_fonts_only_for_text_gzip_nested_svg_or_non_utf8() {
+        use super::svg_needs_fonts;
+
         assert!(!svg_needs_fonts(
             br#"<svg width="10" height="10"><rect width="10" height="10"/><circle r="2"/></svg>"#
         ));

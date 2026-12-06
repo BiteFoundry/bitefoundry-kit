@@ -4,7 +4,8 @@
 //! # Integration Contract for BiteFoundry Apps (v0.8.0)
 //! - **Scope**: Fixed, non-scrolling masthead slots only (document/email/page titles). Do not use
 //!   for in-flow scrollable headings or body copy.
-//! - **Opt-in default**: Gate behind an opt-in config flag (`typography = "off"` by default).
+//! - **Opt-in default**: Gate behind a [`TypographyPreference`] config value (`typography = "off"`
+//!   by default).
 //! - **Single pixel pipeline**: Share one [`crate::PixelLayerTracker`] and one `desired` slice with
 //!   all other inline/preview pixel placements so Kitty `d=A` cleanup never clobbers sibling slots.
 //! - **Dedicated cache**: Keep a small separate [`DecodedImageCache::with_limits`] (e.g. `1 MiB, 32`)
@@ -131,6 +132,54 @@ impl<'a> FontRole<'a> {
             Self::GeometricSans => "Geometric Sans",
             Self::MonoDisplay => "Mono Display",
             Self::Custom(stack) => stack,
+        }
+    }
+}
+
+/// Opt-in desktop-font masthead preference (`off` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum TypographyPreference {
+    /// Native cell text only.
+    #[default]
+    Off,
+    /// [`FontRole::DisplaySans`] mastheads.
+    Sans,
+    /// [`FontRole::EditorialSerif`] mastheads.
+    Serif,
+}
+
+impl TypographyPreference {
+    /// Every preference in [`Self::cycle`] order.
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Sans, Self::Serif];
+
+    /// Font role to render mastheads with, or `None` for native cell text.
+    pub const fn font_role(self) -> Option<FontRole<'static>> {
+        match self {
+            Self::Off => None,
+            Self::Sans => Some(FontRole::DisplaySans),
+            Self::Serif => Some(FontRole::EditorialSerif),
+        }
+    }
+
+    /// `true` when mastheads render with a desktop font.
+    pub const fn is_enabled(self) -> bool {
+        self.font_role().is_some()
+    }
+
+    /// Next preference in [`Self::ALL`], wrapping to the first.
+    pub fn cycle(self) -> Self {
+        let index = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    /// Short label for settings and status bars.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
         }
     }
 }
@@ -766,6 +815,49 @@ mod tests {
         // Direct build_typo_svg on 6px height also never panics
         let tiny_svg = build_typo_svg(&with_bg, 200, 6, with_bg.bg);
         assert!(tiny_svg.contains("<svg"));
+    }
+
+    #[test]
+    fn typography_preference_defaults_off_and_cycles_through_all() {
+        use TypographyPreference::{Off, Sans, Serif};
+        assert_eq!(TypographyPreference::default(), Off);
+        let mut pref = Off;
+        let mut seen = Vec::new();
+        for _ in TypographyPreference::ALL {
+            seen.push(pref);
+            pref = pref.cycle();
+        }
+        assert_eq!(seen, TypographyPreference::ALL);
+        assert_eq!(pref, Off);
+
+        assert_eq!(Off.font_role(), None);
+        assert_eq!(Sans.font_role(), Some(FontRole::DisplaySans));
+        assert_eq!(Serif.font_role(), Some(FontRole::EditorialSerif));
+        let flags: Vec<_> = TypographyPreference::ALL
+            .iter()
+            .map(|p| (p.is_enabled(), p.label()))
+            .collect();
+        assert_eq!(flags, [(false, "Off"), (true, "Sans"), (true, "Serif")]);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn typography_preference_round_trips_lowercase_names() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Config {
+            typography: TypographyPreference,
+        }
+        for (pref, name) in [
+            (TypographyPreference::Off, "off"),
+            (TypographyPreference::Sans, "sans"),
+            (TypographyPreference::Serif, "serif"),
+        ] {
+            let text = format!("typography = \"{name}\"\n");
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config, Config { typography: pref });
+            assert_eq!(toml::to_string(&config).unwrap(), text);
+        }
+        assert!(toml::from_str::<Config>("typography = \"on\"").is_err());
     }
 
     #[test]

@@ -254,6 +254,30 @@ pub async fn dispatch_request<H: McpHandler + ?Sized>(
     handler: &H,
     supported_versions: &[&str],
 ) -> JsonRpcResponse {
+    dispatch_request_with_read_only_message(
+        id,
+        method,
+        params,
+        config,
+        handler,
+        supported_versions,
+        None,
+    )
+    .await
+}
+
+/// [`dispatch_request`] with a transport-specific reason for write tools blocked by
+/// `config.read_only`: `Some(reason)` answers `tool '<name>' is blocked: <reason>`, `None`
+/// keeps the stdio `--read-only` message.
+pub async fn dispatch_request_with_read_only_message<H: McpHandler + ?Sized>(
+    id: Value,
+    method: &str,
+    params: Value,
+    config: &McpServerConfig,
+    handler: &H,
+    supported_versions: &[&str],
+    read_only_message: Option<&str>,
+) -> JsonRpcResponse {
     match method {
         "initialize" => {
             let requested = params.get("protocolVersion").and_then(Value::as_str);
@@ -289,7 +313,7 @@ pub async fn dispatch_request<H: McpHandler + ?Sized>(
             let tools = tool_catalog(handler.tools(), hide_writes);
             success_response(id, json!({ "tools": tools }))
         }
-        "tools/call" => handle_tool_call(id, params, config, handler).await,
+        "tools/call" => handle_tool_call(id, params, config, handler, read_only_message).await,
         other => error_response(id, METHOD_NOT_FOUND, format!("Method not found: {other}")),
     }
 }
@@ -299,6 +323,7 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
     params: Value,
     config: &McpServerConfig,
     handler: &H,
+    read_only_message: Option<&str>,
 ) -> crate::protocol::JsonRpcResponse {
     let mut params = match params {
         Value::Object(map) => map,
@@ -334,11 +359,11 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
     };
 
     if config.read_only && !tool_def.is_read_only() {
-        return format_tool_output(
-            id,
-            ToolCallOutput::error(McpError::read_only_blocked(&tool_def.name).to_string()),
-            config.max_output_chars,
-        );
+        let message = match read_only_message {
+            Some(reason) => format!("tool '{}' is blocked: {reason}", tool_def.name),
+            None => McpError::read_only_blocked(&tool_def.name).to_string(),
+        };
+        return format_tool_output(id, ToolCallOutput::error(message), config.max_output_chars);
     }
 
     if tool_def.requires_confirm {

@@ -63,8 +63,9 @@ pub use protocol::{
     STREAMABLE_HTTP_PROTOCOL_VERSIONS, SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use server::{
-    dispatch_request, handle_json_line, run_io, run_stdio, truncate_output_chars, BoxFuture,
-    LazyMcpHandler, McpHandler, McpServerConfig, ReadOnlyPolicy, DEFAULT_MAX_OUTPUT_CHARS,
+    dispatch_request, dispatch_request_with_read_only_message, handle_json_line, run_io, run_stdio,
+    truncate_output_chars, BoxFuture, LazyMcpHandler, McpHandler, McpServerConfig, ReadOnlyPolicy,
+    DEFAULT_MAX_OUTPUT_CHARS,
 };
 pub use tool::{
     tool_catalog, validate_schema_additional_properties, McpToolDef, ToolAnnotations,
