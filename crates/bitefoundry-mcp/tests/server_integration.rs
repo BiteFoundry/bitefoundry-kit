@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bitefoundry_mcp::{
-    dispatch_request, handle_json_line, run_io, tool_catalog, truncate_output_chars,
-    validate_schema_additional_properties, Args, BoxFuture, LazyMcpHandler, McpError, McpHandler,
-    McpServerConfig, McpToolDef, ReadOnlyPolicy, ToolAnnotations, ToolCallOutput, INVALID_PARAMS,
-    INVALID_REQUEST, LATEST_PROTOCOL_VERSION, MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR,
-    STREAMABLE_HTTP_PROTOCOL_VERSIONS,
+    dispatch_request, dispatch_request_with_read_only_message, handle_json_line, run_io,
+    tool_catalog, truncate_output_chars, validate_schema_additional_properties, Args, BoxFuture,
+    LazyMcpHandler, McpError, McpHandler, McpServerConfig, McpToolDef, ReadOnlyPolicy,
+    ToolAnnotations, ToolCallOutput, INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION,
+    MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR, STREAMABLE_HTTP_PROTOCOL_VERSIONS,
 };
 use serde_json::{json, Value};
 use tokio::io::BufReader;
@@ -853,4 +853,44 @@ fn catalog_and_strict_schema_validation_for_docs_sync() {
     let ro = tool_catalog(&defs, true);
     assert_eq!(full.len(), 4);
     assert_eq!(ro.len(), 2);
+}
+
+#[tokio::test]
+async fn read_only_message_overrides_only_the_blocked_write_reason() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler = DemoHandler::new(Arc::clone(&calls));
+    let config = McpServerConfig::new("demo-mcp", "0.1.0").with_read_only(true);
+    let params = json!({ "name": "create_item", "arguments": { "title": "t", "body": "b" } });
+    let versions = STREAMABLE_HTTP_PROTOCOL_VERSIONS;
+    let text = |response| {
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["result"]["isError"], true);
+        value["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let custom = dispatch_request_with_read_only_message(
+        json!(1),
+        "tools/call",
+        params.clone(),
+        &config,
+        &handler,
+        versions,
+        Some("writes are disabled here"),
+    )
+    .await;
+    assert_eq!(
+        text(custom),
+        "tool 'create_item' is blocked: writes are disabled here"
+    );
+
+    let default =
+        dispatch_request(json!(2), "tools/call", params, &config, &handler, versions).await;
+    assert_eq!(
+        text(default),
+        McpError::read_only_blocked("create_item").to_string()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

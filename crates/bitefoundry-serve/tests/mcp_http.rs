@@ -374,6 +374,28 @@ async fn default_config_is_read_only_and_writes_are_opt_in() {
     assert_eq!(body["result"]["content"][0]["text"], r#"{"id":"x"}"#);
 }
 
+#[tokio::test]
+async fn blocked_http_write_names_mcp_allow_write_not_stdio_flag() {
+    let delete = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": { "name": "delete_item", "arguments": { "id": "x" } } });
+    for config in [
+        default_http_mcp_config("t", "1"),
+        McpServerConfig::new("t", "1").with_read_only(true),
+    ] {
+        let (status, _, body) = rpc(&app_with(config), None, delete.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["result"]["isError"], true);
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("tool 'delete_item' is blocked: "),
+            "{text}"
+        );
+        assert!(text.contains("read-only"), "{text}");
+        assert!(text.contains("--mcp-allow-write"), "{text}");
+        assert!(!text.contains("--read-only"), "{text}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_first_calls_initialize_lazy_handler_once() {
     let inits = Arc::new(AtomicUsize::new(0));

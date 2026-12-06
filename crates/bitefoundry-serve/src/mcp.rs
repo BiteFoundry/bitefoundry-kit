@@ -17,8 +17,9 @@ use axum::{
     Json, Router,
 };
 use bitefoundry_mcp::{
-    dispatch_request, error_response, negotiate_protocol_version_from, JsonRpcResponse, McpHandler,
-    McpServerConfig, INVALID_REQUEST, PARSE_ERROR, STREAMABLE_HTTP_PROTOCOL_VERSIONS,
+    dispatch_request_with_read_only_message, error_response, negotiate_protocol_version_from,
+    JsonRpcResponse, McpHandler, McpServerConfig, INVALID_REQUEST, PARSE_ERROR,
+    STREAMABLE_HTTP_PROTOCOL_VERSIONS,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -30,6 +31,11 @@ const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 /// Version assumed when `MCP-Protocol-Version` is omitted (MCP 2025-06-18 backwards
 /// compatibility rule); also the only version that allows JSON-RPC batches.
 const FALLBACK_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Reason given for a write tool blocked on `POST /mcp`; the stdio `--read-only` flag does not
+/// apply over HTTP.
+const HTTP_READ_ONLY_MESSAGE: &str =
+    "HTTP /mcp is read-only. On servers that offer writes, use --mcp-allow-write with a writable server and account.";
 
 /// `(id, method, params)` of a JSON-RPC request with a string or integer `id`.
 type RpcRequest = (Value, String, Value);
@@ -157,7 +163,17 @@ async fn dispatch<H: McpHandler>(
 ) -> JsonRpcResponse {
     let handler = state.handler.as_ref();
     let versions = STREAMABLE_HTTP_PROTOCOL_VERSIONS;
-    dispatch_request(id, &method, params, &state.config, handler, versions).await
+    let read_only = Some(HTTP_READ_ONLY_MESSAGE);
+    dispatch_request_with_read_only_message(
+        id,
+        &method,
+        params,
+        &state.config,
+        handler,
+        versions,
+        read_only,
+    )
+    .await
 }
 
 /// Sorts one JSON-RPC message: `Ok(Some)` is a request to dispatch, `Ok(None)` a
