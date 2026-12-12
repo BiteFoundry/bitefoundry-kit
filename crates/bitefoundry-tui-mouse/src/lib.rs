@@ -9,10 +9,11 @@
 //!   [`extract_selection_text`], [`render_selection_highlight`], [`encode_osc52`],
 //!   [`encode_osc52_auto`], [`encode_osc52_with_tmux`]).
 //! - [`divider`]: Pane divider drag resizing and generous grab rects ([`PaneDividerDrag`],
-//!   [`divider_hit_rect`]).
+//!   [`divider_hit_rect`], [`horizontal_divider_hit_rect`]).
 //! - [`scrollbar`]: Scrollbar thumb geometry, track click classification, thumb dragging, and
 //!   minimal buffer rendering ([`ScrollbarGeom`], [`ScrollbarAction`], [`ScrollbarDrag`],
-//!   [`ScrollbarStyle`], [`render_scrollbar`]).
+//!   [`ScrollbarStyle`], [`render_scrollbar`]), plus the transposed horizontal variant
+//!   ([`HorizontalScrollbarGeom`], [`render_horizontal_scrollbar`]).
 //! - [`hitmap`]: Generic per-frame screen rectangle hit map with z-order precedence ([`HitMap`]).
 //! - [`hover`]: Frame-coalesced pointer hover tracking and VT mouse capture sequences
 //!   ([`HoverState`], [`VT_ENABLE_MOUSE_SGR`], [`VT_ENABLE_MOUSE_ANY`], [`VT_DISABLE_MOUSE`]).
@@ -116,7 +117,7 @@ pub use click::{
     ClickKind, ClickTracker, DEFAULT_CLICK_WINDOW, DEFAULT_MAX_COL_DELTA, DEFAULT_MAX_ROW_DELTA,
 };
 pub use cursor::{visual_col_to_byte_offset, visual_row_count, wrapped_click_to_byte_offset};
-pub use divider::{divider_hit_rect, PaneDividerDrag};
+pub use divider::{divider_hit_rect, horizontal_divider_hit_rect, PaneDividerDrag};
 pub use drag_drop::{
     auto_scroll_delta, classify_vertical_drop, render_drag_drop_overlay, render_drag_ghost,
     render_drop_indicator, DragDropOutcome, DragDropState, DragStep, DropFeedback, DropPosition,
@@ -129,7 +130,8 @@ pub use hover::{
 };
 pub use links::LinkHitMap;
 pub use scrollbar::{
-    render_scrollbar, ScrollbarAction, ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
+    render_horizontal_scrollbar, render_scrollbar, HorizontalScrollbarGeom, ScrollbarAction,
+    ScrollbarDrag, ScrollbarGeom, ScrollbarStyle,
 };
 pub use selection::{
     encode_osc52, encode_osc52_auto, encode_osc52_tmux, encode_osc52_with_tmux,
