@@ -14,12 +14,13 @@
 //!   (`is_safe_terminal_area`).
 //! - [`ime`]: Korean 2-beolsik Hangul jamo command-key normalization (`normalize_ime_char`,
 //!   `normalize_ime_key` including shifted jamo uppercase promotion), `KeyEventKind::Release`
-//!   filtering (`is_actionable_key`), and Windows European AltGr-safe character extraction
-//!   (`printable_text_char`).
+//!   filtering (`is_actionable_key`), Windows European AltGr-safe character extraction
+//!   (`printable_text_char`), and in-app 2-beolsik Hangul composition for single-line inputs
+//!   (`HangulComposer`, `ComposeResult`, `edit_line`).
 //! - [`frame`]: Single outer rounded hairline frame with border-embedded tabs & clickable
 //!   hints (`FrameStyles`, `FrameTab`, `FrameHint`, `FrameHeader`, `draw_rounded_frame`),
-//!   hairline section headers (`render_section_header`), vertical pane dividers
-//!   (`paint_vertical_divider`), and responsive right-aligned keycap hint bars
+//!   hairline section headers (`render_section_header`), pane dividers
+//!   (`paint_vertical_divider`, `paint_horizontal_divider`), and responsive right-aligned keycap hint bars
 //!   (`render_responsive_keycap_hints`).
 //! - [`confirm`]: Intentional-friction confirmation modal (`ConfirmFriction`,
 //!   `ConfirmOutcome`, `ConfirmSpec`, `ConfirmModalLayout`, `render_confirm_modal`,
@@ -175,15 +176,19 @@ pub use confirm::{
 pub use frame::{
     apply_backdrop_scrim, draw_borderless_top_bar, draw_elevated_card, draw_pane_header,
     draw_rounded_frame, draw_surface_chip, draw_surface_frame, draw_surface_pill, fill_surface,
-    paint_accent_row, paint_vertical_divider, pill_display_width, render_responsive_keycap_hints,
-    render_responsive_keycap_hints_clickable, render_responsive_keycap_hints_with_ascii,
-    render_section_header, FrameHeader, FrameHint, FrameStyles, FrameTab, ASCII_BORDER_SET,
+    paint_accent_row, paint_horizontal_divider, paint_vertical_divider, pill_display_width,
+    render_responsive_keycap_hints, render_responsive_keycap_hints_clickable,
+    render_responsive_keycap_hints_with_ascii, render_section_header, FrameHeader, FrameHint,
+    FrameStyles, FrameTab, ASCII_BORDER_SET,
 };
 pub use guard::{
     centered_modal_rect, clear_box_area, is_safe_terminal_area, mark_always_update_rects,
 };
 pub use icons::{IconSet, ASCII_ICONS, UNICODE_ICONS};
-pub use ime::{is_actionable_key, normalize_ime_char, normalize_ime_key, printable_text_char};
+pub use ime::{
+    edit_line, is_actionable_key, normalize_ime_char, normalize_ime_key, printable_text_char,
+    ComposeResult, HangulComposer,
+};
 pub use modals::{
     anchored_popup_rect, expand_path_against, expand_path_with_home, fuzzy_matches,
     parse_zoxide_output, render_context_menu, render_file_picker_modal, render_list_modal,
