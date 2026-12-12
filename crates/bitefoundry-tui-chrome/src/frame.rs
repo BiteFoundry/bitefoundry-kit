@@ -50,7 +50,7 @@ pub(crate) fn draw_frame_border(buf: &mut Buffer, area: Rect, style: Style, asci
 
 /// Semantic style bundle for [`draw_surface_frame`], [`draw_borderless_top_bar`],
 /// [`draw_rounded_frame`], [`draw_pane_header`], [`draw_elevated_card`],
-/// [`render_section_header`], and [`paint_vertical_divider`].
+/// [`render_section_header`], [`paint_vertical_divider`], and [`paint_horizontal_divider`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStyles {
     /// Use ASCII for chrome glyphs and truncation markers.
@@ -937,6 +937,27 @@ pub fn paint_vertical_divider(
     }
 }
 
+/// Paints a single-row horizontal hairline pane divider (`─`), highlighted with
+/// `styles.accent` while being dragged.
+pub fn paint_horizontal_divider(
+    buf: &mut Buffer,
+    x_start: u16,
+    y: u16,
+    width: u16,
+    dragging: bool,
+    styles: &FrameStyles,
+) {
+    if y < buf.area.y || y >= buf.area.bottom() {
+        return;
+    }
+    let style = if dragging { styles.accent } else { styles.rule };
+    let symbol = if styles.ascii { "-" } else { "─" };
+    let x_end = x_start.saturating_add(width).min(buf.area.right());
+    for x in x_start.max(buf.area.x)..x_end {
+        buf[(x, y)].set_symbol(symbol).set_style(style);
+    }
+}
+
 fn measure_hint_set(items: &[(&str, &str)]) -> u16 {
     let mut total = 0usize;
     for (idx, (k, lbl)) in items.iter().enumerate() {
@@ -1328,6 +1349,32 @@ mod tests {
         };
         // '['(1) + 'q'(1) + ' '(1) + "종료"(4) + ']'(1) = 8
         assert_eq!(cjk.display_width(), 8);
+    }
+
+    #[test]
+    fn horizontal_divider_paints_clipped_row_and_drag_accent() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 4));
+        let mut styles = FrameStyles::from_semantic(&SemanticStyles::new(editorial_light()));
+
+        paint_horizontal_divider(&mut buf, 2, 1, 5, false, &styles);
+        assert_eq!(row_text(&buf, 1).trim_end(), "  ─────");
+        assert_eq!(Some(buf[(2, 1)].fg), styles.rule.fg);
+
+        // Dragging uses the accent style; a width past the buffer edge is clipped.
+        paint_horizontal_divider(&mut buf, 8, 2, 40, true, &styles);
+        assert_eq!(row_text(&buf, 2), "        ────");
+        assert_eq!(Some(buf[(11, 2)].fg), styles.accent.fg);
+
+        styles.ascii = true;
+        paint_horizontal_divider(&mut buf, 0, 3, 3, false, &styles);
+        assert_eq!(row_text(&buf, 3).trim_end(), "---");
+
+        // Out-of-bounds row or column is a safe no-op.
+        let before = buf.clone();
+        paint_horizontal_divider(&mut buf, 0, 99, 5, false, &styles);
+        paint_horizontal_divider(&mut buf, 99, 0, 5, false, &styles);
+        paint_horizontal_divider(&mut buf, 0, 0, 0, false, &styles);
+        assert_eq!(buf, before);
     }
 
     #[test]
