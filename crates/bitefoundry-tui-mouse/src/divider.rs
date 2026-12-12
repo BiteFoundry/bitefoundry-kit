@@ -119,6 +119,23 @@ pub const fn divider_hit_rect(x: u16, y: u16, height: u16, pad: u16) -> Rect {
     Rect::new(left, y, width, height)
 }
 
+/// Builds a generous grab target [`Rect`] centered on a 1-cell horizontal divider at row `y`.
+///
+/// With `pad = 1` this returns a 3-cell tall hit area (`y - 1 ..= y + 1`), saturating cleanly
+/// at row `0` and `u16::MAX`.
+///
+/// Dragging a horizontal divider reuses [`PaneDividerDrag`] as-is: pass the pointer **row**
+/// where it takes a column, and read the resulting width as the pane height
+/// ([`PaneDividerDrag::update`] for a top-anchored pane, [`PaneDividerDrag::update_reversed`]
+/// for a bottom-anchored one).
+#[must_use]
+pub const fn horizontal_divider_hit_rect(x: u16, y: u16, width: u16, pad: u16) -> Rect {
+    let top = y.saturating_sub(pad);
+    let bottom_exclusive = y.saturating_add(pad).saturating_add(1);
+    let height = bottom_exclusive.saturating_sub(top);
+    Rect::new(x, top, width, height)
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui_core::layout::Position;
@@ -183,5 +200,44 @@ mod tests {
         assert_eq!(divider_hit_rect(0, 0, 10, 1), Rect::new(0, 0, 2, 10));
         // Zero pad yields exact 1-cell column.
         assert_eq!(divider_hit_rect(10, 1, 5, 0), Rect::new(10, 1, 1, 5));
+    }
+
+    #[test]
+    fn horizontal_divider_hit_rect_handles_edges() {
+        let r = horizontal_divider_hit_rect(2, 20, 15, 1);
+        assert_eq!(r, Rect::new(2, 19, 15, 3));
+        assert!(r.contains(Position::new(5, 19)));
+        assert!(r.contains(Position::new(5, 21)));
+        assert!(!r.contains(Position::new(5, 22)));
+        assert!(!r.contains(Position::new(17, 20)));
+
+        // Top screen edge does not underflow.
+        assert_eq!(
+            horizontal_divider_hit_rect(0, 0, 10, 1),
+            Rect::new(0, 0, 10, 2)
+        );
+        // Zero pad yields exact 1-cell row.
+        assert_eq!(
+            horizontal_divider_hit_rect(1, 10, 5, 0),
+            Rect::new(1, 10, 5, 1)
+        );
+        // Bottom of the coordinate space and oversized pads saturate instead of overflowing.
+        let low = horizontal_divider_hit_rect(0, u16::MAX - 1, 10, 5);
+        assert_eq!((low.y, low.bottom()), (u16::MAX - 6, u16::MAX));
+        let all = horizontal_divider_hit_rect(0, 3, 10, u16::MAX);
+        assert_eq!((all.y, all.bottom()), (0, u16::MAX));
+    }
+
+    #[test]
+    fn horizontal_divider_drag_reuses_pane_divider_drag_with_rows() {
+        // Top-anchored pane of height 8 whose divider sits on row 10.
+        let mut drag = PaneDividerDrag::<u8>::new();
+        drag.start(0, 10, 8);
+        assert_eq!(drag.update(13, 3, 20), Some(11));
+        assert_eq!(drag.update(0, 3, 20), Some(3));
+        // Bottom-anchored pane grows as the pointer moves up.
+        drag.start(1, 30, 6);
+        assert_eq!(drag.update_reversed(26, 3, 20), Some(10));
+        assert_eq!(drag.end(), Some(10));
     }
 }

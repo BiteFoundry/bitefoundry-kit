@@ -336,6 +336,156 @@ pub fn render_scrollbar(
     }
 }
 
+/// Calculated geometry of a horizontal scrollbar track and thumb.
+///
+/// A column-axis mirror of [`ScrollbarGeom`]: all thumb math is delegated to the vertical
+/// geometry on a transposed track, so both axes round identically. For thumb dragging, pass
+/// [`Self::as_transposed`] and the pointer **column** to the existing [`ScrollbarDrag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizontalScrollbarGeom {
+    /// Full scrollbar track area in terminal coordinates.
+    pub track: Rect,
+    /// Total number of logical content items / columns.
+    pub content_len: usize,
+    /// Number of visible items / columns in the viewport.
+    pub viewport_len: usize,
+    /// Current scroll offset, clamped to `0..=max_scroll()`.
+    pub scroll_offset: usize,
+    /// Absolute terminal column where the thumb starts.
+    pub thumb_left: u16,
+    /// Thumb width in terminal columns.
+    pub thumb_len: u16,
+}
+
+impl HorizontalScrollbarGeom {
+    /// Computes thumb position and width from track dimensions and scroll state.
+    #[must_use]
+    pub fn new(track: Rect, content_len: usize, viewport_len: usize, scroll_offset: usize) -> Self {
+        let transposed = Rect::new(track.y, track.x, track.height, track.width);
+        let geom = ScrollbarGeom::new(transposed, content_len, viewport_len, scroll_offset);
+        Self {
+            track,
+            content_len,
+            viewport_len,
+            scroll_offset: geom.scroll_offset,
+            thumb_left: geom.thumb_top,
+            thumb_len: geom.thumb_len,
+        }
+    }
+
+    /// Returns the equivalent vertical geometry with the x and y axes swapped.
+    ///
+    /// Feed it to [`ScrollbarDrag`] together with the pointer column (instead of a row) to
+    /// drive horizontal thumb dragging, paging, and jumps.
+    #[must_use]
+    pub const fn as_transposed(&self) -> ScrollbarGeom {
+        ScrollbarGeom {
+            track: Rect::new(
+                self.track.y,
+                self.track.x,
+                self.track.height,
+                self.track.width,
+            ),
+            content_len: self.content_len,
+            viewport_len: self.viewport_len,
+            scroll_offset: self.scroll_offset,
+            thumb_top: self.thumb_left,
+            thumb_len: self.thumb_len,
+        }
+    }
+
+    /// Maximum valid scroll offset (`content_len.saturating_sub(viewport_len)`).
+    #[must_use]
+    pub const fn max_scroll(&self) -> usize {
+        self.content_len.saturating_sub(self.viewport_len)
+    }
+
+    /// Returns `true` if the content overflows the viewport and the track has non-zero width.
+    #[must_use]
+    pub const fn is_scrollable(&self) -> bool {
+        self.max_scroll() > 0 && self.track.width > 0
+    }
+
+    /// Returns the thumb's bounding rectangle in terminal coordinates.
+    #[must_use]
+    pub const fn thumb_rect(&self) -> Rect {
+        Rect::new(
+            self.thumb_left,
+            self.track.y,
+            self.thumb_len,
+            self.track.height,
+        )
+    }
+
+    /// Recommended step size for [`ScrollbarAction::PageUp`] / [`ScrollbarAction::PageDown`].
+    #[must_use]
+    pub fn page_step(&self) -> usize {
+        self.as_transposed().page_step()
+    }
+
+    /// Classifies a click at `click_col` into a thumb grab or a page action.
+    ///
+    /// [`ScrollbarAction::PageUp`] means the track left of the thumb (scroll left one page) and
+    /// [`ScrollbarAction::PageDown`] the track right of it; `grab_offset` is in columns.
+    #[must_use]
+    pub fn click_action(&self, click_col: u16) -> ScrollbarAction {
+        self.as_transposed().click_action(click_col)
+    }
+
+    /// Computes a direct [`ScrollbarAction::JumpTo`] action centering the thumb on `click_col`.
+    #[must_use]
+    pub fn jump_action(&self, click_col: u16) -> ScrollbarAction {
+        self.as_transposed().jump_action(click_col)
+    }
+
+    /// Maps a pointer `drag_col` (adjusted by `grab_offset`) to an exact clamped scroll offset
+    /// in `0..=max_scroll()`.
+    #[must_use]
+    pub fn col_to_offset(&self, drag_col: u16, grab_offset: u16) -> usize {
+        self.as_transposed().row_to_offset(drag_col, grab_offset)
+    }
+}
+
+/// Renders a horizontal scrollbar described by `geom` directly into `buf`.
+///
+/// - Hides completely (leaving `buf` untouched) when `!geom.is_scrollable()`.
+/// - Safely clips rendering to `geom.track.intersection(buf.area)`.
+/// - In [`ScrollbarStyle::BareHairline`], paints `"─"` with `thumb_style` on thumb cells only.
+/// - In [`ScrollbarStyle::TrackAndThumb`], paints `"─"` with `track_style` on non-thumb track
+///   cells and `"━"` with `thumb_style` on thumb cells.
+/// - In [`ScrollbarStyle::BareAscii`], uses `"-"` for the track and `"#"` for the thumb.
+pub fn render_horizontal_scrollbar(
+    buf: &mut Buffer,
+    geom: HorizontalScrollbarGeom,
+    thumb_style: Style,
+    track_style: Style,
+    mode: ScrollbarStyle,
+) {
+    if !geom.is_scrollable() {
+        return;
+    }
+    let clipped = geom.track.intersection(buf.area);
+    if clipped.width == 0 || clipped.height == 0 {
+        return;
+    }
+
+    let thumb_right = geom.thumb_left.saturating_add(geom.thumb_len);
+    for col in clipped.x..clipped.right() {
+        let is_thumb = col >= geom.thumb_left && col < thumb_right;
+        let (symbol, style) = match (mode, is_thumb) {
+            (ScrollbarStyle::BareHairline, false) => continue,
+            (ScrollbarStyle::BareHairline, true) => ("─", thumb_style),
+            (ScrollbarStyle::TrackAndThumb, false) => ("─", track_style),
+            (ScrollbarStyle::TrackAndThumb, true) => ("━", thumb_style),
+            (ScrollbarStyle::BareAscii, false) => ("-", track_style),
+            (ScrollbarStyle::BareAscii, true) => ("#", thumb_style),
+        };
+        for row in clipped.y..clipped.bottom() {
+            buf[(col, row)].set_symbol(symbol).set_style(style);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui_core::style::Color;
@@ -624,5 +774,145 @@ mod tests {
         // Composing geom.jump_action(row) directly with handle_action.
         let jumped = drag.handle_action(1, geom, geom.jump_action(track.y + 10), geom.page_step());
         assert!(matches!(jumped, Some(off) if off > 0 && off < geom.max_scroll()));
+    }
+
+    #[test]
+    fn horizontal_geometry_mirrors_vertical_thumb_math() {
+        // Track cols 2..22 (width 20), 100 items, viewport 20 -> max_scroll = 80, thumb_len = 4.
+        let geom = HorizontalScrollbarGeom::new(Rect::new(2, 23, 20, 1), 100, 20, 40);
+        assert!(geom.is_scrollable());
+        assert_eq!(geom.max_scroll(), 80);
+        assert_eq!(geom.page_step(), 19);
+        assert_eq!((geom.thumb_left, geom.thumb_len), (10, 4));
+        assert_eq!(geom.thumb_rect(), Rect::new(10, 23, 4, 1));
+        assert_eq!(
+            geom.as_transposed(),
+            ScrollbarGeom::new(Rect::new(23, 2, 1, 20), 100, 20, 40)
+        );
+
+        assert_eq!(geom.click_action(5), ScrollbarAction::PageUp);
+        assert_eq!(
+            geom.click_action(12),
+            ScrollbarAction::ThumbGrab { grab_offset: 2 }
+        );
+        assert_eq!(geom.click_action(15), ScrollbarAction::PageDown);
+        assert_eq!(geom.jump_action(12), ScrollbarAction::JumpTo(40));
+        assert_eq!(geom.col_to_offset(0, 1), 0);
+        assert_eq!(geom.col_to_offset(11, 1), 40);
+        assert_eq!(geom.col_to_offset(200, 1), 80);
+
+        // Over-scrolled offsets clamp; fitting content and zero-width tracks are not scrollable.
+        let end = HorizontalScrollbarGeom::new(Rect::new(2, 23, 20, 1), 100, 20, 999);
+        assert_eq!((end.scroll_offset, end.thumb_left), (80, 18));
+        let fit = HorizontalScrollbarGeom::new(Rect::new(0, 9, 10, 1), 5, 10, 99);
+        assert!(!fit.is_scrollable());
+        assert_eq!((fit.scroll_offset, fit.thumb_len), (0, 10));
+        assert_eq!(fit.click_action(3), ScrollbarAction::JumpTo(0));
+        let empty = HorizontalScrollbarGeom::new(Rect::new(0, 9, 0, 1), 100, 10, 5);
+        assert!(!empty.is_scrollable());
+        assert_eq!(empty.thumb_len, 0);
+    }
+
+    #[test]
+    fn horizontal_click_jump_and_drag_reuse_scrollbar_drag() {
+        let track = Rect::new(2, 23, 20, 1);
+        let geom = HorizontalScrollbarGeom::new(track, 100, 20, 40);
+        let mut drag = ScrollbarDrag::<u8>::new();
+
+        // Thumb grab at col 12 (grab_offset 2), then drag by column.
+        assert_eq!(drag.handle_click(3, geom.as_transposed(), 12), None);
+        assert_eq!(drag.active_id(), Some(3));
+        assert_eq!(drag.update(12), Some(40));
+        assert_eq!(drag.update(4), Some(0));
+        assert_eq!(drag.update(200), Some(80));
+        assert_eq!(drag.end(), Some(3));
+
+        // Track clicks left / right of the thumb page by page_step and never start a drag.
+        assert_eq!(drag.handle_click(3, geom.as_transposed(), 5), Some(21));
+        assert_eq!(drag.handle_click(3, geom.as_transposed(), 18), Some(59));
+        assert!(!drag.is_dragging());
+
+        // Jump-to-click composes with handle_action.
+        assert_eq!(
+            drag.handle_action(
+                3,
+                geom.as_transposed(),
+                geom.jump_action(21),
+                geom.page_step()
+            ),
+            Some(80)
+        );
+    }
+
+    #[test]
+    fn render_horizontal_scrollbar_all_styles() {
+        let thumb_style = Style::default().fg(Color::Cyan);
+        let track_style = Style::default().fg(Color::DarkGray);
+        // Track cols 1..11 (width 10), 50 items, viewport 10 -> thumb cols 5..7.
+        let geom = HorizontalScrollbarGeom::new(Rect::new(1, 4, 10, 1), 50, 10, 20);
+        assert_eq!((geom.thumb_left, geom.thumb_len), (5, 2));
+
+        let cases = [
+            (ScrollbarStyle::BareHairline, "─", "."),
+            (ScrollbarStyle::TrackAndThumb, "━", "─"),
+            (ScrollbarStyle::BareAscii, "#", "-"),
+        ];
+        for (mode, thumb_sym, track_sym) in cases {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 6));
+            for col in 0..12 {
+                buf[(col, 4)].set_symbol(".");
+            }
+            render_horizontal_scrollbar(&mut buf, geom, thumb_style, track_style, mode);
+            for col in 1..11 {
+                let cell = &buf[(col, 4)];
+                if (5..7).contains(&col) {
+                    assert_eq!(cell.symbol(), thumb_sym, "{mode:?} col {col}");
+                    assert_eq!(cell.fg, Color::Cyan);
+                } else {
+                    assert_eq!(cell.symbol(), track_sym, "{mode:?} col {col}");
+                    let untouched = mode == ScrollbarStyle::BareHairline;
+                    let expected = if untouched {
+                        Color::Reset
+                    } else {
+                        Color::DarkGray
+                    };
+                    assert_eq!(cell.fg, expected);
+                }
+            }
+            // Cells outside the track (cols 0 and 11, other rows) stay untouched.
+            assert_eq!(buf[(0, 4)].symbol(), ".");
+            assert_eq!(buf[(11, 4)].symbol(), ".");
+            assert_eq!(buf[(5, 3)].symbol(), " ");
+        }
+    }
+
+    #[test]
+    fn render_horizontal_scrollbar_hides_and_clips() {
+        let style = Style::default().fg(Color::Yellow);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 5, 5));
+
+        // Not scrollable, fully outside, and zero-height tracks leave the buffer untouched.
+        for geom in [
+            HorizontalScrollbarGeom::new(Rect::new(0, 4, 5, 1), 4, 5, 0),
+            HorizontalScrollbarGeom::new(Rect::new(10, 10, 10, 1), 100, 10, 0),
+            HorizontalScrollbarGeom::new(Rect::new(0, 2, 5, 0), 100, 10, 0),
+        ] {
+            render_horizontal_scrollbar(&mut buf, geom, style, style, ScrollbarStyle::BareAscii);
+        }
+        assert!(buf.content.iter().all(|cell| cell.symbol() == " "));
+
+        // Partially overlapping track clips to buf.area (cols 2..5 on row 4; row 5 is cut off).
+        let partial = HorizontalScrollbarGeom::new(Rect::new(2, 4, 10, 2), 100, 20, 0);
+        render_horizontal_scrollbar(
+            &mut buf,
+            partial,
+            style,
+            style,
+            ScrollbarStyle::TrackAndThumb,
+        );
+        assert_eq!(buf[(1, 4)].symbol(), " ");
+        assert_eq!(buf[(2, 4)].symbol(), "━");
+        assert_eq!(buf[(3, 4)].symbol(), "━");
+        assert_eq!(buf[(4, 4)].symbol(), "─");
     }
 }
