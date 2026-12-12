@@ -32,8 +32,15 @@ pub mod typography;
 pub mod win_console;
 
 pub use cache::DecodedImageCache;
-pub use halfblock::{compute_halfblock_dims, compute_pixel_fit_for_protocol};
-pub use kitty::{choose_kitty_fit_axis, kitty_delete_all_sequence, kitty_delete_preview_sequence};
+pub use halfblock::{
+    compute_halfblock_dims, compute_pixel_fit_for_protocol, halfblock_lines_to_ansi,
+    render_halfblocks_rgba,
+};
+pub use kitty::{
+    choose_kitty_fit_axis, emit_kitty_dirty_bands, encode_iterm2_rgba, encode_kitty_band_rgba,
+    encode_png_rgba_fast, kitty_delete_all_sequence, kitty_delete_preview_sequence,
+    KITTY_BAND_ID_BASE, KITTY_BAND_ROWS,
+};
 pub use pixel_layer::{
     cached_pixel_payload_len, clamp_pixel_rect, clamp_pixel_rect_above_status, emit_pixel_payloads,
     erase_pixel_plan, flush_kitty_cleanup_if_used, format_pixel_crop_key, kitty_cleanup_sequence,
@@ -51,11 +58,12 @@ pub use probe::{
 pub use protocol::{
     cell_px_from_window_px, color_to_rgb, compute_rounded_cell_px, compute_sixel_safe_pixel_height,
     erase_pixel_rect_sequence, preview_cache_key, preview_image_cache_key,
-    preview_image_cache_key_for_fit, ActivePixelGraphic, FitBox, ImageProtocolPreference,
-    KittyFitAxis, TerminalGraphicsCaps, TerminalGraphicsProtocol, TerminalImageProtocol,
-    DEFAULT_FALLBACK_CELL_PX, DEFAULT_MAX_IMAGE_CACHE_ENTRIES, DEFAULT_PREVIEW_BG_RGB,
-    ENV_CELL_PX_KEYS, ENV_PROTOCOL_KEYS, KITTY_PREVIEW_IMAGE_ID, MAX_IMAGE_CACHE_BYTES,
-    MAX_QUANT_LOOKUP_CACHE, MAX_RENDER_PX_H, MAX_RENDER_PX_W, MAX_SIXEL_PIXELS,
+    preview_image_cache_key_for_fit, ActivePixelGraphic, CanvasBandGeom, FitBox,
+    ImageProtocolPreference, KittyFitAxis, TerminalGraphicsCaps, TerminalGraphicsProtocol,
+    TerminalImageProtocol, DEFAULT_FALLBACK_CELL_PX, DEFAULT_MAX_IMAGE_CACHE_ENTRIES,
+    DEFAULT_PREVIEW_BG_RGB, ENV_CELL_PX_KEYS, ENV_PROTOCOL_KEYS, KITTY_PREVIEW_IMAGE_ID,
+    MAX_IMAGE_CACHE_BYTES, MAX_QUANT_LOOKUP_CACHE, MAX_RENDER_PX_H, MAX_RENDER_PX_W,
+    MAX_SIXEL_PIXELS,
 };
 pub use render::{
     decode_and_render_for_protocol, decode_and_render_halfblocks,
@@ -63,7 +71,10 @@ pub use render::{
     render_ansi_stdout_with_pref, render_for_stdout, render_for_stdout_with_protocol,
     render_halfblocks, render_halfblocks_with_bg, RenderedTerminalImage,
 };
-pub use sixel::{encode_sixel_rgba, redmean_dist_sq};
+pub use sixel::{
+    compute_dirty_sixel_strip, emit_sixel_strip, encode_sixel_rgba, redmean_dist_sq,
+    sixel_band_rows, SixelStrip,
+};
 pub use sniff::{
     decode_data_image_uri, fonts_ready, is_image_attachment, is_image_mime_or_name,
     is_safe_raster_image, looks_like_html_bytes, looks_like_svg_bytes, prewarm_fonts,

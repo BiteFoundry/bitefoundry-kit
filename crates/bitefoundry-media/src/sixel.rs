@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io;
 
-use crate::protocol::MAX_QUANT_LOOKUP_CACHE;
+use anyhow::{ensure, Context, Result};
+
+use crate::protocol::{compute_sixel_safe_pixel_height, CanvasBandGeom, MAX_QUANT_LOOKUP_CACHE};
 
 /// Integer Redmean perceptual color distance squared (emphasizes green/luminance accuracy).
 pub fn redmean_dist_sq(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> u32 {
@@ -24,6 +27,103 @@ pub fn encode_sixel_rgba(flat_rgba: &[u8], width: u32, height: u32) -> String {
 
     let (palette, indexed) = quantize_rgba_to_256(flat_rgba, w, h);
     encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h)
+}
+
+/// Number of terminal rows after which a 6-pixel Sixel band ends exactly on a row boundary
+/// (`6 / gcd(cell_h, 6)`; `1` for a `cell_h` of `0`).
+pub fn sixel_band_rows(cell_h: u16) -> u16 {
+    let (mut a, mut b) = (cell_h, 6);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    6 / a
+}
+
+/// A run of canvas rows to repaint with one Sixel image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SixelStrip {
+    /// First canvas row (`0` is the terminal row at `CanvasBandGeom::origin_row`).
+    pub row0: u16,
+    pub rows: u16,
+    /// Pixel height actually encoded; a multiple of 6 when the strip reaches the last canvas row,
+    /// so no band spills below the canvas.
+    pub px_h: u32,
+}
+
+/// Rows that differ between `cur_rgba` and `prev_rgba`, widened to whole Sixel bands
+/// ([`sixel_band_rows`]). A `prev_rgba` of another size (first frame, resize) makes every row
+/// dirty. `Ok(None)` when nothing changed or the strip would be shorter than one 6-pixel band.
+///
+/// `Err` when `cur_rgba` is not `geom.px_w * geom.rows * geom.cell_h * 4` bytes.
+pub fn compute_dirty_sixel_strip(
+    cur_rgba: &[u8],
+    prev_rgba: &[u8],
+    geom: CanvasBandGeom,
+) -> Result<Option<SixelStrip>> {
+    let row_bytes = frame_row_bytes(cur_rgba, geom)?;
+    if row_bytes == 0 {
+        return Ok(None);
+    }
+    let all = prev_rgba.len() != cur_rgba.len();
+    let dirty = |r: &u16| {
+        let s = usize::from(*r) * row_bytes;
+        all || cur_rgba[s..s + row_bytes] != prev_rgba[s..s + row_bytes]
+    };
+    let (Some(first), Some(last)) = ((0..geom.rows).find(dirty), (0..geom.rows).rev().find(dirty))
+    else {
+        return Ok(None);
+    };
+    let band = sixel_band_rows(geom.cell_h);
+    let row0 = (first / band) * band;
+    let end = (u32::from(last + 1).div_ceil(u32::from(band)) * u32::from(band))
+        .min(u32::from(geom.rows)) as u16;
+    let rows = end - row0;
+    let mut px_h = u32::from(rows) * u32::from(geom.cell_h);
+    if end == geom.rows {
+        px_h = px_h.min(compute_sixel_safe_pixel_height(rows, geom.cell_h));
+    }
+    Ok((px_h >= 6).then_some(SixelStrip { row0, rows, px_h }))
+}
+
+/// Writes `strip` of `cur_rgba` as Sixel at its terminal position (`CSI row;col H` + `DCS q`)
+/// and records exactly those rows in `prev_rgba`. Returns the byte length of the Sixel payload
+/// (the cursor move is not counted).
+///
+/// `Err` when `cur_rgba` does not match `geom` or `strip` does not lie inside it.
+pub fn emit_sixel_strip<W: io::Write>(
+    out: &mut W,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+    strip: SixelStrip,
+) -> Result<usize> {
+    let row_bytes = frame_row_bytes(cur_rgba, geom)?;
+    let strip_px_h = u32::from(strip.rows) * u32::from(geom.cell_h);
+    ensure!(
+        u32::from(strip.row0) + u32::from(strip.rows) <= u32::from(geom.rows)
+            && (1..=strip_px_h).contains(&strip.px_h),
+        "{strip:?} does not lie inside {geom:?}"
+    );
+    let start = usize::from(strip.row0) * row_bytes;
+    // `px_h <= rows * cell_h`, so the encoded span ends inside the strip's rows.
+    let encoded_end = start + (strip.px_h as usize) * (row_bytes / usize::from(geom.cell_h));
+    let sixel = encode_sixel_rgba(&cur_rgba[start..encoded_end], geom.px_w, strip.px_h);
+    out.write_all(geom.cursor_to_row(strip.row0).as_bytes())?;
+    out.write_all(sixel.as_bytes())?;
+    // A `prev_rgba` of another size only happens with a strip that spans the whole canvas.
+    prev_rgba.resize(cur_rgba.len(), 0);
+    let end = start + usize::from(strip.rows) * row_bytes;
+    prev_rgba[start..end].copy_from_slice(&cur_rgba[start..end]);
+    Ok(sixel.len())
+}
+
+fn frame_row_bytes(cur_rgba: &[u8], geom: CanvasBandGeom) -> Result<usize> {
+    geom.row_bytes_for(cur_rgba.len()).with_context(|| {
+        format!(
+            "RGBA frame of {} bytes does not match {geom:?}",
+            cur_rgba.len()
+        )
+    })
 }
 
 pub(crate) fn encode_sixel_indexed_slice(
@@ -532,6 +632,181 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 10 rows of 12 px at column 3, row 2: a Sixel band ends on a row boundary every row.
+    const GEOM: CanvasBandGeom = CanvasBandGeom {
+        origin_col: 3,
+        origin_row: 2,
+        cols: 8,
+        rows: 10,
+        px_w: 16,
+        cell_h: 12,
+    };
+    const ROW_BYTES: usize = 16 * 12 * 4;
+
+    fn white(geom: CanvasBandGeom) -> Vec<u8> {
+        vec![0xFF; geom.px_w as usize * usize::from(geom.rows) * usize::from(geom.cell_h) * 4]
+    }
+
+    #[test]
+    fn sixel_band_rows_ends_bands_on_row_boundaries() {
+        let rows: Vec<u16> = [0, 1, 2, 3, 6, 12, 16, 20, 21]
+            .into_iter()
+            .map(sixel_band_rows)
+            .collect();
+        assert_eq!(rows, [1, 6, 3, 2, 1, 1, 3, 3, 2]);
+    }
+
+    #[test]
+    fn dirty_strip_rejects_mismatched_frames_without_panicking() {
+        let cur = white(GEOM);
+        assert!(compute_dirty_sixel_strip(&cur[1..], &cur, GEOM).is_err());
+        let huge = CanvasBandGeom {
+            px_w: u32::MAX,
+            rows: u16::MAX,
+            cell_h: u16::MAX,
+            ..GEOM
+        };
+        assert!(compute_dirty_sixel_strip(&cur, &cur, huge).is_err());
+        let strip = SixelStrip {
+            row0: 0,
+            rows: 1,
+            px_h: 12,
+        };
+        let (mut out, mut prev) = (Vec::new(), Vec::new());
+        assert!(emit_sixel_strip(&mut out, &cur[1..], &mut prev, GEOM, strip).is_err());
+        for bad in [
+            SixelStrip {
+                row0: 9,
+                rows: 2,
+                px_h: 24,
+            },
+            SixelStrip {
+                row0: 0,
+                rows: 1,
+                px_h: 18,
+            },
+            SixelStrip {
+                row0: 0,
+                rows: 1,
+                px_h: 0,
+            },
+        ] {
+            assert!(emit_sixel_strip(&mut out, &cur, &mut prev, GEOM, bad).is_err());
+        }
+        assert!(out.is_empty() && prev.is_empty());
+        // An empty canvas is a clean no-op.
+        let empty = CanvasBandGeom { rows: 0, ..GEOM };
+        assert_eq!(compute_dirty_sixel_strip(&[], &[], empty).unwrap(), None);
+    }
+
+    #[test]
+    fn dirty_strip_is_widened_to_whole_sixel_bands() {
+        // 20 px cells: a band boundary falls on a row boundary every 3 rows.
+        let geom = CanvasBandGeom { cell_h: 20, ..GEOM };
+        let row_bytes = 16 * 20 * 4;
+        let prev = white(geom);
+        assert_eq!(compute_dirty_sixel_strip(&prev, &prev, geom).unwrap(), None);
+        // First frame: every row, floored to 6 px so the last band stays inside the canvas.
+        let full = compute_dirty_sixel_strip(&prev, &[], geom).unwrap();
+        assert_eq!(
+            full,
+            Some(SixelStrip {
+                row0: 0,
+                rows: 10,
+                px_h: 198
+            })
+        );
+
+        let mut cur = prev.clone();
+        cur[4 * row_bytes + 8] = 0;
+        let strip = compute_dirty_sixel_strip(&cur, &prev, geom).unwrap();
+        assert_eq!(
+            strip,
+            Some(SixelStrip {
+                row0: 3,
+                rows: 3,
+                px_h: 60
+            })
+        );
+        assert_eq!(strip.map(|s| s.px_h % 6), Some(0));
+
+        // Rows 4 and 7 dirty: bands 3..6 and 6..9.
+        cur[7 * row_bytes] = 0;
+        let strip = compute_dirty_sixel_strip(&cur, &prev, geom).unwrap();
+        assert_eq!(
+            strip,
+            Some(SixelStrip {
+                row0: 3,
+                rows: 6,
+                px_h: 120
+            })
+        );
+
+        // The last row alone: one row of 20 px, of which 18 are encoded.
+        let mut cur = prev.clone();
+        cur[9 * row_bytes] = 0;
+        let strip = compute_dirty_sixel_strip(&cur, &prev, geom).unwrap();
+        assert_eq!(
+            strip,
+            Some(SixelStrip {
+                row0: 9,
+                rows: 1,
+                px_h: 18
+            })
+        );
+
+        // A canvas shorter than one Sixel band is skipped.
+        let tiny = CanvasBandGeom {
+            rows: 1,
+            cell_h: 5,
+            ..GEOM
+        };
+        assert_eq!(
+            compute_dirty_sixel_strip(&white(tiny), &[], tiny).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn emit_sixel_strip_positions_the_strip_and_records_its_rows() {
+        let prev0 = white(GEOM);
+        let mut cur = prev0.clone();
+        cur[5 * ROW_BYTES..7 * ROW_BYTES].fill(0x20);
+        let mut prev = prev0.clone();
+        let strip = compute_dirty_sixel_strip(&cur, &prev, GEOM)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            strip,
+            SixelStrip {
+                row0: 5,
+                rows: 2,
+                px_h: 24
+            }
+        );
+
+        let mut out = Vec::new();
+        let len = emit_sixel_strip(&mut out, &cur, &mut prev, GEOM, strip).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // 0-based origin (col 3, row 2) + canvas row 5 -> 1-based CUP row 8, column 4.
+        let sixel = out.strip_prefix("\x1b[8;4H").expect("cursor position");
+        assert_eq!(sixel.len(), len);
+        assert_eq!(
+            sixel,
+            encode_sixel_rgba(&cur[5 * ROW_BYTES..7 * ROW_BYTES], 16, 24)
+        );
+        assert!(sixel.starts_with("\x1bP0;1;q\"1;1;16;24"));
+        assert_eq!(prev, cur);
+        assert_eq!(compute_dirty_sixel_strip(&cur, &prev, GEOM).unwrap(), None);
+
+        // First frame: `prev` is resized and takes the whole canvas.
+        let full = compute_dirty_sixel_strip(&cur, &[], GEOM).unwrap().unwrap();
+        let (mut out, mut prev) = (Vec::new(), Vec::new());
+        emit_sixel_strip(&mut out, &cur, &mut prev, GEOM, full).unwrap();
+        assert!(out.starts_with(b"\x1b[3;4H\x1bP0;1;q\"1;1;16;120"));
+        assert_eq!(prev, cur);
+    }
 
     #[test]
     fn test_sixel_floyd_steinberg_dithering_smooth_gradient_and_edge_dims() {
