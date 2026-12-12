@@ -423,6 +423,7 @@ name = "bitefoundry-runtime"
 version = "0.11.1"
 dependencies = [
  "anyhow",
+ "open",
  "rand 0.8.8",
  "reqwest",
  "rustls",
