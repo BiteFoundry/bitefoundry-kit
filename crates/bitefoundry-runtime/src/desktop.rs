@@ -215,12 +215,25 @@ struct PrintCommand {
 }
 
 const WINDOWS_PRINT_PATH_ENV: &str = "BITEFOUNDRY_PRINT_PATH";
+const WINDOWS_PRINT_NO_ASSOC_MARKER: &str = "BITEFOUNDRY_NO_PRINT_ASSOC";
+const WINDOWS_ERROR_NO_ASSOCIATION: i32 = 1155;
 // The path travels in an environment variable and reaches `ProcessStartInfo` as a plain string,
-// so spaces, `[`, `]` and quotes in it are never parsed by PowerShell.
+// so spaces, `[`, `]` and quotes in it are never parsed by PowerShell. Catch `Win32Exception`
+// along the `InnerException` chain so `NativeErrorCode == 1155` (`ERROR_NO_ASSOCIATION`) is
+// detected reliably on any Windows UI locale without misclassifying other Win32 failures.
 const WINDOWS_PRINT_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
     $psi = New-Object System.Diagnostics.ProcessStartInfo $env:BITEFOUNDRY_PRINT_PATH; \
     $psi.Verb = 'Print'; $psi.UseShellExecute = $true; \
-    [void][System.Diagnostics.Process]::Start($psi)";
+    try { [void][System.Diagnostics.Process]::Start($psi) } catch { \
+        $ex = $_.Exception; \
+        while ($ex) { \
+            if ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1155) { \
+                [Console]::Error.WriteLine('BITEFOUNDRY_NO_PRINT_ASSOC'); exit 1155 \
+            } \
+            $ex = $ex.InnerException \
+        } \
+        throw \
+    }";
 
 /// Commands to try in order; the next one runs only when the previous program is not installed.
 /// CUPS `lpr` rejects `--` as an unknown option, and `clean` is absolute, so `lpr` gets none.
@@ -282,27 +295,29 @@ fn run_print_plan(os: PrintOs, clean: &Path) -> Result<(), DesktopError> {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if os == PrintOs::Windows && is_missing_print_association(&stderr) {
+        let code = output.status.code();
+        if os == PrintOs::Windows && is_missing_print_association(code, &stderr) {
             return Err(DesktopError::NoPrintAssociation(clean.to_path_buf()));
         }
         return Err(DesktopError::CommandFailed {
-            status: output.status.code().unwrap_or(-1),
+            status: code.unwrap_or(-1),
             stderr,
         });
     }
     Err(DesktopError::LaunchFailed(not_found))
 }
 
-/// The message text is localized, so the error id PowerShell prints (`Win32Exception`) and the
-/// `ERROR_NO_ASSOCIATION` code are matched as well as the English wording.
-fn is_missing_print_association(stderr: &str) -> bool {
-    [
-        "No application is associated",
-        "0x80070483",
-        "Win32Exception",
-    ]
-    .iter()
-    .any(|marker| stderr.contains(marker))
+/// Detects Windows `ERROR_NO_ASSOCIATION` (Win32 error `1155` / `0x80070483`) independent of UI
+/// locale without misclassifying unrelated Win32 errors (such as Access Denied).
+fn is_missing_print_association(status_code: Option<i32>, stderr: &str) -> bool {
+    status_code == Some(WINDOWS_ERROR_NO_ASSOCIATION)
+        || [
+            WINDOWS_PRINT_NO_ASSOC_MARKER,
+            "No application is associated",
+            "0x80070483",
+        ]
+        .iter()
+        .any(|marker| stderr.contains(marker))
 }
 
 #[cfg(test)]
@@ -456,16 +471,24 @@ trailer<</Root 1 0 R>>\n%%EOF\n";
     }
 
     #[test]
-    fn missing_print_association_is_recognized_from_stderr() {
+    fn missing_print_association_is_recognized_from_status_or_stderr() {
+        assert!(is_missing_print_association(Some(1155), ""));
         assert!(is_missing_print_association(
+            Some(1),
+            "BITEFOUNDRY_NO_PRINT_ASSOC"
+        ));
+        assert!(is_missing_print_association(
+            Some(1),
             "Exception calling \"Start\" with \"1\" argument(s): \"No application is associated \
              with the specified file for this operation\""
         ));
-        assert!(is_missing_print_association(
+        assert!(is_missing_print_association(Some(1), "hr=0x80070483"));
+        assert!(!is_missing_print_association(
+            Some(1),
             "+ FullyQualifiedErrorId : Win32Exception"
         ));
-        assert!(is_missing_print_association("hr=0x80070483"));
         assert!(!is_missing_print_association(
+            Some(1),
             "lp: Error - no default destination available."
         ));
     }
