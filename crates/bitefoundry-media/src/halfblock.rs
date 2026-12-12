@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 use ratatui_core::{
     style::{Color, Style},
@@ -228,7 +229,42 @@ pub(crate) fn render_rgba_to_halfblock_lines(
     lines
 }
 
-pub(crate) fn halfblock_lines_to_ansi(lines: &[Line<'static>], cols: u16, rows: u16) -> String {
+/// Renders a tightly packed RGBA8 frame (`width_px * height_px * 4` bytes) as exactly
+/// `target_cols x target_rows` Truecolor Unicode Half-Block (`▀`) cells, alpha-composited over
+/// `bg_rgb`. The frame is stretched to the target box; callers size the box for aspect ratio.
+///
+/// Returns no lines when any dimension is `0` and `Err` when `rgba` has another length.
+pub fn render_halfblocks_rgba(
+    rgba: &[u8],
+    width_px: u32,
+    height_px: u32,
+    target_cols: u16,
+    target_rows: u16,
+    bg_rgb: (u8, u8, u8),
+) -> Result<Vec<Line<'static>>> {
+    if width_px == 0 || height_px == 0 || target_cols == 0 || target_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let expected = (width_px as usize)
+        .checked_mul(height_px as usize)
+        .and_then(|px| px.checked_mul(4));
+    let frame = (expected == Some(rgba.len()))
+        .then(|| RgbaImage::from_raw(width_px, height_px, rgba.to_vec()))
+        .flatten()
+        .with_context(|| {
+            format!(
+                "RGBA buffer of {} bytes does not match {width_px}x{height_px} pixels",
+                rgba.len()
+            )
+        })?;
+    let resized =
+        image::imageops::thumbnail(&frame, u32::from(target_cols), u32::from(target_rows) * 2);
+    Ok(render_rgba_to_halfblock_lines(&resized, bg_rgb))
+}
+
+/// Serializes half-block lines (as produced by [`render_halfblocks_rgba`]) into Truecolor ANSI
+/// SGR text, one `\x1b[0m\n`-terminated line per row; `cols` / `rows` only size the buffer.
+pub fn halfblock_lines_to_ansi(lines: &[Line<'static>], cols: u16, rows: u16) -> String {
     let mut out = String::with_capacity((cols as usize).saturating_mul(rows as usize) * 8);
     for line in lines {
         let mut prev_fg: Option<(u8, u8, u8)> = None;
@@ -255,4 +291,74 @@ pub(crate) fn halfblock_lines_to_ansi(lines: &[Line<'static>], cols: u16, rows: 
         out.push_str("\x1b[0m\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_halfblocks_rgba_downscales_to_the_target_box() {
+        // Left half red, right half blue, bottom half transparent over a green background.
+        let (w, h) = (8u32, 8u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = if y < 4 { 255 } else { 0 };
+                let px = if x < 4 {
+                    [255, 0, 0, alpha]
+                } else {
+                    [0, 0, 255, alpha]
+                };
+                rgba.extend_from_slice(&px);
+            }
+        }
+        let lines = render_halfblocks_rgba(&rgba, w, h, 4, 2, (0, 255, 0)).unwrap();
+        assert_eq!(lines.len(), 2);
+        let cells = |line: &Line<'_>| -> usize {
+            line.spans.iter().map(|s| s.content.chars().count()).sum()
+        };
+        assert!(lines.iter().all(|line| cells(line) == 4));
+        let red = Color::Rgb(255, 0, 0);
+        let blue = Color::Rgb(0, 0, 255);
+        let green = Color::Rgb(0, 255, 0);
+        let styles = |line: &Line<'_>| -> Vec<(Option<Color>, Option<Color>)> {
+            line.spans
+                .iter()
+                .map(|s| (s.style.fg, s.style.bg))
+                .collect()
+        };
+        assert_eq!(
+            styles(&lines[0]),
+            [(Some(red), Some(red)), (Some(blue), Some(blue))]
+        );
+        assert_eq!(styles(&lines[1]), [(Some(green), Some(green))]);
+
+        let ansi = halfblock_lines_to_ansi(&lines, 4, 2);
+        assert_eq!(
+            ansi,
+            "\x1b[38;2;255;0;0m\x1b[48;2;255;0;0m▀▀\x1b[38;2;0;0;255m\x1b[48;2;0;0;255m▀▀\x1b[0m\n\
+             \x1b[38;2;0;255;0m\x1b[48;2;0;255;0m▀▀▀▀\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn render_halfblocks_rgba_handles_zero_dims_and_length_mismatch() {
+        let rgba = vec![0x80u8; 4 * 4 * 4];
+        let bg = (0, 0, 0);
+        for (w, h, cols, rows) in [(0, 4, 4, 2), (4, 0, 4, 2), (4, 4, 0, 2), (4, 4, 4, 0)] {
+            assert!(render_halfblocks_rgba(&rgba, w, h, cols, rows, bg)
+                .unwrap()
+                .is_empty());
+        }
+        assert!(render_halfblocks_rgba(&[], 0, 0, 4, 2, bg)
+            .unwrap()
+            .is_empty());
+        assert!(render_halfblocks_rgba(&rgba[..60], 4, 4, 4, 2, bg).is_err());
+        assert!(render_halfblocks_rgba(&rgba, 4, 5, 4, 2, bg).is_err());
+        assert!(render_halfblocks_rgba(&rgba, u32::MAX, u32::MAX, 4, 2, bg).is_err());
+        // Upscaling a 1x1 frame still fills the box.
+        let lines = render_halfblocks_rgba(&[9, 9, 9, 255], 1, 1, 3, 2, bg).unwrap();
+        assert_eq!(lines.len(), 2);
+    }
 }

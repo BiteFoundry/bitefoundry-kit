@@ -331,6 +331,44 @@ impl FitBox {
     }
 }
 
+/// Cell-aligned canvas geometry shared by the dirty-band Kitty
+/// ([`crate::emit_kitty_dirty_bands`]) and dirty-strip Sixel ([`crate::emit_sixel_strip`])
+/// streaming encoders.
+///
+/// `origin_col` / `origin_row` are the 0-based terminal cell of the canvas' top-left corner, so
+/// canvas row `row0` is addressed with the 1-based CSI CUP `origin_row + row0 + 1 ; origin_col + 1`.
+/// The RGBA frame described by a geometry is exactly `px_w * rows * cell_h * 4` bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasBandGeom {
+    pub origin_col: u16,
+    pub origin_row: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub px_w: u32,
+    pub cell_h: u16,
+}
+
+impl CanvasBandGeom {
+    /// Bytes of one terminal row of the frame (`px_w * cell_h * 4`), after checking that
+    /// `frame_len` is the byte length of the whole frame. `None` on mismatch or overflow.
+    pub(crate) fn row_bytes_for(&self, frame_len: usize) -> Option<usize> {
+        let row_bytes = usize::try_from(self.px_w)
+            .ok()?
+            .checked_mul(usize::from(self.cell_h))?
+            .checked_mul(4)?;
+        (row_bytes.checked_mul(usize::from(self.rows))? == frame_len).then_some(row_bytes)
+    }
+
+    /// CSI CUP sequence that moves the cursor to the first cell of canvas row `row0`.
+    pub(crate) fn cursor_to_row(&self, row0: u16) -> String {
+        format!(
+            "\x1b[{};{}H",
+            u32::from(self.origin_row) + u32::from(row0) + 1,
+            u32::from(self.origin_col) + 1
+        )
+    }
+}
+
 /// Constraining axis for Kitty Graphics Protocol single-axis placement (`c=` OR `r=`, never both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KittyFitAxis {

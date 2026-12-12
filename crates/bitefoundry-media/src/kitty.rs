@@ -1,8 +1,9 @@
 //! Kitty Graphics Protocol (`APC G`) and iTerm2 (`OSC 1337`) image encoders and PNG utilities.
 
 use std::fmt::Write as _;
+use std::io;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
 use image::{
     codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
@@ -10,7 +11,23 @@ use image::{
     DynamicImage, ExtendedColorType, ImageEncoder,
 };
 
-use crate::protocol::{KittyFitAxis, KITTY_PREVIEW_IMAGE_ID};
+use crate::pixel_layer::mark_global_kitty_used;
+use crate::protocol::{CanvasBandGeom, KittyFitAxis, KITTY_PREVIEW_IMAGE_ID};
+
+/// Terminal rows of one Kitty image band; the last band of a canvas holds the rows left over.
+pub const KITTY_BAND_ROWS: u16 = 4;
+
+/// Kitty image id of band `0` of a dirty-band canvas; band `n` is `KITTY_BAND_ID_BASE + n`.
+///
+/// Id reservation contract:
+/// - Band ids (`4300..`) are disjoint from the preview ids, which start at
+///   [`KITTY_PREVIEW_IMAGE_ID`] (`4242`) and leave room for 58 simultaneous preview slots
+///   (`4242..=4299`, see [`crate::rewrite_kitty_image_id`]).
+/// - A band canvas and [`crate::emit_pixel_payloads`] must not share a screen at the same time:
+///   the latter emits `a=d,d=A`, which deletes every band.
+/// - Callers MUST clear `prev_rgba` after writing [`crate::kitty_cleanup_sequence`] and after any
+///   [`CanvasBandGeom`] resize or origin change, so the next frame sends every band again.
+pub const KITTY_BAND_ID_BASE: u32 = 4300;
 
 /// Returns the Kitty graphics delete sequence for the fixed TUI preview placement
 /// (`q=2` suppresses terminal responses).
@@ -112,6 +129,125 @@ pub(crate) fn fit_within_max_bounds(img: &DynamicImage, max_w: u32, max_h: u32) 
     img.resize_exact(nw, nh, FilterType::Lanczos3)
 }
 
+/// Encodes a tightly packed RGBA8 buffer (`px_w * px_h * 4` bytes) as a PNG tuned for speed
+/// (`CompressionType::Fast`, no row filter). `Err` on empty dimensions or a length mismatch.
+pub fn encode_png_rgba_fast(rgba: &[u8], px_w: u32, px_h: u32) -> Result<Vec<u8>> {
+    let expected = (px_w as usize)
+        .checked_mul(px_h as usize)
+        .and_then(|px| px.checked_mul(4));
+    ensure!(
+        px_w > 0 && px_h > 0 && expected == Some(rgba.len()),
+        "RGBA buffer of {} bytes does not match {px_w}x{px_h} pixels",
+        rgba.len()
+    );
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::NoFilter)
+        .write_image(rgba, px_w, px_h, ExtendedColorType::Rgba8)
+        .context("Failed to encode PNG")?;
+    Ok(out)
+}
+
+/// Encodes an RGBA8 band as one Kitty image (`a=T`, quiet, cursor left in place) scaled to
+/// `cols x rows` cells under `image_id`, in base64 chunks of at most 4096 bytes. The sequence
+/// carries no cursor movement: the image lands at the current cursor cell.
+pub fn encode_kitty_band_rgba(
+    rgba: &[u8],
+    px_w: u32,
+    px_h: u32,
+    cols: u16,
+    rows: u16,
+    image_id: u32,
+) -> Result<String> {
+    let b64 = B64_STANDARD.encode(encode_png_rgba_fast(rgba, px_w, px_h)?);
+    let mut out = String::with_capacity(b64.len() + b64.len().div_ceil(4096) * 16 + 64);
+    let mut rest = b64.as_str();
+    let mut first = true;
+    loop {
+        // Base64 is ASCII, so every byte offset is a character boundary.
+        let (chunk, tail) = rest.split_at(rest.len().min(4096));
+        let more = u8::from(!tail.is_empty());
+        if first {
+            let _ = write!(
+                out,
+                "\x1b_Gf=100,a=T,q=2,i={image_id},c={cols},r={rows},C=1,m={more};{chunk}\x1b\\"
+            );
+            first = false;
+        } else {
+            let _ = write!(out, "\x1b_Gq=2,m={more};{chunk}\x1b\\");
+        }
+        if tail.is_empty() {
+            return Ok(out);
+        }
+        rest = tail;
+    }
+}
+
+/// Writes the [`KITTY_BAND_ROWS`]-row bands of `cur_rgba` that differ from `prev_rgba` as Kitty
+/// images, each at its terminal position under an id of its own ([`KITTY_BAND_ID_BASE`] + band
+/// index), so that sending a band again replaces it. A `prev_rgba` of another size (first frame,
+/// resize) sends every band. Records `cur_rgba` in `prev_rgba` and returns the canvas rows sent
+/// and the bytes written.
+///
+/// `Err` when `cur_rgba` is not `geom.px_w * geom.rows * geom.cell_h * 4` bytes. See
+/// [`KITTY_BAND_ID_BASE`] for when `prev_rgba` must be cleared.
+pub fn emit_kitty_dirty_bands<W: io::Write>(
+    out: &mut W,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+) -> Result<(u16, usize)> {
+    let row_bytes = geom.row_bytes_for(cur_rgba.len()).with_context(|| {
+        format!(
+            "RGBA frame of {} bytes does not match {geom:?}",
+            cur_rgba.len()
+        )
+    })?;
+    if row_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let all = prev_rgba.len() != cur_rgba.len();
+    let (mut sent_rows, mut written) = (0u16, 0usize);
+    let starts = (0..geom.rows).step_by(usize::from(KITTY_BAND_ROWS));
+    for (band, row0) in starts.enumerate() {
+        let rows = KITTY_BAND_ROWS.min(geom.rows - row0);
+        let span = usize::from(row0) * row_bytes..usize::from(row0 + rows) * row_bytes;
+        if !all && cur_rgba[span.clone()] == prev_rgba[span.clone()] {
+            continue;
+        }
+        let mut seq = geom.cursor_to_row(row0);
+        seq.push_str(&encode_kitty_band_rgba(
+            &cur_rgba[span],
+            geom.px_w,
+            u32::from(rows) * u32::from(geom.cell_h),
+            geom.cols,
+            rows,
+            KITTY_BAND_ID_BASE + band as u32,
+        )?);
+        out.write_all(seq.as_bytes())?;
+        sent_rows += rows;
+        written += seq.len();
+    }
+    if sent_rows > 0 {
+        mark_global_kitty_used();
+        prev_rgba.clear();
+        prev_rgba.extend_from_slice(cur_rgba);
+    }
+    Ok((sent_rows, written))
+}
+
+/// Encodes an RGBA8 frame as a PNG once and wraps it in an iTerm2 `OSC 1337` inline image
+/// stretched to `cols x rows` cells (cursor left in place). `Err` on a length mismatch.
+pub fn encode_iterm2_rgba(
+    rgba: &[u8],
+    px_w: u32,
+    px_h: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<String> {
+    let png = encode_png_rgba_fast(rgba, px_w, px_h)?;
+    Ok(encode_iterm2_tui_payload(&png, cols, rows))
+}
+
 pub(crate) fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let encoder =
@@ -150,4 +286,209 @@ pub(crate) fn encode_png(img: &DynamicImage) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pixel_layer::{
+        kitty_cleanup_sequence, reset_global_kitty_used, rewrite_kitty_image_id,
+        was_global_kitty_used, GLOBAL_KITTY_TEST_LOCK,
+    };
+
+    const HEAD: &str = "\x1b_Gf=100,a=T,q=2,";
+
+    /// 41 canvas rows under a one-row toolbar: ten bands of four and a last one of a single row.
+    const GEOM: CanvasBandGeom = CanvasBandGeom {
+        origin_col: 0,
+        origin_row: 1,
+        cols: 110,
+        rows: 41,
+        px_w: 1100,
+        cell_h: 20,
+    };
+    const ROW_BYTES: usize = 1100 * 20 * 4;
+
+    /// A white canvas, the terminal that shows it and the bytes that put it there.
+    fn shown(geom: CanvasBandGeom) -> (Vec<u8>, Vec<u8>, String) {
+        let cur = vec![0xFF; geom.px_w as usize * usize::from(geom.rows * geom.cell_h) * 4];
+        let (mut prev, mut out) = (Vec::new(), Vec::new());
+        let sent = emit_kitty_dirty_bands(&mut out, &cur, &mut prev, geom).unwrap();
+        assert_eq!(sent, (geom.rows, out.len()));
+        assert_eq!(prev, cur);
+        (cur, prev, String::from_utf8(out).unwrap())
+    }
+
+    /// Sets one pixel of canvas row `row` and sends what changed.
+    fn touch(row: usize) -> (u16, String) {
+        let (mut cur, mut prev, _) = shown(GEOM);
+        cur[row * ROW_BYTES + 8] = 0;
+        let mut out = Vec::new();
+        let (rows, bytes) = emit_kitty_dirty_bands(&mut out, &cur, &mut prev, GEOM).unwrap();
+        assert_eq!((bytes, &prev), (out.len(), &cur));
+        (rows, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn band_ids_are_reserved_above_the_preview_slots() {
+        assert_eq!((KITTY_PREVIEW_IMAGE_ID, KITTY_BAND_ID_BASE), (4242, 4300));
+        assert_eq!(KITTY_BAND_ROWS, 4);
+        // Preview slots 0..58 keep ids below the first band id; slot 58 would collide.
+        let preview = format!("{HEAD}i={KITTY_PREVIEW_IMAGE_ID},c=20,C=1,m=0;AAAA\x1b\\");
+        let last = rewrite_kitty_image_id(preview.as_str().into(), 57);
+        assert!(last.contains("i=4299,"));
+        assert_eq!(KITTY_PREVIEW_IMAGE_ID + 58, KITTY_BAND_ID_BASE);
+        // The cleanup sequence deletes every image (`d=A`), bands included, which is why
+        // `prev_rgba` must be cleared after it and why bands cannot share a screen with
+        // `emit_pixel_payloads`.
+        let cleanup = String::from_utf8_lossy(kitty_cleanup_sequence());
+        assert!(cleanup.contains(kitty_delete_all_sequence()));
+        let (cur, mut prev, _) = shown(GEOM);
+        prev.clear();
+        let mut out = Vec::new();
+        let sent = emit_kitty_dirty_bands(&mut out, &cur, &mut prev, GEOM).unwrap();
+        assert_eq!(sent.0, GEOM.rows);
+    }
+
+    #[test]
+    fn mismatched_frames_are_errors_not_panics() {
+        let (cur, mut prev, _) = shown(GEOM);
+        let mut out = Vec::new();
+        assert!(emit_kitty_dirty_bands(&mut out, &cur[4..], &mut prev, GEOM).is_err());
+        let resized = CanvasBandGeom { rows: 40, ..GEOM };
+        assert!(emit_kitty_dirty_bands(&mut out, &cur, &mut prev, resized).is_err());
+        let huge = CanvasBandGeom {
+            px_w: u32::MAX,
+            rows: u16::MAX,
+            cell_h: u16::MAX,
+            ..GEOM
+        };
+        assert!(emit_kitty_dirty_bands(&mut out, &cur, &mut prev, huge).is_err());
+        assert!(out.is_empty());
+        assert_eq!(prev, cur);
+        // An empty canvas sends nothing.
+        let empty = CanvasBandGeom { rows: 0, ..GEOM };
+        let sent = emit_kitty_dirty_bands(&mut out, &[], &mut Vec::new(), empty).unwrap();
+        assert_eq!(sent, (0, 0));
+
+        assert!(encode_png_rgba_fast(&[0; 15], 2, 2).is_err());
+        assert!(encode_png_rgba_fast(&[], 0, 0).is_err());
+        assert!(encode_kitty_band_rgba(&[0; 15], 2, 2, 1, 1, KITTY_BAND_ID_BASE).is_err());
+        assert!(encode_iterm2_rgba(&[0; 17], 2, 2, 1, 1).is_err());
+    }
+
+    #[test]
+    fn first_frame_sends_every_band_and_the_last_one_has_the_rows_left() {
+        let (cur, mut prev, out) = shown(GEOM);
+        assert_eq!(out.matches(HEAD).count(), 11);
+        for band in 0..10 {
+            let at = format!(
+                "\x1b[{};1H{HEAD}i={},c=110,r=4,C=1,m=",
+                band * 4 + 2,
+                4300 + band
+            );
+            assert!(out.contains(&at), "band {band}");
+        }
+        assert!(out.contains(&format!("\x1b[42;1H{HEAD}i=4310,c=110,r=1,C=1,m=")));
+        // The same frame again sends nothing.
+        let mut idle = Vec::new();
+        let sent = emit_kitty_dirty_bands(&mut idle, &cur, &mut prev, GEOM).unwrap();
+        assert_eq!((sent, idle.len()), ((0, 0), 0));
+    }
+
+    #[test]
+    fn one_changed_row_sends_one_band() {
+        let (rows, out) = touch(5);
+        assert_eq!((rows, out.matches("i=43").count()), (4, 1));
+        assert!(out.starts_with(&format!("\x1b[6;1H{HEAD}i=4301,c=110,r=4,C=1,m=")));
+
+        let (rows, out) = touch(40);
+        assert_eq!((rows, out.matches("i=43").count()), (1, 1));
+        assert!(out.starts_with(&format!("\x1b[42;1H{HEAD}i=4310,c=110,r=1,C=1,m=")));
+    }
+
+    #[test]
+    fn bands_are_placed_from_the_canvas_origin() {
+        let geom = CanvasBandGeom {
+            origin_col: 7,
+            origin_row: 3,
+            cols: 5,
+            rows: 6,
+            px_w: 10,
+            cell_h: 2,
+        };
+        let (_, _, out) = shown(geom);
+        assert_eq!(out.matches(HEAD).count(), 2);
+        assert!(out.starts_with(&format!("\x1b[4;8H{HEAD}i=4300,c=5,r=4,C=1,m=0;")));
+        assert!(out.contains(&format!("\x1b[8;8H{HEAD}i=4301,c=5,r=2,C=1,m=0;")));
+    }
+
+    #[test]
+    fn a_band_is_a_png_of_its_rows_in_chunks_of_4096() {
+        let (mut cur, mut prev, _) = shown(GEOM);
+        // Noise in rows 4..8 that does not compress into one chunk.
+        let mut seed = 1u32;
+        for byte in &mut cur[4 * ROW_BYTES..8 * ROW_BYTES] {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (seed >> 24) as u8;
+        }
+        let mut out = Vec::new();
+        emit_kitty_dirty_bands(&mut out, &cur, &mut prev, GEOM).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let chunks: Vec<(&str, &str)> = out
+            .split("\x1b_G")
+            .skip(1)
+            .map(|apc| apc.strip_suffix("\x1b\\").unwrap().split_once(';').unwrap())
+            .collect();
+        assert!(chunks.len() > 2);
+        let last = chunks.len() - 1;
+        for (n, (keys, data)) in chunks.iter().enumerate() {
+            let more = u8::from(n < last);
+            if n == 0 {
+                assert_eq!(
+                    *keys,
+                    format!("f=100,a=T,q=2,i=4301,c=110,r=4,C=1,m={more}")
+                );
+            } else {
+                assert_eq!(*keys, format!("q=2,m={more}"));
+            }
+            assert!(data.len() == 4096 || (n == last && data.len() <= 4096));
+        }
+        let data: String = chunks.iter().map(|(_, data)| *data).collect();
+        let band = image::load_from_memory(&B64_STANDARD.decode(data).unwrap())
+            .unwrap()
+            .into_rgba8();
+        assert_eq!((band.width(), band.height()), (GEOM.px_w, 80));
+        assert_eq!(band.as_raw()[..], cur[4 * ROW_BYTES..8 * ROW_BYTES]);
+    }
+
+    #[test]
+    fn sending_bands_marks_kitty_as_used_and_an_idle_frame_does_not() {
+        let _guard = GLOBAL_KITTY_TEST_LOCK.lock().unwrap();
+        reset_global_kitty_used();
+        let (cur, mut prev, _) = shown(GEOM);
+        assert!(was_global_kitty_used());
+
+        reset_global_kitty_used();
+        let mut idle = Vec::new();
+        emit_kitty_dirty_bands(&mut idle, &cur, &mut prev, GEOM).unwrap();
+        assert!(!was_global_kitty_used());
+    }
+
+    #[test]
+    fn iterm2_rgba_is_one_png_in_an_osc_1337_inline_file() {
+        let rgba: Vec<u8> = (0..6 * 4 * 4).map(|n| (n * 7) as u8).collect();
+        let osc = encode_iterm2_rgba(&rgba, 6, 4, 12, 3).unwrap();
+        let body = osc
+            .strip_prefix(
+                "\x1b]1337;File=inline=1;width=12;height=3;preserveAspectRatio=1;doNotMoveCursor=1:",
+            )
+            .and_then(|rest| rest.strip_suffix('\x07'))
+            .expect("OSC 1337 framing");
+        let png = B64_STANDARD.decode(body).unwrap();
+        assert_eq!(png, encode_png_rgba_fast(&rgba, 6, 4).unwrap());
+        let img = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!((img.width(), img.height()), (6, 4));
+        assert_eq!(img.as_raw()[..], rgba[..]);
+    }
 }

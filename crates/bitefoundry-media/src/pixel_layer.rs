@@ -29,6 +29,10 @@ pub const KITTY_CLEANUP_SEQUENCE: &[u8] = b"\x1b_Ga=d,d=i,i=4242,q=2\x1b\\\x1b_G
 
 static KITTY_USED_GLOBAL: AtomicBool = AtomicBool::new(false);
 
+/// Serializes tests that read or reset the process-global Kitty usage flag.
+#[cfg(test)]
+pub(crate) static GLOBAL_KITTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Returns the combined Kitty Graphics cleanup escape sequence (`d=i,i=4242` + `d=A`, `q=2` quiet).
 pub fn kitty_cleanup_sequence() -> &'static [u8] {
     KITTY_CLEANUP_SEQUENCE
@@ -608,7 +612,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
     use crate::protocol::{FitBox, TerminalGraphicsCaps};
@@ -617,8 +621,6 @@ mod tests {
         codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
         ImageBuffer, ImageEncoder, Rgba, RgbaImage,
     };
-
-    static GLOBAL_KITTY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_png(w: u32, h: u32) -> Vec<u8> {
         let img: RgbaImage =
