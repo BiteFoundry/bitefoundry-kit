@@ -23,6 +23,11 @@
 //! - [`cli`] (feature `cli`, optional): Adaptive single/multi-thread Tokio runtime selection,
 //!   fast-path version/help inspection, 8 MiB Windows debug stack guard, structured JSON error
 //!   envelopes, and inline/file/stdin text input.
+//! - [`desktop`] (feature `desktop`, optional): Validated URL and local-file opening in the
+//!   desktop's default app, PDF printing through the OS print handler, and headless/SSH detection
+//!   with a distinguishable [`desktop::DesktopError`].
+//! - [`watch`]: Synchronous `(mtime, len)` [`watch::FileStamp`] capture and a
+//!   [`watch::FileStampTracker`] for "changed on disk since load/save" checks.
 //!
 //! ```
 //! use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
@@ -53,6 +58,7 @@
 
 pub mod safe_text;
 pub mod util;
+pub mod watch;
 
 #[cfg(feature = "updater")]
 pub mod updater;
@@ -69,8 +75,16 @@ pub mod sync;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+#[cfg(feature = "desktop")]
+pub mod desktop;
+
 #[cfg(feature = "cli")]
 pub use cli::{read_required_text_input, read_text_input};
+#[cfg(feature = "desktop")]
+pub use desktop::{
+    can_launch_desktop, can_launch_desktop_with_env, open_external_url, open_local_file, print_pdf,
+    DesktopError,
+};
 pub use safe_text::{
     compose_hangul_nfd, escape_like, is_http_url, is_openable_url, is_windows_reserved_name,
     sanitize_filename, sanitize_filename_with_extra_forbidden, sanitize_terminal_inline,
@@ -80,3 +94,4 @@ pub use util::{
     canonicalize_existing_ancestor, constant_time_eq, create_unique_file, hex_encode,
     strip_verbatim_prefix, write_atomic_config, write_atomic_no_follow,
 };
+pub use watch::{FileStamp, FileStampTracker};
