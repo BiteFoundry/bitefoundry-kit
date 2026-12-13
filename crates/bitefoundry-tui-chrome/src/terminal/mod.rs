@@ -473,6 +473,9 @@ impl TerminalGuard {
     /// Toggles mouse capture live (e.g. `Alt+M`), suppressing or restoring Windows ConPTY
     /// QuickEdit mode alongside VT `?1003h` / `?1003l` sequences.
     pub fn set_mouse_capture(&self, enabled: bool) -> io::Result<()> {
+        if !enabled && !self.mouse_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut stdout = io::stdout();
         if enabled {
             execute!(stdout, EnableMouseCapture)?;
