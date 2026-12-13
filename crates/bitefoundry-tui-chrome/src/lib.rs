@@ -17,6 +17,10 @@
 //!   filtering (`is_actionable_key`), Windows European AltGr-safe character extraction
 //!   (`printable_text_char`), and in-app 2-beolsik Hangul composition for single-line inputs
 //!   (`HangulComposer`, `ComposeResult`, `edit_line`).
+//! - [`editor`]: [`Editor`] for inline Hangul composition, CJK-aware clicks, and
+//!   single-line or wrapped multiline drafts. Applications choose the IME toggle.
+//! - [`cell_diff`]: [`write_chrome`] emits changed terminal runs and [`fit_cols_with`]
+//!   clips and pads sanitized text to a display width.
 //! - [`frame`]: Single outer rounded hairline frame with border-embedded tabs & clickable
 //!   hints (`FrameStyles`, `FrameTab`, `FrameHint`, `FrameHeader`, `draw_rounded_frame`),
 //!   hairline section headers (`render_section_header`), pane dividers
@@ -146,7 +150,11 @@ pub mod ansi;
 #[forbid(unsafe_code)]
 pub mod cache;
 #[forbid(unsafe_code)]
+pub mod cell_diff;
+#[forbid(unsafe_code)]
 pub mod confirm;
+#[forbid(unsafe_code)]
+pub mod editor;
 #[forbid(unsafe_code)]
 pub mod frame;
 #[forbid(unsafe_code)]
@@ -169,10 +177,12 @@ pub use ansi::{lines_to_ansi_string, print_lines_with_pager, write_lines_ansi};
 pub use cache::{
     DualHasher, FrameLruCache, SegmentedLineStream, SegmentedLineStreamBuilder, SmallLru,
 };
+pub use cell_diff::{fit_cols_with, write_chrome};
 pub use confirm::{
     render_confirm_modal, render_confirm_modal_with_layout, ConfirmFriction, ConfirmModalLayout,
     ConfirmOutcome, ConfirmSpec,
 };
+pub use editor::Editor;
 pub use frame::{
     apply_backdrop_scrim, draw_borderless_top_bar, draw_elevated_card, draw_pane_header,
     draw_rounded_frame, draw_surface_chip, draw_surface_frame, draw_surface_pill, fill_surface,
