@@ -17,7 +17,8 @@ use ratatui_core::layout::Rect;
 
 use crate::cache::DecodedImageCache;
 use crate::protocol::{
-    erase_pixel_rect_sequence, ActivePixelGraphic, TerminalImageProtocol, KITTY_PREVIEW_IMAGE_ID,
+    erase_pixel_rect_sequence, write_tmux_passthrough, ActivePixelGraphic, TerminalImageProtocol,
+    KITTY_PREVIEW_IMAGE_ID,
 };
 
 /// Alias for [`ActivePixelGraphic`] representing a single desired or active pixel placement.
@@ -36,6 +37,28 @@ pub(crate) static GLOBAL_KITTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mute
 /// Returns the combined Kitty Graphics cleanup escape sequence (`d=i,i=4242` + `d=A`, `q=2` quiet).
 pub fn kitty_cleanup_sequence() -> &'static [u8] {
     KITTY_CLEANUP_SEQUENCE
+}
+
+/// Deletes one caller-owned Kitty image and frees its data. Batch deletes before flushing.
+pub fn delete_kitty_image_with_passthrough(
+    out: &mut impl io::Write,
+    id: u32,
+    passthrough: bool,
+) -> io::Result<()> {
+    let command = format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+    write_tmux_passthrough(out, command.as_bytes(), passthrough)
+}
+
+/// Finishes Kitty cleanup. In tmux the caller must first delete its own IDs with
+/// [`delete_kitty_image_with_passthrough`], since global cleanup would erase other panes.
+pub fn cleanup_kitty_graphics_with_passthrough(
+    out: &mut impl io::Write,
+    passthrough: bool,
+) -> io::Result<()> {
+    if !passthrough {
+        out.write_all(kitty_cleanup_sequence())?;
+    }
+    out.flush()
 }
 
 /// Records globally that Kitty graphics have been emitted during this process lifetime so panic
@@ -61,8 +84,7 @@ pub fn flush_kitty_cleanup_if_used<W: io::Write>(
     local_kitty_used: bool,
 ) -> io::Result<bool> {
     if local_kitty_used || was_global_kitty_used() {
-        writer.write_all(kitty_cleanup_sequence())?;
-        writer.flush()?;
+        cleanup_kitty_graphics_with_passthrough(writer, false)?;
         Ok(true)
     } else {
         Ok(false)

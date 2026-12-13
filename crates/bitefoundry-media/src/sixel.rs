@@ -6,7 +6,9 @@ use std::io;
 
 use anyhow::{ensure, Context, Result};
 
-use crate::protocol::{compute_sixel_safe_pixel_height, CanvasBandGeom, MAX_QUANT_LOOKUP_CACHE};
+use crate::protocol::{
+    compute_sixel_safe_pixel_height, write_tmux_passthrough, CanvasBandGeom, MAX_QUANT_LOOKUP_CACHE,
+};
 
 /// Integer Redmean perceptual color distance squared (emphasizes green/luminance accuracy).
 pub fn redmean_dist_sq(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> u32 {
@@ -97,6 +99,20 @@ pub fn emit_sixel_strip<W: io::Write>(
     geom: CanvasBandGeom,
     strip: SixelStrip,
 ) -> Result<usize> {
+    emit_sixel_strip_with_passthrough(out, cur_rgba, prev_rgba, geom, strip, false)
+}
+
+/// Writes a strip with pane-local cursor positions and independently decodable Sixel
+/// commands. Returns payload bytes including wrappers, excluding cursor movements.
+/// A failed write leaves the entire strip dirty for the next frame.
+pub fn emit_sixel_strip_with_passthrough<W: io::Write>(
+    out: &mut W,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+    strip: SixelStrip,
+    tmux_passthrough: bool,
+) -> Result<usize> {
     let row_bytes = frame_row_bytes(cur_rgba, geom)?;
     let strip_px_h = u32::from(strip.rows) * u32::from(geom.cell_h);
     ensure!(
@@ -107,14 +123,82 @@ pub fn emit_sixel_strip<W: io::Write>(
     let start = usize::from(strip.row0) * row_bytes;
     // `px_h <= rows * cell_h`, so the encoded span ends inside the strip's rows.
     let encoded_end = start + (strip.px_h as usize) * (row_bytes / usize::from(geom.cell_h));
-    let sixel = encode_canvas_strip(&cur_rgba[start..encoded_end], geom.px_w, strip.px_h);
-    out.write_all(geom.cursor_to_row(strip.row0).as_bytes())?;
-    out.write_all(sixel.as_bytes())?;
+    let rgba = &cur_rgba[start..encoded_end];
+    let written = if tmux_passthrough || std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
+        emit_tmux_sixel(out, rgba, geom, strip, tmux_passthrough)?
+    } else {
+        let sixel = encode_canvas_strip(rgba, geom.px_w, strip.px_h);
+        out.write_all(geom.cursor_to_row(strip.row0).as_bytes())?;
+        out.write_all(sixel.as_bytes())?;
+        sixel.len()
+    };
     // A `prev_rgba` of another size only happens with a strip that spans the whole canvas.
     prev_rgba.resize(cur_rgba.len(), 0);
     let end = start + usize::from(strip.rows) * row_bytes;
     prev_rgba[start..end].copy_from_slice(&cur_rgba[start..end]);
-    Ok(sixel.len())
+    Ok(written)
+}
+
+fn emit_tmux_sixel(
+    out: &mut impl io::Write,
+    rgba: &[u8],
+    geom: CanvasBandGeom,
+    strip: SixelStrip,
+    passthrough: bool,
+) -> Result<usize> {
+    // Keep the same palette across tiles. Each Sixel contains exactly two ESC bytes.
+    let (palette, indexed) = quantize_canvas_strip(rgba);
+    let overhead = if passthrough {
+        b"\x1bPtmux;\x1b\\".len() + 2
+    } else {
+        0
+    };
+    let band_h = u32::from(sixel_band_rows(geom.cell_h)) * u32::from(geom.cell_h);
+    let mut tiles = vec![(0, strip.px_h, 0, geom.px_w)];
+    let mut written = 0;
+    while let Some((y, h, x, w)) = tiles.pop() {
+        let sixel = encode_sixel_indexed_slice(
+            &palette,
+            &indexed,
+            geom.px_w as usize,
+            x as usize,
+            y as usize,
+            w as usize,
+            h as usize,
+        );
+        if sixel.len() + overhead > 512 * 1024 {
+            // Split at a common cell and six-pixel boundary. A very wide single
+            // band can still exceed the budget, so divide it at a column instead.
+            if h > band_h {
+                let cut = (h / 2 / band_h).max(1) * band_h;
+                tiles.push((y + cut, h - cut, x, w));
+                tiles.push((y, cut, x, w));
+            } else {
+                let cols = u32::from(geom.cols);
+                ensure!(
+                    cols > 0 && geom.px_w.is_multiple_of(cols),
+                    "cannot split Sixel at column boundary"
+                );
+                let cell_w = geom.px_w / cols;
+                ensure!(w > cell_w, "Sixel cell band exceeds tmux buffer");
+                let cut = w / cell_w / 2 * cell_w;
+                tiles.push((y, h, x + cut, w - cut));
+                tiles.push((y, h, x, cut));
+            }
+            continue;
+        }
+        let row = u32::from(geom.origin_row) + u32::from(strip.row0) + y / u32::from(geom.cell_h);
+        let col = u32::from(geom.origin_col)
+            + if x == 0 {
+                0
+            } else {
+                x / (geom.px_w / u32::from(geom.cols))
+            };
+        write!(out, "\x1b[{};{}H", row + 1, col + 1)?;
+        write_tmux_passthrough(out, sixel.as_bytes(), passthrough)?;
+        written += sixel.len() + overhead;
+    }
+    Ok(written)
 }
 
 fn frame_row_bytes(cur_rgba: &[u8], geom: CanvasBandGeom) -> Result<usize> {
@@ -300,9 +384,14 @@ fn exact_palette(flat_rgba: &[u8], pixel_count: usize) -> Option<(Vec<Rgb>, Vec<
 
 fn encode_canvas_strip(rgba: &[u8], width: u32, height: u32) -> String {
     let (w, h) = (width as usize, height as usize);
+    let (palette, indexed) = quantize_canvas_strip(rgba);
+    encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h)
+}
+
+fn quantize_canvas_strip(rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
     let pixels = rgba.as_chunks::<4>().0;
     if let Some((palette, indexed)) = exact_palette(rgba, pixels.len()) {
-        return encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h);
+        return (palette, indexed);
     }
 
     let runs = || pixels.chunk_by(|a, b| a[..3] == b[..3]);
@@ -383,7 +472,7 @@ fn encode_canvas_strip(rgba: &[u8], width: u32, height: u32) -> String {
         indexed.resize(indexed.len() + run.len(), idx);
     }
     let palette = compact_palette(&palette, &used, &mut indexed);
-    encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h)
+    (palette, indexed)
 }
 
 fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> {

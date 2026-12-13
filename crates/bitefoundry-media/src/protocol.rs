@@ -1,6 +1,7 @@
 //! Core protocol enums, sizing contracts, cell-pixel math, color conversion, and cache keys.
 
 use std::fmt::{self, Write as _};
+use std::io;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use ratatui_core::{layout::Rect, style::Color};
 /// `TEAMS_IMAGE_PROTOCOL` fallback, and `SHAREPOINT_*` overrides `ONEDRIVE_*`.
 pub const ENV_PROTOCOL_KEYS: &[&str] = &[
     "BITEFOUNDRY_IMAGE_PROTOCOL",
+    "DOCX_IMAGE_PROTOCOL",
     "OBSIDIAN_IMAGE_PROTOCOL",
     "ATLASSIAN_IMAGE_PROTOCOL",
     "OUTLOOK_IMAGE_PROTOCOL",
@@ -25,6 +27,7 @@ pub const ENV_PROTOCOL_KEYS: &[&str] = &[
 /// Environment variables checked in precedence order for cell pixel size (`WxH`) overrides.
 pub const ENV_CELL_PX_KEYS: &[&str] = &[
     "BITEFOUNDRY_CELL_PIXEL_SIZE",
+    "DOCX_CELL_PIXEL_SIZE",
     "OBSIDIAN_CELL_PIXEL_SIZE",
     "ATLASSIAN_CELL_PIXEL_SIZE",
     "OUTLOOK_CELL_PIXEL_SIZE",
@@ -69,8 +72,29 @@ pub const MAX_QUANT_LOOKUP_CACHE: usize = 16_384;
 
 pub(crate) const MAX_ITERM2_RAW_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+pub(crate) const PROBE_TIMEOUT_SSH: Duration = Duration::from_millis(800);
 pub(crate) const MAX_HALFBLOCK_COLS: u32 = 512;
 pub(crate) const MAX_HALFBLOCK_SUBROWS: u32 = 2048;
+
+/// Writes one terminal command, doubling each ESC once inside a tmux DCS.
+/// Emit pane-local cursor movements separately before calling this function.
+pub fn write_tmux_passthrough(
+    out: &mut impl io::Write,
+    raw: &[u8],
+    passthrough: bool,
+) -> io::Result<()> {
+    if !passthrough {
+        return out.write_all(raw);
+    }
+    out.write_all(b"\x1bPtmux;")?;
+    for part in raw.split_inclusive(|&byte| byte == 0x1b) {
+        out.write_all(part)?;
+        if part.last() == Some(&0x1b) {
+            out.write_all(b"\x1b")?;
+        }
+    }
+    out.write_all(b"\x1b\\")
+}
 
 /// Terminal image rendering protocol preference (`auto` detects Kitty / iTerm2 / Sixel / Halfblock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
