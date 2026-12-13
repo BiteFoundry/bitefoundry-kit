@@ -5,9 +5,9 @@ use std::io::IsTerminal;
 use std::time::Duration;
 
 use crate::protocol::{
-    compute_rounded_cell_px, ImageProtocolPreference, TerminalGraphicsCaps,
+    compute_rounded_cell_px, write_tmux_passthrough, ImageProtocolPreference, TerminalGraphicsCaps,
     TerminalGraphicsProtocol, TerminalImageProtocol, DEFAULT_FALLBACK_CELL_PX, ENV_CELL_PX_KEYS,
-    ENV_PROTOCOL_KEYS, PROBE_TIMEOUT,
+    ENV_PROTOCOL_KEYS, PROBE_TIMEOUT, PROBE_TIMEOUT_SSH,
 };
 
 /// Resolves terminal graphics protocol and cell pixel dimensions without writing queries to stdin/stdout.
@@ -31,94 +31,191 @@ pub fn detect_stdout_protocol() -> TerminalGraphicsProtocol {
     detect_graphics_caps_auto().protocol.into()
 }
 
-/// Timeout-bounded (~150ms) active terminal graphics & cell-pixel probing.
-///
-/// Must be called once on TUI startup while raw mode is active (before `EventStream` starts reading stdin).
-/// Queries:
-/// - `CSI 16 t` (`\x1b[6;<h>;<w>t`) for exact cell pixel dimensions
-/// - `CSI 14 t` (`\x1b[4;<h>;<w>t`) window pixel dimensions fallback
-/// - Kitty Graphics query (`a=q`) and DA1 (`\x1b[c`) for Sixel (`;4`) when `pref == Auto` and env detection
-///   did not already identify a pixel protocol.
-pub fn probe_terminal_graphics_caps(pref: ImageProtocolPreference) -> TerminalGraphicsCaps {
-    let mut caps = detect_graphics_caps(pref);
+const CELL_QUERY: &str = "\x1b[16t";
+const NATIVE_QUERY: &str = "\x1b[16t\x1b[c";
+const PROTOCOL_QUERY: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[>0q\x1b[c";
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return caps;
-    }
-
-    let get_env = |k: &str| std::env::var(k).ok();
-    let is_mux =
-        non_empty_env(&get_env, "TMUX").is_some() || non_empty_env(&get_env, "STY").is_some();
-    let has_env_override = ENV_PROTOCOL_KEYS
-        .iter()
-        .find_map(|k| non_empty_env(&get_env, k))
-        .and_then(|raw| ImageProtocolPreference::parse_str(&raw))
-        .is_some_and(|p| p != ImageProtocolPreference::Auto);
-
-    let need_proto = pref == ImageProtocolPreference::Auto
-        && !has_env_override
-        && !is_mux
-        && caps.protocol == TerminalImageProtocol::Halfblock;
-
-    if caps.cell_px_exact && !need_proto {
-        return caps;
-    }
-
-    // When already probing the protocol, prefer a direct 16t measurement over the window grid.
-    let need_cell_px = !caps.cell_px_exact || resolve_cell_pixel_size_with(get_env).is_none();
-    let mut query = String::with_capacity(96);
-    if need_cell_px {
-        query.push_str("\x1b[16t\x1b[14t");
-    }
-    if need_proto {
-        query.push_str("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
-    }
-    // Always end with DA1 sentinel so responsive terminals let us exit the probe loop immediately.
-    query.push_str("\x1b[c");
-
-    let reply = write_and_read_terminal_probe(&query, PROBE_TIMEOUT);
-    let term_size = crossterm::terminal::size().ok();
-    apply_terminal_probe_reply(&mut caps, &reply, need_cell_px, need_proto, term_size);
-    caps
+fn env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
-/// Refreshes `caps.cell_px` after a terminal resize (e.g. DPI monitor move or font zoom).
-///
-/// - On Unix: uses synchronous `TIOCGWINSZ` (`crossterm::terminal::window_size`) without touching stdin.
-/// - On Windows: runs a single `CSI 16t/14t + DA1` probe (caller must drop any active `EventStream`
-///   first and re-apply mouse capture afterward).
-///
-/// Returns `true` when `caps.cell_px` or `caps.cell_px_exact` changed.
+fn is_ssh_env(get_env: &impl Fn(&str) -> Option<String>) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|key| non_empty_env(get_env, key).is_some())
+}
+
+fn probe_timeout(ssh: bool) -> Duration {
+    if ssh {
+        PROBE_TIMEOUT_SSH
+    } else {
+        PROBE_TIMEOUT
+    }
+}
+
+fn can_probe() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Probes while the caller owns raw terminal input. Only native Sixel is used inside tmux.
+pub fn probe_terminal_graphics_caps(pref: ImageProtocolPreference) -> TerminalGraphicsCaps {
+    probe(pref, false).0
+}
+
+/// Returns the capabilities and whether graphics commands must use tmux passthrough.
+/// Call with exclusive access to raw input before starting or resuming the event reader.
+pub fn probe_terminal_graphics_caps_with_passthrough(
+    pref: ImageProtocolPreference,
+) -> (TerminalGraphicsCaps, bool) {
+    probe(pref, true)
+}
+
+fn probe(pref: ImageProtocolPreference, allow_passthrough: bool) -> (TerminalGraphicsCaps, bool) {
+    let mut caps = detect_graphics_caps(pref);
+    let tmux = non_empty_env(&env, "TMUX").is_some();
+    let screen = non_empty_env(&env, "STY").is_some();
+    if screen || tmux {
+        caps.protocol = TerminalImageProtocol::Halfblock;
+    }
+    if screen || !can_probe() {
+        return (caps, false);
+    }
+
+    let pref = protocol_override(&env).unwrap_or(pref);
+    let need_cell_px = resolve_cell_pixel_size_with(env).is_none();
+    let timeout = probe_timeout(is_ssh_env(&env));
+    if tmux {
+        let passthrough = probe_tmux(
+            &mut caps,
+            pref,
+            need_cell_px,
+            allow_passthrough,
+            timeout,
+            write_and_read_terminal_probe,
+        );
+        return (caps, passthrough);
+    }
+
+    let need_proto =
+        pref == ImageProtocolPreference::Auto && caps.protocol == TerminalImageProtocol::Halfblock;
+    if !caps.cell_px_exact || need_proto {
+        let mut query = String::new();
+        if need_cell_px {
+            query.push_str("\x1b[16t\x1b[14t");
+        }
+        query.push_str(if need_proto { PROTOCOL_QUERY } else { "\x1b[c" });
+        let reply = write_and_read_terminal_probe(&query, timeout, da1_reply_complete);
+        apply_terminal_probe_reply(
+            &mut caps,
+            &reply,
+            need_cell_px,
+            need_proto,
+            crossterm::terminal::size().ok(),
+        );
+    }
+    (caps, false)
+}
+
+fn probe_tmux(
+    caps: &mut TerminalGraphicsCaps,
+    pref: ImageProtocolPreference,
+    need_cell_px: bool,
+    allow_passthrough: bool,
+    timeout: Duration,
+    mut exchange: impl FnMut(&str, Duration, fn(&[u8]) -> bool) -> String,
+) -> bool {
+    use ImageProtocolPreference::{Auto, Halfblock, Sixel};
+    if pref == Halfblock {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    // Reserve time for the outer terminal even when tmux ignores the native query.
+    let native = exchange(
+        NATIVE_QUERY,
+        if allow_passthrough {
+            timeout / 2
+        } else {
+            timeout
+        },
+        da1_reply_complete,
+    );
+    apply_terminal_probe_reply(caps, &native, need_cell_px, false, None);
+    if matches!(pref, Auto | Sixel) && parse_da1_has_sixel(native.as_bytes()) {
+        caps.protocol = TerminalImageProtocol::Sixel;
+        return false;
+    }
+    let remaining = timeout.saturating_sub(start.elapsed());
+    if !allow_passthrough || remaining.is_zero() {
+        return false;
+    }
+
+    // A DA1 can arrive before Kitty. Only the highest-priority reply can finish early.
+    let query = wrapped_query(&format!("{CELL_QUERY}{PROTOCOL_QUERY}"));
+    let outer = exchange(&query, remaining, |buf| {
+        parse_kitty_query_ok(buf) && da1_reply_complete(buf)
+    });
+    // Without a completed native DA1 a late response could still belong to tmux.
+    let Some(protocol) = reply_protocol(&outer, da1_reply_complete(native.as_bytes())) else {
+        return false;
+    };
+    caps.protocol = if pref == Auto {
+        protocol
+    } else {
+        protocol_from_pref(pref)
+    };
+    apply_terminal_probe_reply(caps, &outer, need_cell_px, false, None);
+    true
+}
+
+fn wrapped_query(query: &str) -> String {
+    let mut bytes = Vec::new();
+    write_tmux_passthrough(&mut bytes, query.as_bytes(), true).expect("writing to Vec");
+    String::from_utf8(bytes).expect("ASCII query")
+}
+
+/// Refreshes cell size after resize or zoom. Pause the input reader before active probing.
+/// Returns whether the dimensions or their exactness changed.
 pub fn refresh_cell_pixel_size(caps: &mut TerminalGraphicsCaps) -> bool {
+    refresh_cell_pixel_size_with_passthrough(caps, false)
+}
+
+/// Refreshes cell geometry using the same transport as the initial probe.
+/// Never divide an outer window's pixel size by a tmux pane's grid.
+pub fn refresh_cell_pixel_size_with_passthrough(
+    caps: &mut TerminalGraphicsCaps,
+    tmux_passthrough: bool,
+) -> bool {
+    let prev = (caps.cell_px, caps.cell_px_exact);
     if let (px, true) = detect_cell_pixel_size() {
-        let changed = caps.cell_px != px || !caps.cell_px_exact;
         caps.cell_px = px;
         caps.cell_px_exact = true;
-        return changed;
+    } else if can_probe() && non_empty_env(&env, "STY").is_none() {
+        let timeout = probe_timeout(is_ssh_env(&env));
+        let (reply, grid) = if tmux_passthrough {
+            (
+                write_and_read_terminal_probe(&wrapped_query(CELL_QUERY), timeout, |buf| {
+                    parse_csi_cell_size_reply(buf).is_some()
+                }),
+                None,
+            )
+        } else if non_empty_env(&env, "TMUX").is_some() {
+            (
+                write_and_read_terminal_probe(NATIVE_QUERY, timeout, da1_reply_complete),
+                None,
+            )
+        } else {
+            (
+                write_and_read_terminal_probe(
+                    "\x1b[16t\x1b[14t\x1b[c",
+                    timeout,
+                    da1_reply_complete,
+                ),
+                crossterm::terminal::size().ok(),
+            )
+        };
+        apply_terminal_probe_reply(caps, &reply, true, false, grid);
     }
-
-    #[cfg(windows)]
-    {
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-            return false;
-        }
-        let get_env = |k: &str| std::env::var(k).ok();
-        let is_mux =
-            non_empty_env(&get_env, "TMUX").is_some() || non_empty_env(&get_env, "STY").is_some();
-        if is_mux {
-            return false;
-        }
-        let prev = (caps.cell_px, caps.cell_px_exact);
-        let reply = write_and_read_terminal_probe("\x1b[16t\x1b[14t\x1b[c", PROBE_TIMEOUT);
-        let term_size = crossterm::terminal::size().ok();
-        apply_terminal_probe_reply(caps, &reply, true, false, term_size);
-        (caps.cell_px, caps.cell_px_exact) != prev
-    }
-
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    (caps.cell_px, caps.cell_px_exact) != prev
 }
 
 pub(crate) fn apply_terminal_probe_reply(
@@ -142,16 +239,45 @@ pub(crate) fn apply_terminal_probe_reply(
         if let Some(px) = measured {
             caps.cell_px = px;
             caps.cell_px_exact = true;
+        } else if !caps.cell_px_exact {
+            if let Some(px) =
+                term_size.and_then(|(cols, rows)| parse_csi_win_size_reply(bytes, cols, rows))
+            {
+                caps.cell_px = px;
+            }
         }
     }
 
     if need_proto {
-        if parse_kitty_query_ok(bytes) {
-            caps.protocol = TerminalImageProtocol::Kitty;
-        } else if parse_da1_has_sixel(bytes) {
-            caps.protocol = TerminalImageProtocol::Sixel;
+        if let Some(protocol) = reply_protocol(reply, true) {
+            caps.protocol = protocol;
         }
     }
+}
+
+fn reply_protocol(reply: &str, trust_da1: bool) -> Option<TerminalImageProtocol> {
+    if parse_kitty_query_ok(reply.as_bytes()) {
+        return Some(TerminalImageProtocol::Kitty);
+    }
+    for frame in reply.split("\x1bP>|").skip(1) {
+        let Some((version, _)) = frame.split_once("\x1b\\") else {
+            continue;
+        };
+        if version.chars().any(char::is_control) {
+            continue;
+        }
+        let name = version
+            .trim()
+            .split([' ', '('])
+            .next()?
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "iterm2" | "rio" | "mintty" | "hyper" => return Some(TerminalImageProtocol::ITerm2),
+            "kitty" | "ghostty" | "wezterm" => return Some(TerminalImageProtocol::Kitty),
+            _ => {}
+        }
+    }
+    (trust_da1 && parse_da1_has_sixel(reply.as_bytes())).then_some(TerminalImageProtocol::Sixel)
 }
 
 /// Parses a `CSI 16 t` terminal reply (`\x1b[6;<height>;<width>t`) into `(cell_width_px, cell_height_px)`.
@@ -294,7 +420,11 @@ pub(crate) fn da1_reply_complete(buf: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-fn write_and_read_terminal_probe(query: &str, timeout: Duration) -> String {
+fn write_and_read_terminal_probe(
+    query: &str,
+    timeout: Duration,
+    complete: fn(&[u8]) -> bool,
+) -> String {
     use std::io::Write as _;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
@@ -336,15 +466,21 @@ fn write_and_read_terminal_probe(query: &str, timeout: Duration) -> String {
             revents: 0,
         };
         let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
         if rc <= 0 || (pfd.revents & POLLIN) == 0 {
             break;
         }
         let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
         if n <= 0 {
             break;
         }
         out.extend_from_slice(&chunk[..n as usize]);
-        if da1_reply_complete(&out) {
+        if complete(&out) {
             break;
         }
     }
@@ -353,12 +489,20 @@ fn write_and_read_terminal_probe(query: &str, timeout: Duration) -> String {
 }
 
 #[cfg(windows)]
-fn write_and_read_terminal_probe(query: &str, timeout: Duration) -> String {
-    crate::win_console::write_and_read_windows_probe(query, timeout, da1_reply_complete)
+fn write_and_read_terminal_probe(
+    query: &str,
+    timeout: Duration,
+    complete: fn(&[u8]) -> bool,
+) -> String {
+    crate::win_console::write_and_read_windows_probe(query, timeout, complete)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn write_and_read_terminal_probe(_query: &str, _timeout: Duration) -> String {
+fn write_and_read_terminal_probe(
+    _query: &str,
+    _timeout: Duration,
+    _complete: fn(&[u8]) -> bool,
+) -> String {
     String::new()
 }
 
@@ -386,20 +530,18 @@ pub fn resolve_protocol_from_env_map(
     resolve_protocol_with(pref, |k| env.get(k).map(|v| (*v).to_string()))
 }
 
+fn protocol_override(get_env: &impl Fn(&str) -> Option<String>) -> Option<ImageProtocolPreference> {
+    ENV_PROTOCOL_KEYS.iter().find_map(|key| {
+        ImageProtocolPreference::parse_str(&get_env(key)?)
+            .filter(|pref| *pref != ImageProtocolPreference::Auto)
+    })
+}
+
 fn resolve_protocol_with<F>(pref: ImageProtocolPreference, get_env: F) -> TerminalImageProtocol
 where
     F: Fn(&str) -> Option<String>,
 {
-    for key in ENV_PROTOCOL_KEYS {
-        if let Some(raw) = non_empty_env(&get_env, key) {
-            if let Some(parsed) = ImageProtocolPreference::parse_str(&raw) {
-                if parsed != ImageProtocolPreference::Auto {
-                    return protocol_from_pref(parsed);
-                }
-            }
-        }
-    }
-
+    let pref = protocol_override(&get_env).unwrap_or(pref);
     if pref != ImageProtocolPreference::Auto {
         return protocol_from_pref(pref);
     }
@@ -493,15 +635,22 @@ fn grid_cell_px(width: u32, height: u32, cols: u16, rows: u16) -> Option<(u16, u
 }
 
 fn detect_cell_pixel_size() -> ((u16, u16), bool) {
-    if let Some(parsed) = resolve_cell_pixel_size_with(|k| std::env::var(k).ok()) {
-        return (parsed, true);
-    }
-    if let Ok(ws) = crossterm::terminal::window_size() {
-        if let Some(px) = grid_cell_px(ws.width as u32, ws.height as u32, ws.columns, ws.rows) {
-            return (px, true);
+    let px = passive_cell_px(&env, || crossterm::terminal::window_size().ok());
+    (px.unwrap_or(DEFAULT_FALLBACK_CELL_PX), px.is_some())
+}
+
+fn passive_cell_px(
+    get_env: &impl Fn(&str) -> Option<String>,
+    window: impl FnOnce() -> Option<crossterm::terminal::WindowSize>,
+) -> Option<(u16, u16)> {
+    resolve_cell_pixel_size_with(get_env).or_else(|| {
+        // OpenSSH can report a synthetic 640x480 grid even when it divides exactly.
+        if is_ssh_env(get_env) {
+            return None;
         }
-    }
-    (DEFAULT_FALLBACK_CELL_PX, false)
+        let ws = window()?;
+        grid_cell_px(ws.width as u32, ws.height as u32, ws.columns, ws.rows)
+    })
 }
 
 pub(crate) fn resolve_cell_pixel_size_with<F>(get_env: F) -> Option<(u16, u16)>
@@ -531,6 +680,149 @@ pub(crate) fn parse_cell_pixel_size(raw: &str) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_ignores_synthetic_window_but_honors_explicit_size() {
+        let synthetic = || {
+            Some(crossterm::terminal::WindowSize {
+                width: 640,
+                height: 480,
+                columns: 80,
+                rows: 24,
+            })
+        };
+        for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            let remote = |k: &str| (k == key).then(|| "session".to_string());
+            assert_eq!(
+                probe_timeout(is_ssh_env(&remote)),
+                Duration::from_millis(800)
+            );
+            assert_eq!(passive_cell_px(&remote, synthetic), None);
+            let explicit = |k: &str| {
+                if k == "DOCX_CELL_PIXEL_SIZE" {
+                    Some("11x21".into())
+                } else {
+                    remote(k)
+                }
+            };
+            assert_eq!(passive_cell_px(&explicit, synthetic), Some((11, 21)));
+        }
+        let local = |_: &str| Some(" ".into());
+        assert_eq!(
+            probe_timeout(is_ssh_env(&local)),
+            Duration::from_millis(150)
+        );
+        assert_eq!(passive_cell_px(&local, synthetic), Some((8, 20)));
+    }
+
+    #[test]
+    fn xtversion_requires_complete_known_name_and_yields_to_kitty_ok() {
+        use TerminalImageProtocol::{ITerm2, Kitty, Sixel};
+        for name in [
+            "iTerm2", "Rio", "mintty", "Hyper", "kitty", "ghostty", "WezTerm",
+        ] {
+            let version = format!("\x1bP>|{name}(1.2.3)\x1b\\\x1b[?62;4c");
+            let expected = if matches!(name, "kitty" | "ghostty" | "WezTerm") {
+                Kitty
+            } else {
+                ITerm2
+            };
+            assert_eq!(reply_protocol(&version, true), Some(expected));
+            assert_eq!(
+                reply_protocol(&format!("{version}\x1b_Gi=31;OK\x1b\\"), true),
+                Some(Kitty)
+            );
+        }
+        for reply in [
+            "\x1bP>|kitty",
+            "\x1bP>|kitty 1\x1b[?62c\x1b\\",
+            "\x1bP>|Hyperion\x1b\\",
+            "iTerm2\x1b\\",
+        ] {
+            assert_eq!(reply_protocol(reply, true), None);
+        }
+        assert_eq!(
+            reply_protocol("\x1bP>|unknown\x1b\\\x1b[?62;4c", true),
+            Some(Sixel)
+        );
+    }
+
+    #[test]
+    fn tmux_separates_native_and_wrapped_replies_within_one_budget() {
+        use ImageProtocolPreference as Pref;
+        use TerminalImageProtocol::{Halfblock, ITerm2, Kitty, Sixel};
+        let native = "\x1b[6;18;9t\x1b[?62;4c";
+        let plain = "\x1b[?62;14c";
+        let kitty = "\x1b[?62;4c\x1b[6;24;12t\x1b_Gi=31;OK\x1b\\";
+        let iterm = "\x1bP>|iTerm2 3.5\x1b\\";
+        for (pref, allow, first, second, expected) in [
+            (Pref::Auto, true, native, None, (Sixel, false)),
+            (Pref::Sixel, true, native, None, (Sixel, false)),
+            (Pref::Auto, false, native, None, (Sixel, false)),
+            (Pref::Kitty, false, plain, None, (Halfblock, false)),
+            (Pref::Auto, true, plain, Some(kitty), (Kitty, true)),
+            (Pref::Auto, true, plain, Some(iterm), (ITerm2, true)),
+            (Pref::Auto, true, plain, Some(native), (Sixel, true)),
+            (Pref::Sixel, true, plain, Some(native), (Sixel, true)),
+            (Pref::Kitty, true, native, Some(kitty), (Kitty, true)),
+            (Pref::Iterm2, true, native, Some(iterm), (ITerm2, true)),
+            (Pref::Kitty, true, native, Some(""), (Halfblock, false)),
+            (Pref::Auto, true, plain, Some(""), (Halfblock, false)),
+            (
+                Pref::Auto,
+                true,
+                plain,
+                Some("\x1b[6;20;10t"),
+                (Halfblock, false),
+            ),
+            (
+                Pref::Auto,
+                true,
+                "",
+                Some("\x1b[?62;4c"),
+                (Halfblock, false),
+            ),
+            (
+                Pref::Auto,
+                true,
+                plain,
+                Some("\x1b_Gi=31;OK"),
+                (Halfblock, false),
+            ),
+        ] {
+            let mut caps = TerminalGraphicsCaps::default();
+            let mut calls = 0;
+            let wrapped = probe_tmux(
+                &mut caps,
+                pref,
+                true,
+                allow,
+                PROBE_TIMEOUT_SSH,
+                |query, wait, complete| {
+                    calls += 1;
+                    assert!(wait <= PROBE_TIMEOUT_SSH);
+                    if calls == 1 {
+                        assert_eq!(query, "\x1b[16t\x1b[c");
+                        assert!(complete(plain.as_bytes()));
+                        return first.to_owned();
+                    }
+                    assert_eq!(query, "\x1bPtmux;\x1b\x1b[16t\x1b\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\x1b\\\x1b\x1b[>0q\x1b\x1b[c\x1b\\");
+                    for end in 0..kitty.len() {
+                        assert!(!complete(&kitty.as_bytes()[..end]));
+                    }
+                    assert!(complete(kitty.as_bytes()));
+                    second.unwrap().to_owned()
+                },
+            );
+            assert_eq!(calls, 1 + usize::from(second.is_some()));
+            assert_eq!((caps.protocol, wrapped), expected);
+            if second == Some(kitty) {
+                assert_eq!((caps.cell_px, caps.cell_px_exact), ((12, 24), true));
+            } else if first == native {
+                assert_eq!((caps.cell_px, caps.cell_px_exact), ((9, 18), true));
+            }
+        }
+    }
 
     #[test]
     fn test_parse_cell_pixel_size_and_env_precedence() {
@@ -596,6 +888,11 @@ mod tests {
             apply_terminal_probe_reply(target, uneven, true, false, Some((100, 50)));
         }
         assert!(!initial.cell_px_exact);
+        assert_eq!(initial.cell_px, (16, 20));
+        let mut pane = TerminalGraphicsCaps::default();
+        apply_terminal_probe_reply(&mut pane, window, true, false, None);
+        assert_eq!(pane, TerminalGraphicsCaps::default());
+        apply_terminal_probe_reply(&mut caps, "", true, false, grid);
         assert_eq!((caps.cell_px, caps.cell_px_exact), ((15, 30), true));
     }
 

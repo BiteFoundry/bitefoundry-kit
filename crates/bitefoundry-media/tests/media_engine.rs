@@ -9,6 +9,125 @@ use image::{
 };
 use ratatui_core::{layout::Rect, style::Color};
 
+#[test]
+fn docx_env_uses_first_valid_non_auto_override() {
+    let mut vars = HashMap::from([
+        ("BITEFOUNDRY_IMAGE_PROTOCOL", "invalid"),
+        ("DOCX_IMAGE_PROTOCOL", "kitty"),
+        ("TEAMS_IMAGE_PROTOCOL", "sixel"),
+        ("TMUX", "session"),
+    ]);
+    let resolve = |vars: &HashMap<&str, &str>| {
+        resolve_protocol_from_env_map(ImageProtocolPreference::Iterm2, vars)
+    };
+    assert_eq!(resolve(&vars), TerminalImageProtocol::Kitty);
+    vars.insert("BITEFOUNDRY_IMAGE_PROTOCOL", "auto");
+    assert_eq!(resolve(&vars), TerminalImageProtocol::Kitty);
+    vars.insert("DOCX_IMAGE_PROTOCOL", "auto");
+    assert_eq!(resolve(&vars), TerminalImageProtocol::Sixel);
+    vars.insert("BITEFOUNDRY_IMAGE_PROTOCOL", "halfblock");
+    assert_eq!(resolve(&vars), TerminalImageProtocol::Halfblock);
+}
+
+#[test]
+fn tmux_byte_writer_and_kitty_cleanup_are_pane_scoped() {
+    let raw = b"\x1b\x1b\xff\x00\x1b\\";
+    let mut out = Vec::new();
+    write_tmux_passthrough(&mut out, raw, false).unwrap();
+    assert_eq!(out, raw);
+    out.clear();
+    write_tmux_passthrough(&mut out, raw, true).unwrap();
+    assert_eq!(out, b"\x1bPtmux;\x1b\x1b\x1b\x1b\xff\x00\x1b\x1b\\\x1b\\");
+    out.clear();
+    delete_kitty_image_with_passthrough(&mut out, 4312, true).unwrap();
+    cleanup_kitty_graphics_with_passthrough(&mut out, true).unwrap();
+    assert_eq!(
+        out,
+        b"\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=4312,q=2\x1b\x1b\\\x1b\\"
+    );
+    out.clear();
+    cleanup_kitty_graphics_with_passthrough(&mut out, false).unwrap();
+    assert_eq!(out, kitty_cleanup_sequence());
+}
+
+#[test]
+fn tmux_sixel_splits_at_cells_and_retries_the_whole_strip_after_io_failure() {
+    let geom = CanvasBandGeom {
+        origin_row: 2,
+        origin_col: 7,
+        cols: 128,
+        rows: 12,
+        px_w: 1024,
+        cell_h: 20,
+    };
+    let mut state = 31u32;
+    let frame: Vec<_> = (0..1024 * 240)
+        .flat_map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let x = (state >> 24) as u8;
+            [x, 255 - x, x, 255]
+        })
+        .collect();
+    let mut prev = vec![0; frame.len()];
+    let strip = compute_dirty_sixel_strip(&frame, &prev, geom)
+        .unwrap()
+        .unwrap();
+    let mut out = Vec::new();
+    let len =
+        emit_sixel_strip_with_passthrough(&mut out, &frame, &mut prev, geom, strip, true).unwrap();
+    assert_eq!(prev, frame);
+    let text = std::str::from_utf8(&out).unwrap();
+    let mut row = 3;
+    let mut payload = 0;
+    let mut chunks = 0;
+    for part in text.split("\x1b[").skip(1) {
+        let (cup, dcs) = part.split_once('H').unwrap();
+        assert_eq!(cup, format!("{row};8"));
+        assert!(dcs.len() <= 512 * 1024);
+        assert!(dcs.ends_with("\x1b\x1b\\\x1b\\"));
+        let header = dcs
+            .strip_prefix("\x1bPtmux;\x1b\x1bP0;1;q\"1;1;1024;")
+            .unwrap();
+        let h = header.split_once('#').unwrap().0.parse::<u16>().unwrap();
+        assert_eq!(h % 60, 0);
+        row += h / geom.cell_h;
+        payload += dcs.len();
+        chunks += 1;
+    }
+    assert!(chunks > 1);
+    assert_eq!(row, 15);
+    assert_eq!(payload, len);
+
+    prev.fill(0);
+    let mut partial = vec![0; text.rfind("\x1b[").unwrap() + 10];
+    assert!(emit_sixel_strip_with_passthrough(
+        &mut partial.as_mut_slice(),
+        &frame,
+        &mut prev,
+        geom,
+        strip,
+        true
+    )
+    .is_err());
+    assert!(prev.iter().all(|&b| b == 0));
+    assert_eq!(
+        compute_dirty_sixel_strip(&frame, &prev, geom).unwrap(),
+        Some(strip)
+    );
+    assert!(emit_sixel_strip(
+        &mut [0u8; 12].as_mut_slice(),
+        &frame,
+        &mut prev,
+        geom,
+        strip
+    )
+    .is_err());
+    assert!(prev.iter().all(|&b| b == 0));
+    emit_sixel_strip_with_passthrough(&mut std::io::sink(), &frame, &mut prev, geom, strip, true)
+        .unwrap();
+    assert_eq!(prev, frame);
+}
+
 fn encode_test_png(img: &DynamicImage) -> Vec<u8> {
     let mut out = Vec::new();
     let rgba = img.to_rgba8();

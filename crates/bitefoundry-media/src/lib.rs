@@ -42,24 +42,26 @@ pub use kitty::{
     KITTY_BAND_ID_BASE, KITTY_BAND_ROWS,
 };
 pub use pixel_layer::{
-    cached_pixel_payload_len, clamp_pixel_rect, clamp_pixel_rect_above_status, emit_pixel_payloads,
-    erase_pixel_plan, flush_kitty_cleanup_if_used, format_pixel_crop_key, kitty_cleanup_sequence,
-    mark_always_update_rects, mark_global_kitty_used, parse_pixel_key, reconcile_and_emit_pixels,
-    reset_global_kitty_used, resolve_cached_pixel_payload, rewrite_kitty_image_id,
-    was_global_kitty_used, ParsedPixelKey, PixelLayerTracker, PixelPlacement,
-    PixelReconcileOutcome, PixelReconcilePlan, KITTY_CLEANUP_SEQUENCE,
+    cached_pixel_payload_len, clamp_pixel_rect, clamp_pixel_rect_above_status,
+    cleanup_kitty_graphics_with_passthrough, delete_kitty_image_with_passthrough,
+    emit_pixel_payloads, erase_pixel_plan, flush_kitty_cleanup_if_used, format_pixel_crop_key,
+    kitty_cleanup_sequence, mark_always_update_rects, mark_global_kitty_used, parse_pixel_key,
+    reconcile_and_emit_pixels, reset_global_kitty_used, resolve_cached_pixel_payload,
+    rewrite_kitty_image_id, was_global_kitty_used, ParsedPixelKey, PixelLayerTracker,
+    PixelPlacement, PixelReconcileOutcome, PixelReconcilePlan, KITTY_CLEANUP_SEQUENCE,
 };
 pub use probe::{
     detect_graphics_caps, detect_graphics_caps_auto, detect_stdout_protocol, is_stackbite_env,
     is_stackbite_env_with, parse_csi_cell_size_reply, parse_csi_win_size_reply,
     parse_da1_has_sixel, parse_kitty_query_ok, probe_terminal_graphics_caps,
-    refresh_cell_pixel_size, resolve_protocol_from_env_map,
+    probe_terminal_graphics_caps_with_passthrough, refresh_cell_pixel_size,
+    refresh_cell_pixel_size_with_passthrough, resolve_protocol_from_env_map,
 };
 pub use protocol::{
     cell_px_from_window_px, color_to_rgb, compute_rounded_cell_px, compute_sixel_safe_pixel_height,
     erase_pixel_rect_sequence, preview_cache_key, preview_image_cache_key,
-    preview_image_cache_key_for_fit, ActivePixelGraphic, CanvasBandGeom, FitBox,
-    ImageProtocolPreference, KittyFitAxis, TerminalGraphicsCaps, TerminalGraphicsProtocol,
+    preview_image_cache_key_for_fit, write_tmux_passthrough, ActivePixelGraphic, CanvasBandGeom,
+    FitBox, ImageProtocolPreference, KittyFitAxis, TerminalGraphicsCaps, TerminalGraphicsProtocol,
     TerminalImageProtocol, DEFAULT_FALLBACK_CELL_PX, DEFAULT_MAX_IMAGE_CACHE_ENTRIES,
     DEFAULT_PREVIEW_BG_RGB, ENV_CELL_PX_KEYS, ENV_PROTOCOL_KEYS, KITTY_PREVIEW_IMAGE_ID,
     MAX_IMAGE_CACHE_BYTES, MAX_QUANT_LOOKUP_CACHE, MAX_RENDER_PX_H, MAX_RENDER_PX_W,
@@ -72,8 +74,8 @@ pub use render::{
     render_halfblocks, render_halfblocks_with_bg, RenderedTerminalImage,
 };
 pub use sixel::{
-    compute_dirty_sixel_strip, emit_sixel_strip, encode_sixel_rgba, redmean_dist_sq,
-    sixel_band_rows, SixelStrip,
+    compute_dirty_sixel_strip, emit_sixel_strip, emit_sixel_strip_with_passthrough,
+    encode_sixel_rgba, redmean_dist_sq, sixel_band_rows, SixelStrip,
 };
 pub use sniff::{
     decode_data_image_uri, fonts_ready, is_image_attachment, is_image_mime_or_name,
