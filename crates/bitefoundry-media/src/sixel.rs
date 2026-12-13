@@ -107,7 +107,7 @@ pub fn emit_sixel_strip<W: io::Write>(
     let start = usize::from(strip.row0) * row_bytes;
     // `px_h <= rows * cell_h`, so the encoded span ends inside the strip's rows.
     let encoded_end = start + (strip.px_h as usize) * (row_bytes / usize::from(geom.cell_h));
-    let sixel = encode_sixel_rgba(&cur_rgba[start..encoded_end], geom.px_w, strip.px_h);
+    let sixel = encode_canvas_strip(&cur_rgba[start..encoded_end], geom.px_w, strip.px_h);
     out.write_all(geom.cursor_to_row(strip.row0).as_bytes())?;
     out.write_all(sixel.as_bytes())?;
     // A `prev_rgba` of another size only happens with a strip that spans the whole canvas.
@@ -253,6 +253,9 @@ fn write_sixel_rle(masks: &[u8], out: &mut String) {
     }
 }
 
+type Rgb = (u8, u8, u8);
+const HIST_LEN: usize = 32_768;
+
 #[derive(Clone, Copy)]
 struct ColorBucket {
     r_avg: u8,
@@ -273,17 +276,11 @@ pub(crate) fn quantize_rgba_to_256(
     (palette, indexed)
 }
 
-pub(crate) fn quantize_rgba_to_256_with_stats(
-    flat_rgba: &[u8],
-    width: usize,
-    height: usize,
-) -> (Vec<(u8, u8, u8)>, Vec<u8>, usize) {
-    let pixel_count = width.saturating_mul(height);
+fn exact_palette(flat_rgba: &[u8], pixel_count: usize) -> Option<(Vec<Rgb>, Vec<u8>)> {
     // Fast lossless path when the image uses <= 256 distinct RGB colors.
     let mut exact_map: HashMap<u32, u8> = HashMap::with_capacity(256);
     let mut exact_palette: Vec<(u8, u8, u8)> = Vec::with_capacity(256);
     let mut indexed = Vec::with_capacity(pixel_count);
-    let mut overflow = false;
 
     for px in flat_rgba.as_chunks::<4>().0.iter().take(pixel_count) {
         let key = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
@@ -295,30 +292,113 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
             exact_palette.push((px[0], px[1], px[2]));
             indexed.push(idx);
         } else {
-            overflow = true;
-            break;
+            return None;
+        }
+    }
+    Some((exact_palette, indexed))
+}
+
+fn encode_canvas_strip(rgba: &[u8], width: u32, height: u32) -> String {
+    let (w, h) = (width as usize, height as usize);
+    let pixels = rgba.as_chunks::<4>().0;
+    if let Some((palette, indexed)) = exact_palette(rgba, pixels.len()) {
+        return encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h);
+    }
+
+    let runs = || pixels.chunk_by(|a, b| a[..3] == b[..3]);
+    let percent = |v: u8| (100 * v as usize + 127) / 255;
+    let mut grays = [false; 101];
+    let mut counts = HashMap::<Rgb, u32>::new();
+    for run in runs() {
+        let [r, g, b, _] = run[0];
+        if r == g && g == b {
+            grays[percent(r)] = true;
+        } else {
+            *counts.entry((r, g, b)).or_default() += run.len() as u32;
         }
     }
 
-    if !overflow {
-        return (exact_palette, indexed, 0);
+    // Reserve common fills before grouping nearby shades of the same toolbar.
+    let threshold = pixels.len().div_ceil(256);
+    let mut fills: Vec<_> = counts
+        .iter()
+        .filter(|&(_, &n)| n as usize >= threshold)
+        .map(|(&rgb, &n)| (std::cmp::Reverse(n), rgb))
+        .collect();
+    fills.sort_unstable();
+    let mut palette = Vec::with_capacity(256);
+    let mut direct = HashMap::new();
+    for (_, rgb) in fills.into_iter().take(64) {
+        counts.remove(&rgb);
+        direct.insert(rgb, palette.len() as u8);
+        palette.push(rgb);
     }
 
+    let mut gray_index = [0; 101];
+    for (p, present) in grays.into_iter().enumerate() {
+        if present {
+            gray_index[p] = palette.len() as u8;
+            let v = ((p * 255 + 50) / 100) as u8;
+            palette.push((v, v, v));
+        }
+    }
+
+    // Pure grays and flat fills have already been removed from the histogram.
+    let mut slate = [[0u64; 4]; 51];
+    counts.retain(|&(r, g, b), &mut n| {
+        if r <= g && g <= b && b - r <= 31 {
+            let y = (54 * r as usize + 183 * g as usize + 19 * b as usize + 128) >> 8;
+            let bucket = &mut slate[(50 * y + 127) / 255];
+            for (sum, value) in bucket.iter_mut().zip([r, g, b, 1]) {
+                *sum += value as u64 * n as u64;
+            }
+            false
+        } else {
+            true
+        }
+    });
+    for [r, g, b, n] in slate.into_iter().filter(|bucket| bucket[3] > 0) {
+        palette.push(((r / n) as u8, (g / n) as u8, (b / n) as u8));
+    }
+    if !counts.is_empty() {
+        palette.extend(median_cut(counts.into_iter(), 256 - palette.len()));
+    }
+
+    // Map each run independently so quantization errors never spread to adjacent pixels.
+    let mut lut = vec![-1; HIST_LEN];
+    let mut lut_populated = 0;
+    let mut used = [false; 256];
+    let mut indexed = Vec::with_capacity(pixels.len());
+    for run in runs() {
+        let [r, g, b, _] = run[0];
+        let rgb = (r, g, b);
+        let idx = if r == g && g == b {
+            gray_index[percent(r)]
+        } else if let Some(&index) = direct.get(&rgb) {
+            index
+        } else {
+            find_nearest(&palette, rgb, &mut lut, &mut lut_populated)
+        };
+        used[idx as usize] = true;
+        indexed.resize(indexed.len() + run.len(), idx);
+    }
+    let palette = compact_palette(&palette, &used, &mut indexed);
+    encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h)
+}
+
+fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> {
     // Flat 32K (5-5-5) RGB histogram for median-cut over > 256 distinct colors (zero SipHash).
-    const HIST_LEN: usize = 32_768;
     let mut hist_count = vec![0u32; HIST_LEN];
     let mut hist_r = vec![0u64; HIST_LEN];
     let mut hist_g = vec![0u64; HIST_LEN];
     let mut hist_b = vec![0u64; HIST_LEN];
 
-    for px in flat_rgba.as_chunks::<4>().0.iter().take(pixel_count) {
-        let qkey = (((px[0] as usize) >> 3) << 10)
-            | (((px[1] as usize) >> 3) << 5)
-            | ((px[2] as usize) >> 3);
-        hist_count[qkey] += 1;
-        hist_r[qkey] += px[0] as u64;
-        hist_g[qkey] += px[1] as u64;
-        hist_b[qkey] += px[2] as u64;
+    for ((r, g, b), count) in hist {
+        let qkey = ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3);
+        hist_count[qkey] += count;
+        hist_r[qkey] += r as u64 * count as u64;
+        hist_g[qkey] += g as u64 * count as u64;
+        hist_b[qkey] += b as u64 * count as u64;
     }
 
     let mut buckets: Vec<ColorBucket> = Vec::with_capacity(2048);
@@ -345,7 +425,7 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
     let total_buckets = buckets.len();
     let mut boxes: Vec<(usize, usize)> = vec![(0, total_buckets)];
 
-    while boxes.len() < 256 {
+    while boxes.len() < slots {
         let mut best_box_idx = None;
         let mut best_score = 0u64;
         let mut best_channel = 0u8;
@@ -416,7 +496,7 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
         boxes.push((mid, end));
     }
 
-    let raw_palette: Vec<(u8, u8, u8)> = boxes
+    boxes
         .iter()
         .map(|&(start, end)| {
             let mut cnt = 0u64;
@@ -435,44 +515,59 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
                 sb.checked_div(cnt).unwrap_or(0) as u8,
             )
         })
-        .collect();
+        .collect()
+}
 
-    indexed.clear();
-    indexed.resize(pixel_count, 0);
-    // Direct lazily-populated 5-5-5 LUT (32,768 slots, `-1` = unpopulated) replaces O(W*H*256)
-    // linear scans and HashMap SipHash overhead with O(1) array indexing.
+fn find_nearest(raw_palette: &[Rgb], (r, g, b): Rgb, lut: &mut [i16], populated: &mut usize) -> u8 {
+    let r5 = (r as usize) >> 3;
+    let g5 = (g as usize) >> 3;
+    let b5 = (b as usize) >> 3;
+    let key = (r5 << 10) | (g5 << 5) | b5;
+    let cached = lut[key];
+    if cached >= 0 {
+        return cached as u8;
+    }
+    let cr = ((r5 << 3) | (r5 >> 2)) as u8;
+    let cg = ((g5 << 3) | (g5 >> 2)) as u8;
+    let cb = ((b5 << 3) | (b5 >> 2)) as u8;
+    let mut best_idx = 0u8;
+    let mut best_dist = u32::MAX;
+    for (pi, &(pr, pg, pb)) in raw_palette.iter().enumerate() {
+        let dist = redmean_dist_sq(cr, cg, cb, pr, pg, pb);
+        if dist < best_dist {
+            best_dist = dist;
+            best_idx = pi as u8;
+            if dist == 0 {
+                break;
+            }
+        }
+    }
+    lut[key] = best_idx as i16;
+    *populated += 1;
+    best_idx
+}
+
+pub(crate) fn quantize_rgba_to_256_with_stats(
+    flat_rgba: &[u8],
+    width: usize,
+    height: usize,
+) -> (Vec<Rgb>, Vec<u8>, usize) {
+    let pixel_count = width.saturating_mul(height);
+    if let Some((palette, indexed)) = exact_palette(flat_rgba, pixel_count) {
+        return (palette, indexed, 0);
+    }
+    let hist = flat_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(pixel_count)
+        .map(|&[r, g, b, _]| ((r, g, b), 1));
+    let raw_palette = median_cut(hist, 256);
+    let mut indexed = vec![0; pixel_count];
     let mut lut = vec![-1i16; HIST_LEN];
     let mut lut_populated = 0usize;
     let mut used = vec![false; raw_palette.len()];
-
-    let find_nearest = |r: u8, g: u8, b: u8, lut: &mut [i16], populated: &mut usize| -> u8 {
-        let r5 = (r as usize) >> 3;
-        let g5 = (g as usize) >> 3;
-        let b5 = (b as usize) >> 3;
-        let key = (r5 << 10) | (g5 << 5) | b5;
-        let cached = lut[key];
-        if cached >= 0 {
-            return cached as u8;
-        }
-        let cr = ((r5 << 3) | (r5 >> 2)) as u8;
-        let cg = ((g5 << 3) | (g5 >> 2)) as u8;
-        let cb = ((b5 << 3) | (b5 >> 2)) as u8;
-        let mut best_idx = 0u8;
-        let mut best_dist = u32::MAX;
-        for (pi, &(pr, pg, pb)) in raw_palette.iter().enumerate() {
-            let dist = redmean_dist_sq(cr, cg, cb, pr, pg, pb);
-            if dist < best_dist {
-                best_dist = dist;
-                best_idx = pi as u8;
-                if dist == 0 {
-                    break;
-                }
-            }
-        }
-        lut[key] = best_idx as i16;
-        *populated += 1;
-        best_idx
-    };
+    let mut nearest = |rgb| find_nearest(&raw_palette, rgb, &mut lut, &mut lut_populated);
 
     #[inline(always)]
     fn apply_q4_err(orig: u8, err_q4: i16) -> u8 {
@@ -517,7 +612,7 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
             // Flat-region guard: if pixel belongs to a solid UI panel whose color is already well
             // represented in the palette (Redmean dist <= 64), map directly without dither noise.
             let (idx, diffuse_err) = if is_flat_neighbor {
-                let orig_idx = find_nearest(orig_r, orig_g, orig_b, &mut lut, &mut lut_populated);
+                let orig_idx = nearest((orig_r, orig_g, orig_b));
                 let (pr, pg, pb) = raw_palette[orig_idx as usize];
                 if redmean_dist_sq(orig_r, orig_g, orig_b, pr, pg, pb) <= 64 {
                     (orig_idx, None)
@@ -528,7 +623,7 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
                     let q_idx = if r == orig_r && g == orig_g && b == orig_b {
                         orig_idx
                     } else {
-                        find_nearest(r, g, b, &mut lut, &mut lut_populated)
+                        nearest((r, g, b))
                     };
                     let (qr, qg, qb) = raw_palette[q_idx as usize];
                     let er = (r as i16 - qr as i16).clamp(-48, 48);
@@ -545,7 +640,7 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
                 let r = apply_q4_err(orig_r, ec_r);
                 let g = apply_q4_err(orig_g, ec_g);
                 let b = apply_q4_err(orig_b, ec_b);
-                let q_idx = find_nearest(r, g, b, &mut lut, &mut lut_populated);
+                let q_idx = nearest((r, g, b));
                 let (qr, qg, qb) = raw_palette[q_idx as usize];
                 let er = (r as i16 - qr as i16).clamp(-48, 48);
                 let eg = (g as i16 - qg as i16).clamp(-48, 48);
@@ -612,7 +707,14 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
     }
 
     let cache_len = lut_populated.min(MAX_QUANT_LOOKUP_CACHE);
+    (
+        compact_palette(&raw_palette, &used, &mut indexed),
+        indexed,
+        cache_len,
+    )
+}
 
+fn compact_palette(raw_palette: &[Rgb], used: &[bool], indexed: &mut [u8]) -> Vec<Rgb> {
     // Compact palette so every emitted `#idx;2;...` entry is actually referenced.
     let mut remap = vec![0u8; raw_palette.len()];
     let mut compact_palette = Vec::with_capacity(raw_palette.len());
@@ -622,11 +724,11 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
             compact_palette.push(color);
         }
     }
-    for idx in &mut indexed {
+    for idx in indexed {
         *idx = remap[*idx as usize];
     }
 
-    (compact_palette, indexed, cache_len)
+    compact_palette
 }
 
 #[cfg(test)]
@@ -806,6 +908,189 @@ mod tests {
         emit_sixel_strip(&mut out, &cur, &mut prev, GEOM, full).unwrap();
         assert!(out.starts_with(b"\x1b[3;4H\x1bP0;1;q\"1;1;16;120"));
         assert_eq!(prev, cur);
+    }
+
+    #[test]
+    fn canvas_ramps_no_diffusion() {
+        const W: usize = 512;
+        let bg = [20, 23, 31, 255];
+        let bar = [24, 28, 38, 255];
+        let shade = [217, 217, 217, 255];
+        let mut reference = Vec::new();
+        // Two fills plus 254/255 grays straddle the exact-palette boundary.
+        // Then add 512 photo colors to a single row and a full toolbar.
+        for (levels, rows) in [(254, 1), (255, 1), (256, 1), (256, 4)] {
+            let geom = CanvasBandGeom {
+                px_w: W as u32,
+                rows,
+                cell_h: 6,
+                ..GEOM
+            };
+            let mut cur = white(geom);
+            for (i, px) in cur.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = i % W;
+                let v = x.min(W - 1 - x).min(levels - 1) as u8;
+                *px = match i / W {
+                    0 => bg,
+                    1 => bar,
+                    2 => shade,
+                    3 => [v, v, v, 255],
+                    _ if levels < 256 => bg,
+                    4 => bg.map(|c| c + ((255 - c) as u16 * v as u16 / 255) as u8),
+                    5 => [x as u8, (x / 2) as u8, (x * 73) as u8, 255],
+                    _ => bar,
+                };
+            }
+            let strip = compute_dirty_sixel_strip(&cur, &[], geom).unwrap().unwrap();
+            let mut out = Vec::new();
+            emit_sixel_strip(&mut out, &cur, &mut Vec::new(), geom, strip).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let dcs = out.strip_prefix("\x1b[3;4H").unwrap();
+            let pixels = decode_strip(dcs, W, strip.px_h as usize);
+            if levels == 254 {
+                assert_eq!(dcs, encode_sixel_rgba(&cur, W as u32, strip.px_h));
+                reference.extend_from_slice(&pixels[..3 * W]);
+                assert_ne!(pixels[0], pixels[W]);
+                assert_eq!(pixels[2 * W], (85, 85, 85));
+            }
+            assert_eq!(&pixels[..3 * W], reference);
+            for (row, color) in
+                pixels
+                    .as_chunks::<W>()
+                    .0
+                    .iter()
+                    .zip([(8, 9, 12), (9, 11, 15), (85, 85, 85)])
+            {
+                assert!(row.iter().all(|&p| p == color));
+            }
+            for (x, &p) in pixels[3 * W..4 * W].iter().enumerate() {
+                let v = x.min(W - 1 - x).min(levels - 1);
+                let pct = ((100 * v + 127) / 255) as u8;
+                assert_eq!(p, (pct, pct, pct));
+            }
+            // Symmetric light/dark masks must map identically in either direction.
+            let mask = &pixels[4 * W..5 * W];
+            assert!(mask.iter().eq(mask.iter().rev()));
+        }
+
+        // Both slate colors share a luma bin. A 3:1 population gives blue 102.
+        let mut ramp: Vec<_> = (0..=255).flat_map(|v| [v, v, v, 255]).collect();
+        ramp.resize(256 * 6 * 4, 255);
+        ramp[1024..1036].copy_from_slice(&[80, 90, 100, 255].repeat(3));
+        ramp[1036..1040].copy_from_slice(&[80, 90, 108, 255]);
+        let pixels = decode_strip(&encode_canvas_strip(&ramp, 256, 6), 256, 6);
+        assert_eq!(&pixels[256..260], &[(31, 35, 40); 4]);
+    }
+
+    // Reconstruct the emitted percentage colors from palette definitions and six-bit RLE masks.
+    fn decode_strip(dcs: &str, w: usize, h: usize) -> Vec<Rgb> {
+        fn number(s: &mut &str) -> usize {
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            let (num, rest) = s.split_at(digits);
+            *s = rest;
+            num.parse().unwrap()
+        }
+        let body = dcs
+            .strip_prefix(&format!("\x1bP0;1;q\"1;1;{w};{h}#"))
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap();
+        let mut palette = Vec::new();
+        let mut pixels = vec![None; w * h];
+        let mut y = 0;
+        for mut part in body.split('#') {
+            let idx = number(&mut part);
+            if let Some(def) = part.strip_prefix(";2;") {
+                assert_eq!(idx, palette.len());
+                let values: Vec<u8> = def.split(';').map(|v| v.parse().unwrap()).collect();
+                palette.push((values[0], values[1], values[2]));
+                continue;
+            }
+            let mut x = 0;
+            while !part.is_empty() {
+                if part == "$" || part == "-" {
+                    y += if part == "-" { 6 } else { 0 };
+                    break;
+                }
+                let count = if let Some(rest) = part.strip_prefix('!') {
+                    part = rest;
+                    number(&mut part)
+                } else {
+                    1
+                };
+                let mask = part.as_bytes()[0] - 63;
+                part = &part[1..];
+                assert!(x + count <= w && mask < 64);
+                for dy in 0..6 {
+                    if mask & (1 << dy) != 0 {
+                        let start = (y + dy) * w + x;
+                        for pixel in &mut pixels[start..start + count] {
+                            assert!(pixel.replace(palette[idx]).is_none());
+                        }
+                    }
+                }
+                x += count;
+            }
+        }
+        assert!(palette.len() <= 256);
+        assert_eq!(y + 6, h);
+        pixels.into_iter().map(Option::unwrap).collect()
+    }
+
+    #[test]
+    fn strip_tail_and_idle() {
+        let mut seen = [false; 6];
+        for cell_h in 16..=20 {
+            for rows in 13..=18 {
+                let geom = CanvasBandGeom {
+                    rows,
+                    cell_h,
+                    ..GEOM
+                };
+                let h = usize::from(rows * cell_h);
+                seen[h % 6] = true;
+                let safe = h - h % 6;
+                let mut prev = white(geom);
+                let mut cur = prev.clone();
+                for row in [7, rows - 1] {
+                    let tail = row == rows - 1;
+                    let y = if tail {
+                        safe - 1
+                    } else {
+                        usize::from(row * cell_h)
+                    };
+                    cur[y * 16 * 4] = 0;
+                    if tail {
+                        cur[safe * 16 * 4..].fill(0);
+                    }
+                    let strip = compute_dirty_sixel_strip(&cur, &prev, geom)
+                        .unwrap()
+                        .unwrap();
+                    let band = sixel_band_rows(cell_h);
+                    assert_eq!(strip.row0, row / band * band);
+                    assert_eq!(strip.rows, band.min(rows - strip.row0));
+                    let top = usize::from(strip.row0 * cell_h);
+                    assert_eq!(top % 6, 0);
+                    let end = top + strip.px_h as usize;
+                    assert_eq!(end, (top + usize::from(band * cell_h)).min(safe));
+                    let mut out = Vec::new();
+                    emit_sixel_strip(&mut out, &cur, &mut prev, geom, strip).unwrap();
+                    let out = String::from_utf8(out).unwrap();
+                    let dcs = out
+                        .strip_prefix(&format!("\x1b[{};4H", strip.row0 + 3))
+                        .unwrap();
+                    let pixels = decode_strip(dcs, 16, end - top);
+                    assert_eq!(pixels[(y - top) * 16], (0, 100, 100));
+                    assert_eq!(prev, cur);
+                    let mut idle = Vec::new();
+                    if let Some(next) = compute_dirty_sixel_strip(&cur, &prev, geom).unwrap() {
+                        emit_sixel_strip(&mut idle, &cur, &mut prev, geom, next).unwrap();
+                    }
+                    assert!(idle.is_empty());
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 
     #[test]

@@ -435,6 +435,12 @@ mod tests {
         let mut out = Vec::new();
         emit_kitty_dirty_bands(&mut out, &cur, &mut prev, GEOM).unwrap();
         let out = String::from_utf8(out).unwrap();
+        let band = decode_band(&out, 4301, 110, 4);
+        assert_eq!((band.width(), band.height()), (GEOM.px_w, 80));
+        assert_eq!(band.as_raw()[..], cur[4 * ROW_BYTES..8 * ROW_BYTES]);
+    }
+
+    fn decode_band(out: &str, id: u32, cols: u16, rows: u16) -> image::RgbaImage {
         let chunks: Vec<(&str, &str)> = out
             .split("\x1b_G")
             .skip(1)
@@ -447,7 +453,7 @@ mod tests {
             if n == 0 {
                 assert_eq!(
                     *keys,
-                    format!("f=100,a=T,q=2,i=4301,c=110,r=4,C=1,m={more}")
+                    format!("f=100,a=T,q=2,i={id},c={cols},r={rows},C=1,m={more}")
                 );
             } else {
                 assert_eq!(*keys, format!("q=2,m={more}"));
@@ -455,11 +461,50 @@ mod tests {
             assert!(data.len() == 4096 || (n == last && data.len() <= 4096));
         }
         let data: String = chunks.iter().map(|(_, data)| *data).collect();
-        let band = image::load_from_memory(&B64_STANDARD.decode(data).unwrap())
-            .unwrap()
-            .into_rgba8();
-        assert_eq!((band.width(), band.height()), (GEOM.px_w, 80));
-        assert_eq!(band.as_raw()[..], cur[4 * ROW_BYTES..8 * ROW_BYTES]);
+        image::load_from_memory_with_format(
+            &B64_STANDARD.decode(data).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap()
+        .into_rgba8()
+    }
+
+    #[test]
+    fn png_matches_placement() {
+        let _guard = GLOBAL_KITTY_TEST_LOCK.lock().unwrap();
+        for (cw, ch) in [(8, 16), (9, 19), (12, 24), (15, 30)] {
+            let geom = CanvasBandGeom {
+                cols: 115,
+                rows: 5,
+                px_w: 115 * cw,
+                cell_h: ch,
+                ..GEOM
+            };
+            let row_bytes = geom.px_w as usize * ch as usize * 4;
+            let mut seed = 1u32;
+            let cur: Vec<_> = (0..5 * row_bytes)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let mut out = Vec::new();
+            emit_kitty_dirty_bands(&mut out, &cur, &mut Vec::new(), geom).unwrap();
+            let out = String::from_utf8(out).unwrap();
+            let mut bands = out.split("\x1b[").skip(1);
+            for (id, start, rows) in [(4300, 0, 4), (4301, 4, 1)] {
+                let band = decode_band(bands.next().unwrap(), id, geom.cols, rows);
+                assert_eq!(
+                    band.dimensions(),
+                    (u32::from(geom.cols) * cw, u32::from(rows * ch))
+                );
+                assert_eq!(
+                    band.as_raw()[..],
+                    cur[start * row_bytes..(start + rows as usize) * row_bytes]
+                );
+            }
+            assert!(bands.next().is_none());
+        }
     }
 
     #[test]
