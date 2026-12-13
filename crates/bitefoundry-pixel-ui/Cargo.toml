@@ -1,0 +1,18 @@
+[package]
+name = "bitefoundry-pixel-ui"
+version.workspace = true
+edition.workspace = true
+description = "Opt-in HiDPI drawing surfaces, glyph rendering, terminal image compositor and studio widgets for BiteFoundry TUI apps"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+bitefoundry-media = { workspace = true }
+bitefoundry-theme = { workspace = true }
+bitefoundry-tui-chrome = { workspace = true }
+bitefoundry-tui-mouse = { workspace = true }
+cosmic-text = "0.19"
+ratatui = { version = "0.30", default-features = false, features = ["layout-cache"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+unicode-width = "0.2"

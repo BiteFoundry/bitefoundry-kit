@@ -16,6 +16,7 @@ bitefoundry-auth = { path = "crates/bitefoundry-auth", version = "0.12.2", defau
 bitefoundry-html = { path = "crates/bitefoundry-html", version = "0.12.2", default-features = false }
 bitefoundry-mcp = { path = "crates/bitefoundry-mcp", version = "0.12.2" }
 bitefoundry-media = { path = "crates/bitefoundry-media", version = "0.12.2", default-features = false }
+bitefoundry-pixel-ui = { path = "crates/bitefoundry-pixel-ui", version = "0.12.2" }
 bitefoundry-runtime = { path = "crates/bitefoundry-runtime", version = "0.12.2", default-features = false }
 bitefoundry-serve = { path = "crates/bitefoundry-serve", version = "0.12.2" }
 bitefoundry-sqlite = { path = "crates/bitefoundry-sqlite", version = "0.12.2", default-features = false }
