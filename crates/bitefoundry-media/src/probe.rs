@@ -55,16 +55,17 @@ pub fn probe_terminal_graphics_caps(pref: ImageProtocolPreference) -> TerminalGr
         .and_then(|raw| ImageProtocolPreference::parse_str(&raw))
         .is_some_and(|p| p != ImageProtocolPreference::Auto);
 
-    let need_cell_px = !caps.cell_px_exact;
     let need_proto = pref == ImageProtocolPreference::Auto
         && !has_env_override
         && !is_mux
         && caps.protocol == TerminalImageProtocol::Halfblock;
 
-    if !need_cell_px && !need_proto {
+    if caps.cell_px_exact && !need_proto {
         return caps;
     }
 
+    // When already probing the protocol, prefer a direct 16t measurement over the window grid.
+    let need_cell_px = !caps.cell_px_exact || resolve_cell_pixel_size_with(get_env).is_none();
     let mut query = String::with_capacity(96);
     if need_cell_px {
         query.push_str("\x1b[16t\x1b[14t");
@@ -89,22 +90,11 @@ pub fn probe_terminal_graphics_caps(pref: ImageProtocolPreference) -> TerminalGr
 ///
 /// Returns `true` when `caps.cell_px` or `caps.cell_px_exact` changed.
 pub fn refresh_cell_pixel_size(caps: &mut TerminalGraphicsCaps) -> bool {
-    if let Some(px) = resolve_cell_pixel_size_with(|k| std::env::var(k).ok()) {
+    if let (px, true) = detect_cell_pixel_size() {
         let changed = caps.cell_px != px || !caps.cell_px_exact;
         caps.cell_px = px;
         caps.cell_px_exact = true;
         return changed;
-    }
-
-    if let Ok(ws) = crossterm::terminal::window_size() {
-        if let Some(px) =
-            compute_rounded_cell_px(ws.width as u32, ws.height as u32, ws.columns, ws.rows)
-        {
-            let changed = caps.cell_px != px || !caps.cell_px_exact;
-            caps.cell_px = px;
-            caps.cell_px_exact = true;
-            return changed;
-        }
     }
 
     #[cfg(windows)]
@@ -144,14 +134,14 @@ pub(crate) fn apply_terminal_probe_reply(
     let bytes = reply.as_bytes();
 
     if need_cell_px {
-        if let Some(px) = parse_csi_cell_size_reply(bytes) {
+        let measured = parse_csi_cell_size_reply(bytes).or_else(|| {
+            let (cols, rows) = term_size?;
+            let (w, h) = parse_window_pixels(bytes)?;
+            grid_cell_px(w, h, cols, rows)
+        });
+        if let Some(px) = measured {
             caps.cell_px = px;
             caps.cell_px_exact = true;
-        } else if let Some((cols, rows)) = term_size {
-            if let Some(px) = parse_csi_win_size_reply(bytes, cols, rows) {
-                caps.cell_px = px;
-                caps.cell_px_exact = true;
-            }
         }
     }
 
@@ -194,9 +184,11 @@ pub fn parse_csi_cell_size_reply(buf: &[u8]) -> Option<(u16, u16)> {
 /// Parses a `CSI 14 t` terminal reply (`\x1b[4;<win_h>;<win_w>t`) and divides by `(cols, rows)`
 /// using rounded division into `(cell_width_px, cell_height_px)`.
 pub fn parse_csi_win_size_reply(buf: &[u8], cols: u16, rows: u16) -> Option<(u16, u16)> {
-    if cols == 0 || rows == 0 {
-        return None;
-    }
+    let (w, h) = parse_window_pixels(buf)?;
+    compute_rounded_cell_px(w, h, cols, rows)
+}
+
+fn parse_window_pixels(buf: &[u8]) -> Option<(u32, u32)> {
     let mut i = 0;
     while i + 4 < buf.len() {
         if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'4' && buf[i + 3] == b';' {
@@ -207,8 +199,8 @@ pub fn parse_csi_win_size_reply(buf: &[u8], cols: u16, rows: u16) -> Option<(u16
                         if let (Ok(win_h), Ok(win_w)) =
                             (h_str.trim().parse::<u32>(), w_str.trim().parse::<u32>())
                         {
-                            if let Some(px) = compute_rounded_cell_px(win_w, win_h, cols, rows) {
-                                return Some(px);
+                            if win_w > 0 && win_h > 0 {
+                                return Some((win_w, win_h));
                             }
                         }
                     }
@@ -494,14 +486,18 @@ where
         .unwrap_or_default()
 }
 
+fn grid_cell_px(width: u32, height: u32, cols: u16, rows: u16) -> Option<(u16, u16)> {
+    let (cw, ch) = compute_rounded_cell_px(width, height, cols, rows)?;
+    (u32::from(cw) * u32::from(cols) == width && u32::from(ch) * u32::from(rows) == height)
+        .then_some((cw, ch))
+}
+
 fn detect_cell_pixel_size() -> ((u16, u16), bool) {
     if let Some(parsed) = resolve_cell_pixel_size_with(|k| std::env::var(k).ok()) {
         return (parsed, true);
     }
     if let Ok(ws) = crossterm::terminal::window_size() {
-        if let Some(px) =
-            compute_rounded_cell_px(ws.width as u32, ws.height as u32, ws.columns, ws.rows)
-        {
+        if let Some(px) = grid_cell_px(ws.width as u32, ws.height as u32, ws.columns, ws.rows) {
             return (px, true);
         }
     }
@@ -559,6 +555,48 @@ mod tests {
             resolve_cell_pixel_size_with(|k| cell_env.get(k).map(|v| (*v).to_string())),
             Some((14, 28))
         );
+    }
+
+    #[test]
+    fn wt_144dpi_replies() {
+        let cell = "\x1b[6;20;10t";
+        let window = "\x1b[4;720;1280t";
+        let da1 = "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c";
+        let grid = Some((128, 36));
+        let mut caps = TerminalGraphicsCaps::default();
+        apply_terminal_probe_reply(&mut caps, &format!("{cell}{window}{da1}"), true, true, grid);
+        assert_eq!(caps.protocol, TerminalImageProtocol::Sixel);
+        assert_eq!((caps.cell_px, caps.cell_px_exact), ((10, 20), true));
+        for reply in [cell, window] {
+            let mut single = TerminalGraphicsCaps::default();
+            apply_terminal_probe_reply(&mut single, reply, true, false, grid);
+            assert_eq!((single.cell_px, single.cell_px_exact), ((10, 20), true));
+        }
+        apply_terminal_probe_reply(
+            &mut caps,
+            &format!("{window}\x1b[6;30;15t"),
+            true,
+            false,
+            grid,
+        );
+        assert_eq!((caps.cell_px, caps.cell_px_exact), ((15, 30), true));
+        // An explicit override disables the cell query, even when probing the protocol.
+        apply_terminal_probe_reply(&mut caps, cell, false, true, grid);
+        assert_eq!(caps.cell_px, (15, 30));
+
+        let uneven = "\x1b[4;995;1590t";
+        assert_eq!(
+            parse_csi_win_size_reply(uneven.as_bytes(), 100, 50),
+            Some((16, 20))
+        );
+        assert_eq!(grid_cell_px(1590, 1000, 100, 50), None);
+        assert_eq!(grid_cell_px(1600, 995, 100, 50), None);
+        let mut initial = TerminalGraphicsCaps::default();
+        for target in [&mut initial, &mut caps] {
+            apply_terminal_probe_reply(target, uneven, true, false, Some((100, 50)));
+        }
+        assert!(!initial.cell_px_exact);
+        assert_eq!((caps.cell_px, caps.cell_px_exact), ((15, 30), true));
     }
 
     #[test]
