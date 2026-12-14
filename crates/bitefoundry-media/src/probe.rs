@@ -427,6 +427,17 @@ fn write_and_read_terminal_probe(
 ) -> String {
     use std::io::Write as _;
     use std::os::fd::AsRawFd;
+
+    let mut stdout = std::io::stdout();
+    if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
+        return String::new();
+    }
+
+    read_unix_probe(std::io::stdin().as_raw_fd(), timeout, complete)
+}
+
+#[cfg(unix)]
+fn read_unix_probe(fd: i32, timeout: Duration, complete: fn(&[u8]) -> bool) -> String {
     use std::time::Instant;
 
     #[repr(C)]
@@ -442,15 +453,9 @@ fn write_and_read_terminal_probe(
         fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     }
 
-    let mut stdout = std::io::stdout();
-    if stdout.write_all(query.as_bytes()).is_err() || stdout.flush().is_err() {
-        return String::new();
-    }
-
-    let fd = std::io::stdin().as_raw_fd();
     let deadline = Instant::now() + timeout;
     let mut out = Vec::with_capacity(256);
-    let mut chunk = [0u8; 256];
+    let mut byte = [0u8; 1];
 
     while out.len() < 4096 {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -472,14 +477,14 @@ fn write_and_read_terminal_probe(
         if rc <= 0 || (pfd.revents & POLLIN) == 0 {
             break;
         }
-        let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        let n = unsafe { read(fd, byte.as_mut_ptr().cast(), 1) };
         if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         if n <= 0 {
             break;
         }
-        out.extend_from_slice(&chunk[..n as usize]);
+        out.push(byte[0]);
         if complete(&out) {
             break;
         }
@@ -680,6 +685,26 @@ pub(crate) fn parse_cell_pixel_size(raw: &str) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_leaves_trailing_input_in_kernel_queue() {
+        use std::io::{Read, Write};
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        let reply = "\x1b[6;20;10t\x1b_Gi=31;OK\x1b\\\x1b[?1;4c";
+        let suffix = "1가hello\n";
+        tx.write_all(format!("{reply}{suffix}").as_bytes()).unwrap();
+        drop(tx);
+        assert_eq!(
+            read_unix_probe(rx.as_raw_fd(), Duration::from_secs(1), da1_reply_complete),
+            reply
+        );
+        let mut remaining = Vec::new();
+        rx.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, suffix.as_bytes());
+    }
 
     #[test]
     fn ssh_ignores_synthetic_window_but_honors_explicit_size() {
