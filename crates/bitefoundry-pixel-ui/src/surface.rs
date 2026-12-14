@@ -10,7 +10,8 @@ use cosmic_text::{
 use ratatui::layout::Rect;
 use std::sync::LazyLock;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, PixmapMut, Stroke, Transform,
+    FillRule, GradientStop, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, PixmapMut, Point,
+    Shader, SpreadMode, Stroke, Transform,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -201,6 +202,67 @@ fn paint([r, g, b, a]: Rgba) -> Paint<'static> {
     p
 }
 
+/// Interpolate stops along the line from `start` to `end`.
+pub fn linear_gradient(
+    start: [f32; 2],
+    end: [f32; 2],
+    stops: Vec<GradientStop>,
+    mode: SpreadMode,
+    transform: Transform,
+) -> Option<Shader<'static>> {
+    tiny_skia::LinearGradient::new(
+        Point::from_xy(start[0], start[1]),
+        Point::from_xy(end[0], end[1]),
+        stops,
+        mode,
+        transform,
+    )
+}
+
+/// Interpolate stops between two circles. Use the same center and a zero
+/// start radius for a simple radial gradient.
+pub fn radial_gradient(
+    start: [f32; 2],
+    start_radius: f32,
+    end: [f32; 2],
+    end_radius: f32,
+    stops: Vec<GradientStop>,
+    mode: SpreadMode,
+    transform: Transform,
+) -> Option<Shader<'static>> {
+    tiny_skia::RadialGradient::new(
+        Point::from_xy(start[0], start[1]),
+        start_radius,
+        Point::from_xy(end[0], end[1]),
+        end_radius,
+        stops,
+        mode,
+        transform,
+    )
+}
+
+/// Convert tightly packed straight RGBA8 to a premultiplied pixmap.
+/// Returns `None` for invalid dimensions or a mismatched byte count.
+pub fn rgba_to_premultiplied_pixmap(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<tiny_skia::Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    let len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != len {
+        return None;
+    }
+    let mut data = Vec::with_capacity(len);
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        let pixel = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        data.extend_from_slice(&[pixel.red(), pixel.green(), pixel.blue(), a]);
+    }
+    tiny_skia::Pixmap::from_vec(data, size)
+}
+
 fn rounded([x, y, w, h]: PxRect, radius: f32) -> Option<Path> {
     let rect = tiny_skia::Rect::from_xywh(x, y, w, h)?;
     let r = radius.min(w / 2.).min(h / 2.);
@@ -277,6 +339,44 @@ impl<'a> PixelSurface<'a> {
         };
         self.pix
             .stroke_path(path, &paint(color), &stroke, Transform::identity(), None);
+    }
+    /// Fill the transformed path through an optional surface-sized mask.
+    pub fn fill_path_transformed(
+        &mut self,
+        path: &Path,
+        paint: &Paint<'_>,
+        rule: FillRule,
+        transform: Transform,
+        clip: Option<&Mask>,
+    ) {
+        self.pix.fill_path(path, paint, rule, transform, clip);
+    }
+    /// Stroke the transformed path through an optional surface-sized mask.
+    pub fn stroke_path_transformed(
+        &mut self,
+        path: &Path,
+        paint: &Paint<'_>,
+        stroke: &Stroke,
+        transform: Transform,
+        clip: Option<&Mask>,
+    ) {
+        self.pix.stroke_path(path, paint, stroke, transform, clip);
+    }
+    /// Composite a premultiplied pixmap using a source-to-surface transform.
+    pub fn draw_pixmap(
+        &mut self,
+        pixmap: tiny_skia::PixmapRef<'_>,
+        transform: Transform,
+        quality: tiny_skia::FilterQuality,
+        opacity: f32,
+        clip: Option<&Mask>,
+    ) {
+        let paint = tiny_skia::PixmapPaint {
+            opacity: opacity.clamp(0.0, 1.0),
+            quality,
+            blend_mode: tiny_skia::BlendMode::SourceOver,
+        };
+        self.pix.draw_pixmap(0, 0, pixmap, &paint, transform, clip);
     }
     pub fn fill_rounded_rect(&mut self, rect: PxRect, radius: f32, color: Rgba) {
         if let Some(path) = rounded(rect, radius) {
@@ -699,6 +799,162 @@ mod tests {
 
     const BLACK: Rgba = [0, 0, 0, 255];
     const WHITE: Rgba = [255; 4];
+
+    #[test]
+    fn rotated_fill_moves_horizontal_bar_to_diagonal() {
+        let path = rounded([2., 6., 12., 4.], 0.).unwrap();
+        let render = |transform| {
+            let mut pixels = [WHITE; 16 * 16];
+            PixelSurface::new(pixels.as_flattened_mut(), 16, 16).fill_path_transformed(
+                &path,
+                &paint(BLACK),
+                FillRule::Winding,
+                transform,
+                None,
+            );
+            pixels
+        };
+        let horizontal = render(Transform::identity());
+        let diagonal = render(Transform::from_rotate_at(45., 8., 8.));
+        for i in [4, 11] {
+            assert_eq!(horizontal[i * 16 + i], WHITE);
+            assert_eq!(diagonal[i * 16 + i], BLACK);
+        }
+        for x in [3, 12] {
+            assert_eq!(horizontal[8 * 16 + x], BLACK);
+            assert_eq!(diagonal[8 * 16 + x], WHITE);
+        }
+    }
+
+    #[test]
+    fn translated_stroke_preserves_dashes_and_clips_in_surface_coordinates() {
+        let mut line = PathBuilder::new();
+        line.move_to(0., 0.);
+        line.line_to(16., 0.);
+        let stroke = Stroke {
+            width: 2.,
+            dash: tiny_skia::StrokeDash::new(vec![3., 2.], 0.),
+            ..Stroke::default()
+        };
+        let mut clip = Mask::new(16, 4).unwrap();
+        clip.data_mut().as_chunks_mut::<16>().0[2][..13].fill(255);
+        let mut pixels = [WHITE; 16 * 4];
+        PixelSurface::new(pixels.as_flattened_mut(), 16, 4).stroke_path_transformed(
+            &line.finish().unwrap(),
+            &paint(BLACK),
+            &stroke,
+            Transform::from_translate(0., 2.),
+            Some(&clip),
+        );
+        for (y, row) in pixels.as_chunks::<16>().0.iter().enumerate() {
+            for (x, &pixel) in row.iter().enumerate() {
+                let painted = y == 2 && x < 13 && x % 5 < 3;
+                assert_eq!(pixel, if painted { BLACK } else { WHITE }, "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_and_two_circle_gradients_interpolate_across_a_rect() {
+        let stops = vec![
+            GradientStop::new(0., tiny_skia::Color::from_rgba8(255, 0, 0, 255)),
+            GradientStop::new(1., tiny_skia::Color::from_rgba8(0, 0, 255, 255)),
+        ];
+        let mode = SpreadMode::Pad;
+        let linear = linear_gradient(
+            [0.5, 0.5],
+            [8.5, 0.5],
+            stops.clone(),
+            mode,
+            Transform::from_translate(1., 0.),
+        );
+        // The right edges of the two circles also pass through x = 1.5 and 9.5.
+        let radial = radial_gradient(
+            [0.5, 0.5],
+            1.,
+            [2.5, 0.5],
+            7.,
+            stops,
+            mode,
+            Transform::identity(),
+        );
+        let path = rounded([0., 0., 10., 8.], 0.).unwrap();
+        let render = |shader| {
+            let mut pixels = [WHITE; 10 * 8];
+            PixelSurface::new(pixels.as_flattened_mut(), 10, 8).fill_path_transformed(
+                &path,
+                &Paint {
+                    shader,
+                    ..Paint::default()
+                },
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixels
+        };
+        let linear = render(linear.unwrap());
+        let radial = render(radial.unwrap());
+        for row in [&linear, &radial] {
+            for (i, &[r, g, b, a]) in row[1..10].iter().enumerate() {
+                let blue = ((i * 255 + 4) / 8) as u8;
+                assert!(
+                    r.abs_diff(255 - blue) <= 1 && b.abs_diff(blue) <= 1,
+                    "stop {i}"
+                );
+                assert_eq!([g, a], [0, 255]);
+            }
+        }
+        assert_eq!(linear[72], linear[2]);
+        assert_eq!(radial[72], [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn straight_rgba_checks_size_and_premultiplies_once() {
+        for (w, h, len) in [
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 1, 3),
+            (1, 1, 5),
+            (u32::MAX, u32::MAX, 0),
+        ] {
+            assert!(rgba_to_premultiplied_pixmap(w, h, &[0; 5][..len]).is_none());
+        }
+        let rgba = [255, 127, 64, 128, 12, 34, 56, 0, 12, 34, 56, 255];
+        let pixmap = rgba_to_premultiplied_pixmap(3, 1, &rgba).unwrap();
+        assert_eq!(
+            pixmap.data(),
+            &[128, 64, 32, 128, 0, 0, 0, 0, 12, 34, 56, 255]
+        );
+    }
+
+    #[test]
+    fn scaled_rotated_pixmap_blends_only_inside_mask() {
+        let pixmap = rgba_to_premultiplied_pixmap(2, 1, &[255, 0, 0, 128, 0, 0, 255, 255]).unwrap();
+        // Rotate 90 degrees and double both axes, covering columns 1 and 2 in rows 1..5.
+        let transform = Transform::from_row(0., 2., -2., 0., 3., 1.);
+        let mut clip = Mask::new(4, 6).unwrap();
+        for row in clip.data_mut().as_chunks_mut::<4>().0 {
+            row[2] = 255;
+        }
+        let mut pixels = [WHITE; 4 * 6];
+        PixelSurface::new(pixels.as_flattened_mut(), 4, 6).draw_pixmap(
+            pixmap.as_ref(),
+            transform,
+            tiny_skia::FilterQuality::Nearest,
+            0.5,
+            Some(&clip),
+        );
+        let mut expected = [WHITE; 4 * 6];
+        for y in 1..5 {
+            expected[y * 4 + 2] = if y < 3 {
+                [255, 191, 191, 255]
+            } else {
+                [128, 128, 255, 255]
+            };
+        }
+        assert_eq!(pixels, expected);
+    }
 
     #[test]
     fn snapped_mask_and_transfer() {
