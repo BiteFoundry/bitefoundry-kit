@@ -61,9 +61,110 @@ where
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Writes `query` to stdout and reads ConPTY VT reply `KEY_EVENT` bytes until `is_complete`
-/// returns `true` or `timeout` elapses, draining any trailing reply events and restoring the
-/// console input mode via RAII.
+#[cfg(any(windows, test))]
+const KEY_EVENT: u16 = 0x0001;
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeyEventRecord {
+    b_key_down: i32,
+    w_repeat_count: u16,
+    w_virtual_key_code: u16,
+    w_virtual_scan_code: u16,
+    u_char: u16,
+    dw_control_key_state: u32,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+union InputEventUnion {
+    key_event: KeyEventRecord,
+    _pad: [u32; 4],
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputRecord {
+    event_type: u16,
+    _padding: u16,
+    event: InputEventUnion,
+}
+
+#[cfg(any(windows, test))]
+fn ascii_key(record: &InputRecord) -> Option<u8> {
+    if record.event_type != KEY_EVENT {
+        return None;
+    }
+    // SAFETY: KEY_EVENT selects the key_event member of INPUT_RECORD.
+    let key = unsafe { record.event.key_event };
+    (key.b_key_down != 0 && (1..=0x7f).contains(&key.u_char)).then_some(key.u_char as u8)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Default)]
+struct ProbeInput {
+    out: Vec<u8>,
+    frame: Vec<u8>,
+    pending: Vec<InputRecord>,
+}
+
+#[cfg(any(windows, test))]
+fn partition_probe_records(
+    records: &[InputRecord],
+    probe: &mut ProbeInput,
+    is_complete: impl Fn(&[u8]) -> bool,
+) -> (usize, Vec<InputRecord>) {
+    let mut put_back = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        let byte = ascii_key(record);
+        if probe.frame.is_empty() && byte != Some(0x1b) {
+            put_back.push(*record);
+            continue;
+        }
+        if byte == Some(0x1b)
+            && !probe.frame.starts_with(b"\x1b_G")
+            && !probe.frame.starts_with(b"\x1bP>|")
+        {
+            put_back.append(&mut probe.pending);
+            probe.frame.clear();
+        }
+        // Keep the original records until we can distinguish a reply from e.g. an arrow key.
+        probe.pending.push(*record);
+        let Some(byte) = byte else { continue };
+        probe.frame.push(byte);
+        let frame = probe.frame.as_slice();
+        let reply = match frame {
+            b"\x1b" | b"\x1b[" | b"\x1b_" | b"\x1bP" | b"\x1bP>" => continue,
+            [0x1b, b'[', b'?' | b'4' | b'6', ..] => match byte {
+                b'0'..=b'9' | b';' | b'?' => continue,
+                b'c' | b't' => true,
+                _ => false,
+            },
+            [0x1b, b'_', b'G', ..] | [0x1b, b'P', b'>', b'|', ..] => {
+                if byte != 7 && !frame.ends_with(b"\x1b\\") {
+                    continue;
+                }
+                true
+            }
+            _ => false,
+        };
+        if reply {
+            probe.out.extend_from_slice(frame);
+            probe.pending.retain(|r| ascii_key(r).is_none());
+        }
+        put_back.append(&mut probe.pending);
+        probe.frame.clear();
+        if reply && is_complete(&probe.out) {
+            return (i + 1, put_back);
+        }
+    }
+    (records.len(), put_back)
+}
+
+/// Reads only through the final reply record and restores console mode via RAII.
 #[cfg(windows)]
 pub(crate) fn write_and_read_windows_probe<F>(
     query: &str,
@@ -83,33 +184,6 @@ where
     const INVALID_HANDLE_VALUE: isize = -1;
     const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10i32 as u32
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
-    const KEY_EVENT: u16 = 0x0001;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct KeyEventRecord {
-        b_key_down: i32,
-        w_repeat_count: u16,
-        w_virtual_key_code: u16,
-        w_virtual_scan_code: u16,
-        u_char: u16,
-        dw_control_key_state: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    union InputEventUnion {
-        key_event: KeyEventRecord,
-        _pad: [u32; 4],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct InputRecord {
-        event_type: u16,
-        _padding: u16,
-        event: InputEventUnion,
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -142,6 +216,12 @@ where
             lp_buffer: *mut InputRecord,
             n_length: u32,
             lp_number_of_events_read: *mut u32,
+        ) -> i32;
+        fn WriteConsoleInputW(
+            h_console_input: isize,
+            lp_buffer: *const InputRecord,
+            n_length: u32,
+            lp_number_of_events_written: *mut u32,
         ) -> i32;
     }
 
@@ -192,7 +272,8 @@ where
     }
 
     let mut stdout = std::io::stdout();
-    execute_windows_probe_with_hooks(
+    let mut put_back = Vec::new();
+    let reply = execute_windows_probe_with_hooks(
         prev_mode,
         query,
         &mut stdout,
@@ -201,14 +282,14 @@ where
         },
         || {
             let deadline = Instant::now() + timeout;
-            let mut out = Vec::with_capacity(256);
+            let mut probe = ProbeInput::default();
             let mut records = [InputRecord {
                 event_type: 0,
                 _padding: 0,
                 event: InputEventUnion { _pad: [0; 4] },
             }; 64];
 
-            while out.len() < 4096 {
+            while probe.out.len() + probe.frame.len() < 4096 {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
@@ -224,78 +305,65 @@ where
                 if unsafe { GetNumberOfConsoleInputEvents(handle, &mut avail) } == 0 || avail == 0 {
                     break;
                 }
-                let to_read = (avail as usize).min(records.len()) as u32;
-                let mut read_count = 0u32;
-                if unsafe {
-                    ReadConsoleInputW(handle, records.as_mut_ptr(), to_read, &mut read_count)
-                } == 0
-                    || read_count == 0
-                {
-                    break;
-                }
-                for rec in &records[..read_count as usize] {
-                    if rec.event_type == KEY_EVENT {
-                        let ke = unsafe { rec.event.key_event };
-                        if ke.b_key_down != 0 && ke.u_char != 0 && ke.u_char <= 0x7f {
-                            out.push(ke.u_char as u8);
-                        }
-                    }
-                }
-                if is_complete(&out) {
-                    break;
-                }
-            }
-
-            // Non-blocking drain of any trailing KEY_EVENT bytes from the probe burst
-            // so nothing leaks into EventStream.
-            for _ in 0..8 {
-                if unsafe { WaitForSingleObject(handle, 0) } != WAIT_OBJECT_0 {
-                    break;
-                }
-                let mut avail = 0u32;
-                if unsafe { GetNumberOfConsoleInputEvents(handle, &mut avail) } == 0 || avail == 0 {
-                    break;
-                }
                 let to_peek = (avail as usize).min(records.len()) as u32;
-                let mut peeked = 0u32;
+                let mut peeked = 0;
                 if unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), to_peek, &mut peeked) }
                     == 0
                     || peeked == 0
                 {
                     break;
                 }
-                let key_prefix = records[..peeked as usize]
-                    .iter()
-                    .take_while(|rec| rec.event_type == KEY_EVENT)
-                    .count() as u32;
-                if key_prefix == 0 {
-                    break;
-                }
-                let mut read_count = 0u32;
+                let mut next = probe.clone();
+                let (count, saved) =
+                    partition_probe_records(&records[..peeked as usize], &mut next, &is_complete);
+                let mut read = 0;
                 if unsafe {
-                    ReadConsoleInputW(handle, records.as_mut_ptr(), key_prefix, &mut read_count)
+                    ReadConsoleInputW(handle, records.as_mut_ptr(), count as u32, &mut read)
                 } == 0
-                    || read_count == 0
+                    || read == 0
                 {
                     break;
                 }
-                for rec in &records[..read_count as usize] {
-                    if rec.event_type == KEY_EVENT {
-                        let ke = unsafe { rec.event.key_event };
-                        if ke.b_key_down != 0
-                            && ke.u_char != 0
-                            && ke.u_char <= 0x7f
-                            && out.len() < 4096
-                        {
-                            out.push(ke.u_char as u8);
-                        }
-                    }
+                // Commit only records actually removed from the queue.
+                if read as usize == count {
+                    probe = next;
+                    put_back.extend(saved);
+                } else {
+                    put_back.extend(
+                        partition_probe_records(
+                            &records[..read as usize],
+                            &mut probe,
+                            &is_complete,
+                        )
+                        .1,
+                    );
+                }
+                if is_complete(&probe.out) {
+                    break;
                 }
             }
-
-            out
+            put_back.append(&mut probe.pending);
+            probe.out
         },
-    )
+    );
+    let mut remaining = put_back.as_slice();
+    while !remaining.is_empty() {
+        let mut written = 0;
+        if unsafe {
+            WriteConsoleInputW(
+                handle,
+                remaining.as_ptr(),
+                remaining.len() as u32,
+                &mut written,
+            )
+        } == 0
+            || written == 0
+        {
+            break;
+        }
+        remaining = &remaining[written as usize..];
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -304,6 +372,98 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::probe::{da1_reply_complete, parse_csi_cell_size_reply, parse_kitty_query_ok};
+
+    fn keys(text: &str) -> Vec<InputRecord> {
+        text.encode_utf16()
+            .map(|u_char| InputRecord {
+                event_type: KEY_EVENT,
+                _padding: 0,
+                event: InputEventUnion {
+                    key_event: KeyEventRecord {
+                        b_key_down: 1,
+                        w_repeat_count: 1,
+                        w_virtual_key_code: 0,
+                        w_virtual_scan_code: 0,
+                        u_char,
+                        dw_control_key_state: 0,
+                    },
+                },
+            })
+            .collect()
+    }
+
+    fn key_text(records: &[InputRecord]) -> String {
+        let units: Vec<_> = records
+            .iter()
+            .map(|r| {
+                assert_eq!(r.event_type, KEY_EVENT);
+                unsafe { r.event.key_event.u_char }
+            })
+            .collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn da1_leaves_ascii_hangul_and_paste_untouched() {
+        let reply = "\x1b[?1;4c";
+        let suffix = "1가hello\n";
+        for prefix in ["", "가1", "1가"] {
+            let records = keys(&format!("{prefix}{reply}{suffix}"));
+            let mut probe = ProbeInput::default();
+            let (count, saved) = partition_probe_records(&records, &mut probe, da1_reply_complete);
+            assert_eq!(count, prefix.encode_utf16().count() + reply.len());
+            assert_eq!(probe.out, reply.as_bytes());
+            assert!(probe.pending.is_empty());
+            assert_eq!(key_text(&saved), prefix);
+            assert_eq!(key_text(&records[count..]), suffix);
+        }
+    }
+
+    #[test]
+    fn preserves_input_before_and_between_split_replies_once_in_order() {
+        let prefix = "가1\x1b[A\x1b[200~hello\n\x1b[201~\x1b";
+        let cell = "\x1b[6;20;10t";
+        let version = "\x1bP>|kitty(1.0)\x1b\\";
+        let records = keys(&format!("{prefix}{cell}{version}2\x1b[?1;가4c3"));
+        let mut saved = Vec::new();
+        let mut probe = ProbeInput::default();
+        for record in &records[..records.len() - 1] {
+            let (count, user) = partition_probe_records(
+                std::slice::from_ref(record),
+                &mut probe,
+                da1_reply_complete,
+            );
+            assert_eq!(count, 1);
+            saved.extend(user);
+        }
+        assert_eq!(probe.out, format!("{cell}{version}\x1b[?1;4c").as_bytes());
+        assert!(probe.pending.is_empty());
+        assert_eq!(key_text(&saved), format!("{prefix}2가"));
+    }
+
+    #[test]
+    fn preserves_non_key_records_and_stops_at_cell_or_kitty_terminator() {
+        let cell = "\x1b[6;20;10t";
+        let kitty = "\x1b_Gi=31;OK\x1b\\";
+        let mut records = keys(&format!("xy{cell}{kitty}1"));
+        records[0].event_type = 2; // MOUSE_EVENT
+        records[1].event_type = 4; // WINDOW_BUFFER_SIZE_EVENT
+        let mut probe = ProbeInput::default();
+        let (count, saved) = partition_probe_records(&records, &mut probe, |buf| {
+            parse_csi_cell_size_reply(buf).is_some()
+        });
+        assert_eq!(count, 2 + cell.len());
+        assert_eq!(
+            saved.iter().map(|r| r.event_type).collect::<Vec<_>>(),
+            [2, 4]
+        );
+        let (n, saved) =
+            partition_probe_records(&records[count..], &mut probe, parse_kitty_query_ok);
+        assert_eq!(n, kitty.len());
+        assert!(saved.is_empty() && probe.pending.is_empty());
+        assert_eq!(key_text(&records[count + n..]), "1");
+    }
 
     #[test]
     fn test_windows_console_mode_restore_bits_clear_quick_edit_and_set_extended_flags() {
