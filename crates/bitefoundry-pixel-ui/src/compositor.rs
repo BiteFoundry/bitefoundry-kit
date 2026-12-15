@@ -3,10 +3,11 @@
 use crate::surface::{PixelSurface, Rgba};
 use anyhow::Result;
 use bitefoundry_media::{
-    compute_dirty_sixel_strip, compute_sixel_safe_pixel_height,
-    delete_kitty_image_with_passthrough as delete, emit_sixel_strip_with_passthrough,
+    compute_dirty_sixel_strips, compute_sixel_safe_pixel_height,
+    delete_kitty_image_with_passthrough as delete, emit_sixel_strip_with_scratch,
     encode_iterm2_rgba, encode_kitty_band_rgba, write_tmux_passthrough, CanvasBandGeom,
-    PixelLayerTracker, TerminalImageProtocol as Protocol, KITTY_BAND_ID_BASE, KITTY_BAND_ROWS,
+    PixelLayerTracker, SixelScratch, TerminalImageProtocol as Protocol, KITTY_BAND_ID_BASE,
+    KITTY_BAND_ROWS,
 };
 use ratatui::layout::Rect;
 use std::io::Write;
@@ -56,6 +57,7 @@ pub struct PixelRegion {
     oversized: bool,
     previous: (Rect, CellSize, u32),
     bands: u16,
+    present_idle: u8,
 }
 
 fn dimensions(r: Rect, (cw, ch): CellSize) -> (u32, u32) {
@@ -89,6 +91,10 @@ impl PixelRegion {
         };
         if (w, h) != dimensions(self.rect, self.cell) || background != self.background {
             self.base_rgba.resize(bytes, 0);
+            // Release what a much larger layout left behind.
+            if bytes == 0 || self.base_rgba.capacity() > bytes.saturating_mul(2).max(64 * 1024) {
+                self.base_rgba.shrink_to(bytes);
+            }
             if bytes != 0 {
                 PixelSurface::new(&mut self.base_rgba, w, h).clear(background);
             }
@@ -157,6 +163,7 @@ impl PixelRegion {
         slot: usize,
         tracker: &mut PixelLayerTracker,
         passthrough: bool,
+        scratch: &mut SixelScratch,
     ) -> Result<()> {
         let r = self.rect;
         let rgba = if self.present_rgba.is_empty() {
@@ -173,40 +180,39 @@ impl PixelRegion {
                 rgba,
                 &mut self.prev_rgba,
                 passthrough,
+                scratch,
             );
         }
-        if *rgba == self.prev_rgba {
-            return Ok(());
-        }
-        if protocol == Protocol::Kitty {
-            let row_bytes = rgba.len() / usize::from(r.height);
-            for row in (0..r.height).step_by(KITTY_BAND_ROWS.into()) {
-                let n = row / KITTY_BAND_ROWS;
-                let band = Rect::new(
-                    r.x,
-                    r.y + row,
-                    r.width,
-                    (r.height - row).min(KITTY_BAND_ROWS),
-                );
-                let range =
-                    usize::from(row) * row_bytes..usize::from(row + band.height) * row_bytes;
-                if self.prev_rgba.get(range.clone()) != Some(&rgba[range.clone()]) {
-                    image(
-                        out,
-                        band,
-                        self.cell,
-                        &rgba[range],
-                        Some(band_id::<N>(slot, self.kitty_base, n)),
-                        tracker,
-                        passthrough,
-                    )?;
-                    self.bands = self.bands.max(n + 1);
-                }
+        // Record each sent band at once. A frame of another size keeps the old
+        // `prev_rgba` until every band is sent, so a failure resends them all.
+        let same = self.prev_rgba.len() == rgba.len();
+        let row_bytes = rgba.len() / usize::from(r.height);
+        for row in (0..r.height).step_by(KITTY_BAND_ROWS.into()) {
+            let n = row / KITTY_BAND_ROWS;
+            let band = Rect::new(
+                r.x,
+                r.y + row,
+                r.width,
+                (r.height - row).min(KITTY_BAND_ROWS),
+            );
+            let range = usize::from(row) * row_bytes..usize::from(row + band.height) * row_bytes;
+            if same && self.prev_rgba[range.clone()] == rgba[range.clone()] {
+                continue;
             }
-        } else {
-            image(out, r, self.cell, rgba, None, tracker, passthrough)?;
+            let id = band_id::<N>(slot, self.kitty_base, n);
+            let kitty = (protocol == Protocol::Kitty).then_some(id);
+            let data = &rgba[range.clone()];
+            image(out, band, self.cell, data, kitty, tracker, passthrough)?;
+            if kitty.is_some() {
+                self.bands = self.bands.max(n + 1);
+            }
+            if same {
+                self.prev_rgba[range.clone()].copy_from_slice(&rgba[range]);
+            }
         }
-        self.prev_rgba.clone_from(rgba);
+        if !same {
+            self.prev_rgba.clone_from(rgba);
+        }
         Ok(())
     }
 }
@@ -217,6 +223,13 @@ pub struct PixelCompositor<const N: usize> {
     pieces: u32,
     protocol: Option<Protocol>,
     tmux_passthrough: bool,
+    sixel_scratch: SixelScratch,
+    overlay_card: Vec<u8>,
+    overlay_card_used: bool,
+    overlay_card_idle: u8,
+    cut_scratch: Vec<u8>,
+    cut_prev: Vec<u8>,
+    cut_scratch_idle: u8,
 }
 
 impl<const N: usize> Default for PixelCompositor<N> {
@@ -227,8 +240,27 @@ impl<const N: usize> Default for PixelCompositor<N> {
             pieces: 0,
             protocol: None,
             tmux_passthrough: false,
+            sixel_scratch: SixelScratch::default(),
+            overlay_card: Vec::new(),
+            overlay_card_used: false,
+            overlay_card_idle: 0,
+            cut_scratch: Vec::new(),
+            cut_prev: Vec::new(),
+            cut_scratch_idle: 0,
         }
     }
+}
+
+/// Count a frame without use and report when a held buffer has idled for two.
+fn idle(count: &mut u8, used: bool, held: bool) -> bool {
+    if used {
+        *count = 0;
+        return false;
+    }
+    if held {
+        *count = count.saturating_add(1);
+    }
+    held && *count >= 2
 }
 
 impl<const N: usize> PixelCompositor<N> {
@@ -308,7 +340,18 @@ impl<const N: usize> PixelCompositor<N> {
         if bytes == 0 || !self.regions.iter().any(|r| r.rect.intersects(area)) {
             return true;
         }
-        let mut card = vec![0; bytes];
+        let covered: u32 = self
+            .regions
+            .iter()
+            .map(|r| r.rect.intersection(area).area())
+            .sum();
+        let card = &mut self.overlay_card;
+        card.resize(bytes, 0);
+        if covered < area.area() {
+            // Cells outside every region start transparent, as in a fresh card.
+            card.fill(0);
+        }
+        self.overlay_card_used = true;
         for region in &self.regions {
             let clip = region.rect.intersection(area);
             if clip.is_empty() {
@@ -317,19 +360,19 @@ impl<const N: usize> PixelCompositor<N> {
             copy_rows(
                 region.present_rgba(),
                 region.rect,
-                &mut card,
+                card,
                 area,
                 clip,
                 region.cell,
             );
         }
-        draw(PixelSurface::new(&mut card, w, h));
+        draw(PixelSurface::new(card, w, h));
         for region in &mut self.regions {
             let clip = region.rect.intersection(area);
             if !clip.is_empty() {
                 let rect = region.rect;
                 let cell = region.cell;
-                copy_rows(&card, area, region.overlay_bytes(), rect, clip, cell);
+                copy_rows(card, area, region.overlay_bytes(), rect, clip, cell);
             }
         }
         true
@@ -371,6 +414,7 @@ impl<const N: usize> PixelCompositor<N> {
                     }
                 }
                 r.prev_rgba.clear();
+                r.prev_rgba.shrink_to(r.base_rgba.len());
             }
         }
         let mut next = 0;
@@ -380,7 +424,8 @@ impl<const N: usize> PixelCompositor<N> {
                 continue;
             }
             if !cuts.iter().any(|c| r.rect.intersects(*c)) {
-                r.emit_normal::<N>(out, protocol, slot, tracker, passthrough)?;
+                let scratch = &mut self.sixel_scratch;
+                r.emit_normal::<N>(out, protocol, slot, tracker, passthrough, scratch)?;
                 continue;
             }
             let mut pieces = vec![r.rect];
@@ -397,15 +442,18 @@ impl<const N: usize> PixelCompositor<N> {
                     let Some(bytes) = surface_bytes(dimensions(piece, r.cell)) else {
                         continue;
                     };
-                    let mut data = vec![0; bytes];
-                    copy_rows(r.present_rgba(), r.rect, &mut data, piece, piece, r.cell);
+                    // The piece is its own clip, so every byte is overwritten.
+                    let data = &mut self.cut_scratch;
+                    data.resize(bytes, 0);
+                    copy_rows(r.present_rgba(), r.rect, data, piece, piece, r.cell);
                     if protocol == Protocol::Sixel {
-                        let bg = r.background;
-                        let mut prev = Vec::new();
-                        sixel(out, piece, r.cell, bg, &data, &mut prev, passthrough)?;
+                        let (bg, prev) = (r.background, &mut self.cut_prev);
+                        prev.clear();
+                        let scratch = &mut self.sixel_scratch;
+                        sixel(out, piece, r.cell, bg, data, prev, passthrough, scratch)?;
                     } else {
                         let kitty = (protocol == Protocol::Kitty).then(|| piece_id::<N>(next));
-                        image(out, piece, r.cell, &data, kitty, tracker, passthrough)?;
+                        image(out, piece, r.cell, data, kitty, tracker, passthrough)?;
                     }
                 }
                 if protocol == Protocol::Kitty {
@@ -424,6 +472,25 @@ impl<const N: usize> PixelCompositor<N> {
         self.cuts.clear();
         self.cuts.extend_from_slice(cuts);
         self.protocol = Some(protocol);
+        for r in &mut self.regions {
+            let held = r.present_rgba.capacity() > 0;
+            if idle(&mut r.present_idle, !r.present_rgba.is_empty(), held) {
+                r.present_rgba.shrink_to(0);
+            }
+        }
+        let used = std::mem::take(&mut self.overlay_card_used);
+        let held = self.overlay_card.capacity() > 0;
+        if idle(&mut self.overlay_card_idle, used, held) {
+            self.overlay_card.clear();
+            self.overlay_card.shrink_to(0);
+        }
+        let held = self.cut_scratch.capacity() + self.cut_prev.capacity() > 0;
+        if idle(&mut self.cut_scratch_idle, !cuts.is_empty(), held) {
+            for v in [&mut self.cut_scratch, &mut self.cut_prev] {
+                v.clear();
+                v.shrink_to(0);
+            }
+        }
         Ok(())
     }
 }
@@ -512,8 +579,9 @@ fn image(
         }
         osc
     };
+    // Every chunk continues the first one's image, so move the cursor once.
     for (i, chunk) in payload.split_inclusive("\x1b\\").enumerate() {
-        if !passthrough || i == 0 {
+        if i == 0 {
             write!(out, "\x1b[{};{}H", r.y + 1, r.x + 1)?;
         }
         write_tmux_passthrough(out, chunk.as_bytes(), passthrough)?;
@@ -521,6 +589,7 @@ fn image(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sixel(
     out: &mut impl Write,
     r: Rect,
@@ -529,6 +598,7 @@ fn sixel(
     rgba: &[u8],
     prev: &mut Vec<u8>,
     passthrough: bool,
+    scratch: &mut SixelScratch,
 ) -> Result<()> {
     let geom = CanvasBandGeom {
         origin_col: r.x,
@@ -538,7 +608,9 @@ fn sixel(
         px_w: dimensions(r, cell).0,
         cell_h: cell.1,
     };
-    if let Some(strip) = compute_dirty_sixel_strip(rgba, prev, geom)? {
+    // Strips come from the original `prev`. Each is recorded only once written,
+    // so a failed strip and those after it stay dirty for the next frame.
+    for strip in compute_dirty_sixel_strips(rgba, prev, geom)? {
         if strip.px_h < u32::from(strip.rows) * u32::from(cell.1) {
             write!(
                 out,
@@ -548,7 +620,7 @@ fn sixel(
                 r.width
             )?;
         }
-        emit_sixel_strip_with_passthrough(out, rgba, prev, geom, strip, passthrough)?;
+        emit_sixel_strip_with_scratch(out, rgba, prev, geom, strip, passthrough, scratch)?;
     }
     Ok(())
 }
@@ -687,6 +759,267 @@ mod tests {
         assert_eq!(px.piece_count(), 0);
         assert_eq!(std::str::from_utf8(&out)?.matches("d=I,i=").count(), 4);
         Ok(())
+    }
+
+    /// Records writes and fails the one after `skip` that contains `needle`.
+    struct FailOn {
+        out: Vec<u8>,
+        needle: Vec<u8>,
+        skip: usize,
+    }
+
+    impl Write for FailOn {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.windows(self.needle.len()).any(|w| w == self.needle) {
+                if self.skip == 0 {
+                    return Err(std::io::Error::other("closed"));
+                }
+                self.skip -= 1;
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fail_on(needle: &str, skip: usize) -> FailOn {
+        FailOn {
+            out: Vec::new(),
+            needle: needle.into(),
+            skip,
+        }
+    }
+
+    fn count(out: &[u8], needle: &str) -> usize {
+        out.windows(needle.len())
+            .filter(|w| *w == needle.as_bytes())
+            .count()
+    }
+
+    /// One-based (row, column) of every cursor move.
+    fn cups(out: &[u8]) -> Vec<(u32, u32)> {
+        let text = String::from_utf8_lossy(out);
+        let parse = |s: &str| {
+            let (row, col) = s.split_once('H')?.0.split_once(';')?;
+            Some((row.parse().ok()?, col.parse().ok()?))
+        };
+        text.split("\x1b[").skip(1).filter_map(parse).collect()
+    }
+
+    fn noise(data: &mut [u8]) {
+        let mut s = 0x9E37_79B9_u32;
+        for b in data {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *b = (s >> 24) as u8;
+        }
+    }
+
+    #[test]
+    fn sixel_sends_disjoint_strips_and_retries_only_unsent_ones() -> Result<()> {
+        // Six-pixel cells make every row its own Sixel band.
+        let mut px = PixelCompositor::<1>::default();
+        assert!(px.layout([spec(Rect::new(2, 1, 4, 8))], (4, 6)));
+        let mut tracker = PixelLayerTracker::new();
+        let mut out = Vec::new();
+        px.emit(&mut out, Protocol::Sixel, &mut tracker, &[])?;
+        assert_eq!(count(&out, "\x1bP"), 1);
+        let paint = |px: &mut PixelCompositor<1>, rows: &[u16], color: Rgba| {
+            let mut surface = px.region_mut(0).surface();
+            for &row in rows {
+                surface.fill_rect([0., f32::from(row) * 6., 16., 6.], color);
+            }
+        };
+        paint(&mut px, &[0, 7], [200, 0, 0, 255]);
+        out.clear();
+        px.emit(&mut out, Protocol::Sixel, &mut tracker, &[])?;
+        assert_eq!(count(&out, "\x1bP"), 2);
+        assert_eq!(cups(&out), [(2, 3), (9, 3)]);
+
+        paint(&mut px, &[0, 3, 6], [0, 200, 0, 255]);
+        let mut failing = fail_on("\x1bP", 1);
+        assert!(px
+            .emit(&mut failing, Protocol::Sixel, &mut tracker, &[])
+            .is_err());
+        assert_eq!(count(&failing.out, "\x1bP"), 1);
+        out.clear();
+        px.emit(&mut out, Protocol::Sixel, &mut tracker, &[])?;
+        assert_eq!(count(&out, "\x1bP"), 2);
+        assert_eq!(cups(&out), [(5, 3), (8, 3)]);
+        out.clear();
+        px.emit(&mut out, Protocol::Sixel, &mut tracker, &[])?;
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn kitty_moves_the_cursor_once_per_chunked_image() -> Result<()> {
+        for passthrough in [false, true] {
+            let mut px = PixelCompositor::<1>::default();
+            assert!(px.layout([spec(Rect::new(2, 1, 8, 4))], (10, 20)));
+            px.set_tmux_passthrough(passthrough);
+            noise(&mut px.region_mut(0).base_rgba);
+            let mut out = Vec::new();
+            px.emit(
+                &mut out,
+                Protocol::Kitty,
+                &mut PixelLayerTracker::new(),
+                &[],
+            )?;
+            assert!(count(&out, "m=1;") > 1, "a single chunk");
+            assert_eq!(cups(&out), [(2, 3)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kitty_records_sent_bands_and_resends_the_rest() -> Result<()> {
+        let mut px = PixelCompositor::<1>::default();
+        assert!(px.layout([spec(Rect::new(0, 0, 2, 12))], (1, 1)));
+        let mut tracker = PixelLayerTracker::new();
+        // Transmissions only: a retry also deletes the partly placed first frame.
+        let id = |n: u32| format!("a=T,q=2,i={},", KITTY_BAND_ID_BASE + n);
+        let sent = |out: &[u8]| [0, 1, 2].map(|n| count(out, &id(n)));
+        // A first frame keeps nothing until every band is sent.
+        let mut failing = fail_on(&id(1), 0);
+        assert!(px
+            .emit(&mut failing, Protocol::Kitty, &mut tracker, &[])
+            .is_err());
+        assert!(px.regions[0].prev_rgba.is_empty());
+        let mut out = Vec::new();
+        px.emit(&mut out, Protocol::Kitty, &mut tracker, &[])?;
+        assert_eq!(sent(&out), [1, 1, 1]);
+
+        px.region_mut(0).surface().clear([9, 9, 9, 255]);
+        let mut failing = fail_on(&id(1), 0);
+        assert!(px
+            .emit(&mut failing, Protocol::Kitty, &mut tracker, &[])
+            .is_err());
+        let r = &px.regions[0];
+        assert_eq!(r.prev_rgba[..32], r.base_rgba[..32]);
+        assert_ne!(r.prev_rgba[32..], r.base_rgba[32..]);
+        out.clear();
+        px.emit(&mut out, Protocol::Kitty, &mut tracker, &[])?;
+        assert_eq!(sent(&out), [0, 1, 1]);
+        out.clear();
+        px.emit(&mut out, Protocol::Kitty, &mut tracker, &[])?;
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn iterm_sends_dirty_bands_and_splits_oversized_ones() -> Result<()> {
+        let osc = "]1337;File=";
+        let mut px = PixelCompositor::<1>::default();
+        assert!(px.layout([spec(Rect::new(0, 0, 3, 12))], (2, 2)));
+        let mut tracker = PixelLayerTracker::new();
+        let mut out = Vec::new();
+        px.emit(&mut out, Protocol::ITerm2, &mut tracker, &[])?;
+        assert_eq!(count(&out, osc), 3);
+        px.region_mut(0)
+            .surface()
+            .fill_rect([0., 10., 6., 2.], [9, 9, 9, 255]);
+        out.clear();
+        px.emit(&mut out, Protocol::ITerm2, &mut tracker, &[])?;
+        assert_eq!(count(&out, osc), 1);
+        assert_eq!(cups(&out), [(5, 1)]);
+        out.clear();
+        px.emit(&mut out, Protocol::ITerm2, &mut tracker, &[])?;
+        assert!(out.is_empty());
+
+        // A single band whose rows still exceed the tmux payload limit.
+        for passthrough in [false, true] {
+            let mut px = PixelCompositor::<1>::default();
+            assert!(px.layout([spec(Rect::new(0, 0, 120, 4))], (16, 64)));
+            px.set_tmux_passthrough(passthrough);
+            noise(&mut px.region_mut(0).base_rgba);
+            out.clear();
+            px.emit(&mut out, Protocol::ITerm2, &mut tracker, &[])?;
+            let cups = cups(&out);
+            assert_eq!(count(&out, osc), cups.len());
+            let rows: Vec<_> = cups.iter().filter(|c| c.1 == 1).map(|c| c.0).collect();
+            assert_eq!(rows, [1, 2, 3, 4]);
+            assert_eq!(cups.len(), if passthrough { 8 } else { 4 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn idle_overlay_buffers_are_released_and_rebuilt() -> Result<()> {
+        let mut px = PixelCompositor::<1>::default();
+        let canvas = spec(Rect::new(0, 0, 4, 4));
+        assert!(px.layout([canvas], (2, 2)));
+        let overlay = |px: &mut PixelCompositor<1>| {
+            assert!(px.composite_overlay(Rect::new(1, 1, 2, 2), |mut card| {
+                card.fill_rect([0., 0., 4., 4.], [200, 100, 50, 128]);
+            }));
+        };
+        let mut tracker = PixelLayerTracker::new();
+        let mut emit = |px: &mut PixelCompositor<1>| -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            px.emit(&mut out, Protocol::Kitty, &mut tracker, &[])?;
+            Ok(out)
+        };
+        overlay(&mut px);
+        assert!(!emit(&mut px)?.is_empty());
+        let painted = px.region(0).present_rgba().to_vec();
+        // Repainting after a reset in the same frame keeps the overlay in use.
+        for _ in 0..3 {
+            px.reset_overlays();
+            overlay(&mut px);
+            assert!(emit(&mut px)?.is_empty());
+        }
+        assert_eq!(px.region(0).present_rgba(), painted);
+        assert_eq!((px.overlay_card_idle, px.regions[0].present_idle), (0, 0));
+        let card = px.overlay_card.capacity();
+        let present = px.regions[0].present_rgba.capacity();
+        assert!(card > 0 && present > 0);
+
+        // Two overlay-free frames release both; the base stays on screen.
+        px.reset_overlays();
+        assert!(!emit(&mut px)?.is_empty());
+        assert_eq!(px.overlay_card.capacity(), card);
+        assert!(emit(&mut px)?.is_empty());
+        assert!(px.overlay_card.is_empty() && px.overlay_card.capacity() <= card);
+        assert!(px.regions[0].present_rgba.capacity() <= present);
+        assert_eq!(px.region(0).present_rgba(), canvas.background.repeat(64));
+        overlay(&mut px);
+        assert!(!emit(&mut px)?.is_empty());
+        assert_eq!(px.region(0).present_rgba(), painted);
+        Ok(())
+    }
+
+    #[test]
+    fn reused_overlay_card_matches_a_fresh_one() {
+        let regions = [spec(Rect::new(0, 0, 2, 2)), spec(Rect::new(4, 0, 2, 2))];
+        let mut reused = PixelCompositor::<2>::default();
+        assert!(reused.layout(regions, (1, 1)));
+        let small = |mut card: PixelSurface<'_>| card.fill_rect([0., 0., 4., 3.], [255, 0, 0, 128]);
+        // Partly outside both regions, then wholly inside one.
+        for area in [Rect::new(1, 0, 4, 3), Rect::new(0, 0, 2, 2)] {
+            assert!(reused.composite_overlay(Rect::new(0, 0, 6, 3), |mut card| {
+                card.clear([9, 9, 9, 255]);
+            }));
+            reused.reset_overlays();
+            let mut fresh = PixelCompositor::<2>::default();
+            assert!(fresh.layout(regions, (1, 1)));
+            assert!(reused.composite_overlay(area, small) && fresh.composite_overlay(area, small));
+            for slot in 0..2 {
+                assert_eq!(
+                    reused.region(slot).present_rgba(),
+                    fresh.region(slot).present_rgba()
+                );
+            }
+            assert_ne!(
+                fresh.region(0).present_rgba(),
+                regions[0].background.repeat(4)
+            );
+            reused.reset_overlays();
+        }
     }
 
     #[test]
