@@ -111,12 +111,13 @@ mod tests {
         // SAFETY: this re-executed child owns the new session and both PTY descriptors.
         let mut master = unsafe {
             assert_ne!(libc::setsid(), -1);
-            let (name, termios, size) = (ptr::null_mut(), ptr::null(), ptr::null());
+            // null_mut: macOS declares termios/winsize as *mut, Linux as *const (*mut coerces).
+            let (name, termios, size) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
             assert_eq!(
                 libc::openpty(&mut master, &mut slave, name, termios, size),
                 0
             );
-            assert_eq!(libc::ioctl(slave, libc::TIOCSCTTY, 0), 0);
+            assert_eq!(libc::ioctl(slave, libc::TIOCSCTTY as _, 0), 0);
             assert_eq!(libc::dup2(slave, libc::STDIN_FILENO), libc::STDIN_FILENO);
             libc::close(slave);
             File::from_raw_fd(master)
