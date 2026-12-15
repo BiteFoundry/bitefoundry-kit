@@ -1,5 +1,6 @@
 //! DEC VT340 / Windows Terminal Sixel (`DCS q`) quantizer and RLE band encoder.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -87,6 +88,49 @@ pub fn compute_dirty_sixel_strip(
     Ok((px_h >= 6).then_some(SixelStrip { row0, rows, px_h }))
 }
 
+/// Dirty rows as separate strips, each widened to whole Sixel bands ([`sixel_band_rows`]).
+/// Dirty bands separated by at most one clean band share a strip, which repaints that clean band
+/// instead of starting another `DCS q` with its own palette. A `prev_rgba` of another size makes
+/// one strip of the whole canvas. Strips shorter than one 6-pixel band are omitted.
+///
+/// `Err` when `cur_rgba` is not `geom.px_w * geom.rows * geom.cell_h * 4` bytes.
+pub fn compute_dirty_sixel_strips(
+    cur_rgba: &[u8],
+    prev_rgba: &[u8],
+    geom: CanvasBandGeom,
+) -> Result<Vec<SixelStrip>> {
+    let row_bytes = frame_row_bytes(cur_rgba, geom)?;
+    if row_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let mut spans: Vec<(u16, u16)> = Vec::new();
+    if prev_rgba.len() != cur_rgba.len() {
+        spans.push((0, geom.rows));
+    } else {
+        let band = sixel_band_rows(geom.cell_h);
+        for b_start in (0..geom.rows).step_by(usize::from(band)) {
+            let b_end = b_start.saturating_add(band).min(geom.rows);
+            let span = usize::from(b_start) * row_bytes..usize::from(b_end) * row_bytes;
+            if cur_rgba[span.clone()] == prev_rgba[span] {
+                continue;
+            }
+            match spans.last_mut() {
+                Some((_, end)) if b_start <= end.saturating_add(band) => *end = b_end,
+                _ => spans.push((b_start, b_end)),
+            }
+        }
+    }
+    let strips = spans.into_iter().map(|(row0, end)| {
+        let rows = end - row0;
+        let mut px_h = u32::from(rows) * u32::from(geom.cell_h);
+        if end == geom.rows {
+            px_h = px_h.min(compute_sixel_safe_pixel_height(rows, geom.cell_h));
+        }
+        SixelStrip { row0, rows, px_h }
+    });
+    Ok(strips.filter(|strip| strip.px_h >= 6).collect())
+}
+
 /// Writes `strip` of `cur_rgba` as Sixel at its terminal position (`CSI row;col H` + `DCS q`)
 /// and records exactly those rows in `prev_rgba`. Returns the byte length of the Sixel payload
 /// (the cursor move is not counted).
@@ -113,6 +157,66 @@ pub fn emit_sixel_strip_with_passthrough<W: io::Write>(
     strip: SixelStrip,
     tmux_passthrough: bool,
 ) -> Result<usize> {
+    let mut scratch = SixelScratch::default();
+    emit_sixel_strip_with_scratch(
+        out,
+        cur_rgba,
+        prev_rgba,
+        geom,
+        strip,
+        tmux_passthrough,
+        &mut scratch,
+    )
+}
+
+/// Buffers reused by [`emit_sixel_strip_with_scratch`], so a canvas repainted every frame stops
+/// allocating once they have grown. `SixelScratch::default()` allocates nothing.
+#[derive(Debug, Default)]
+pub struct SixelScratch {
+    exact_map: HashMap<u32, u8>,
+    palette: Vec<Rgb>,
+    indexed: Vec<u8>,
+    counts: HashMap<Rgb, u32>,
+    fills: Vec<(Reverse<u32>, Rgb)>,
+    direct: HashMap<Rgb, u8>,
+    /// Nearest-color cache, allocated when a strip first has more than 256 colors.
+    lut: Vec<i16>,
+    cut: MedianCut,
+    enc: SixelEncoder,
+    tiles: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Median-cut buffers. The histogram is allocated on first use and left zeroed after each run.
+#[derive(Debug, Default)]
+struct MedianCut {
+    hist_count: Vec<u32>,
+    hist_r: Vec<u64>,
+    hist_g: Vec<u64>,
+    hist_b: Vec<u64>,
+    buckets: Vec<ColorBucket>,
+    boxes: Vec<(usize, usize)>,
+}
+
+/// Band encoder buffers. `band_masks` is all zero between calls: each band clears what it set.
+#[derive(Debug, Default)]
+struct SixelEncoder {
+    band_colors: Vec<u8>,
+    band_masks: Vec<u8>,
+    out: String,
+}
+
+/// [`emit_sixel_strip_with_passthrough`] that quantizes and encodes in `scratch`; the output does
+/// not depend on what `scratch` held before. `prev_rgba` takes the strip's rows, including any
+/// below `strip.px_h`, only after every write succeeded, so a failed strip stays dirty.
+pub fn emit_sixel_strip_with_scratch<W: io::Write>(
+    out: &mut W,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+    strip: SixelStrip,
+    tmux_passthrough: bool,
+    scratch: &mut SixelScratch,
+) -> Result<usize> {
     let row_bytes = frame_row_bytes(cur_rgba, geom)?;
     let strip_px_h = u32::from(strip.rows) * u32::from(geom.cell_h);
     ensure!(
@@ -123,14 +227,17 @@ pub fn emit_sixel_strip_with_passthrough<W: io::Write>(
     let start = usize::from(strip.row0) * row_bytes;
     // `px_h <= rows * cell_h`, so the encoded span ends inside the strip's rows.
     let encoded_end = start + (strip.px_h as usize) * (row_bytes / usize::from(geom.cell_h));
-    let rgba = &cur_rgba[start..encoded_end];
+    quantize_canvas_strip(&cur_rgba[start..encoded_end], scratch);
     let written = if tmux_passthrough || std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
-        emit_tmux_sixel(out, rgba, geom, strip, tmux_passthrough)?
+        emit_tmux_sixel(out, geom, strip, tmux_passthrough, scratch)?
     } else {
-        let sixel = encode_canvas_strip(rgba, geom.px_w, strip.px_h);
+        let w = geom.px_w as usize;
+        let rect = (0, 0, w, strip.px_h as usize);
+        let s = scratch;
+        encode_sixel_indexed_slice_with_scratch(&s.palette, &s.indexed, w, rect, &mut s.enc);
         out.write_all(geom.cursor_to_row(strip.row0).as_bytes())?;
-        out.write_all(sixel.as_bytes())?;
-        sixel.len()
+        out.write_all(s.enc.out.as_bytes())?;
+        s.enc.out.len()
     };
     // A `prev_rgba` of another size only happens with a strip that spans the whole canvas.
     prev_rgba.resize(cur_rgba.len(), 0);
@@ -141,38 +248,33 @@ pub fn emit_sixel_strip_with_passthrough<W: io::Write>(
 
 fn emit_tmux_sixel(
     out: &mut impl io::Write,
-    rgba: &[u8],
     geom: CanvasBandGeom,
     strip: SixelStrip,
     passthrough: bool,
+    s: &mut SixelScratch,
 ) -> Result<usize> {
     // Keep the same palette across tiles. Each Sixel contains exactly two ESC bytes.
-    let (palette, indexed) = quantize_canvas_strip(rgba);
     let overhead = if passthrough {
         b"\x1bPtmux;\x1b\\".len() + 2
     } else {
         0
     };
     let band_h = u32::from(sixel_band_rows(geom.cell_h)) * u32::from(geom.cell_h);
-    let mut tiles = vec![(0, strip.px_h, 0, geom.px_w)];
+    s.tiles.clear();
+    s.tiles.push((0, strip.px_h, 0, geom.px_w));
     let mut written = 0;
-    while let Some((y, h, x, w)) = tiles.pop() {
-        let sixel = encode_sixel_indexed_slice(
-            &palette,
-            &indexed,
-            geom.px_w as usize,
-            x as usize,
-            y as usize,
-            w as usize,
-            h as usize,
-        );
+    while let Some((y, h, x, w)) = s.tiles.pop() {
+        let rect = (x as usize, y as usize, w as usize, h as usize);
+        let full_w = geom.px_w as usize;
+        encode_sixel_indexed_slice_with_scratch(&s.palette, &s.indexed, full_w, rect, &mut s.enc);
+        let sixel = &s.enc.out;
         if sixel.len() + overhead > 512 * 1024 {
             // Split at a common cell and six-pixel boundary. A very wide single
             // band can still exceed the budget, so divide it at a column instead.
             if h > band_h {
                 let cut = (h / 2 / band_h).max(1) * band_h;
-                tiles.push((y + cut, h - cut, x, w));
-                tiles.push((y, cut, x, w));
+                s.tiles.push((y + cut, h - cut, x, w));
+                s.tiles.push((y, cut, x, w));
             } else {
                 let cols = u32::from(geom.cols);
                 ensure!(
@@ -182,8 +284,8 @@ fn emit_tmux_sixel(
                 let cell_w = geom.px_w / cols;
                 ensure!(w > cell_w, "Sixel cell band exceeds tmux buffer");
                 let cut = w / cell_w / 2 * cell_w;
-                tiles.push((y, h, x + cut, w - cut));
-                tiles.push((y, h, x, cut));
+                s.tiles.push((y, h, x + cut, w - cut));
+                s.tiles.push((y, h, x, cut));
             }
             continue;
         }
@@ -219,11 +321,28 @@ pub(crate) fn encode_sixel_indexed_slice(
     crop_w: usize,
     crop_h: usize,
 ) -> String {
+    let mut enc = SixelEncoder::default();
+    let rect = (x0, y0, crop_w, crop_h);
+    encode_sixel_indexed_slice_with_scratch(palette, indexed, full_w, rect, &mut enc);
+    enc.out
+}
+
+/// Encodes the `(x0, y0, crop_w, crop_h)` crop of `indexed` into `enc.out`.
+fn encode_sixel_indexed_slice_with_scratch(
+    palette: &[Rgb],
+    indexed: &[u8],
+    full_w: usize,
+    (x0, y0, crop_w, crop_h): (usize, usize, usize, usize),
+    enc: &mut SixelEncoder,
+) {
+    let out = &mut enc.out;
+    out.clear();
     if crop_w == 0 || crop_h == 0 || full_w == 0 || palette.is_empty() {
-        return String::from("\x1bP0;1;q\"1;1;0;0\x1b\\");
+        out.push_str("\x1bP0;1;q\"1;1;0;0\x1b\\");
+        return;
     }
 
-    let mut out = String::with_capacity(crop_w * crop_h / 2 + palette.len() * 16 + 32);
+    out.reserve(crop_w * crop_h / 2 + palette.len() * 16 + 32);
     let _ = write!(out, "\x1bP0;1;q\"1;1;{crop_w};{crop_h}");
 
     for (idx, &(r, g, b)) in palette.iter().enumerate() {
@@ -236,8 +355,13 @@ pub(crate) fn encode_sixel_indexed_slice(
     let mut color_seen = [false; 256];
     let mut min_x = [usize::MAX; 256];
     let mut max_x = [0usize; 256];
-    let mut band_colors: Vec<u8> = Vec::with_capacity(palette.len().min(64));
-    let mut band_masks = vec![0u8; palette.len().max(1) * crop_w];
+    let band_colors = &mut enc.band_colors;
+    let band_masks = &mut enc.band_masks;
+    // Every band clears the bits it set, so only growth needs zeroing.
+    let masks_len = palette.len() * crop_w;
+    if band_masks.len() < masks_len {
+        band_masks.resize(masks_len, 0);
+    }
 
     for band_y in (0..crop_h).step_by(6) {
         band_colors.clear();
@@ -271,15 +395,27 @@ pub(crate) fn encode_sixel_indexed_slice(
                 out.push('$');
             }
             out.push('#');
-            push_usize_ascii(&mut out, color_idx as usize);
+            push_usize_ascii(out, color_idx as usize);
 
             let c_idx = color_idx as usize;
             let mask_start = c_idx * crop_w;
             let end = max_x[c_idx] + 1;
-            write_sixel_rle(&band_masks[mask_start..mask_start + end], &mut out);
+            // Columns before `min_x` are empty: emit their run without scanning them, exactly as
+            // `write_sixel_rle` would.
+            let lead = min_x[c_idx];
+            if lead >= 4 {
+                out.push('!');
+                push_usize_ascii(out, lead);
+                out.push('?');
+            } else {
+                for _ in 0..lead {
+                    out.push('?');
+                }
+            }
+            write_sixel_rle(&band_masks[mask_start + lead..mask_start + end], out);
         }
 
-        for &c in &band_colors {
+        for &c in band_colors.iter() {
             let ci = c as usize;
             color_seen[ci] = false;
             let start = ci * crop_w;
@@ -294,7 +430,6 @@ pub(crate) fn encode_sixel_indexed_slice(
     }
 
     out.push_str("\x1b\\");
-    out
 }
 
 #[inline]
@@ -340,7 +475,7 @@ fn write_sixel_rle(masks: &[u8], out: &mut String) {
 type Rgb = (u8, u8, u8);
 const HIST_LEN: usize = 32_768;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct ColorBucket {
     r_avg: u8,
     g_avg: u8,
@@ -360,81 +495,86 @@ pub(crate) fn quantize_rgba_to_256(
     (palette, indexed)
 }
 
-fn exact_palette(flat_rgba: &[u8], pixel_count: usize) -> Option<(Vec<Rgb>, Vec<u8>)> {
-    // Fast lossless path when the image uses <= 256 distinct RGB colors.
-    let mut exact_map: HashMap<u32, u8> = HashMap::with_capacity(256);
-    let mut exact_palette: Vec<(u8, u8, u8)> = Vec::with_capacity(256);
-    let mut indexed = Vec::with_capacity(pixel_count);
-
+/// Lossless path: fills `s.palette` in first-seen order and `s.indexed` when the first
+/// `pixel_count` pixels use at most 256 distinct RGB colors; `false`, both left empty, otherwise.
+fn exact_palette(flat_rgba: &[u8], pixel_count: usize, s: &mut SixelScratch) -> bool {
+    s.exact_map.clear();
+    s.palette.clear();
+    s.indexed.clear();
+    // Keys are 24-bit, so the first pixel always misses this one-entry cache.
+    let (mut last_key, mut last_idx) = (u32::MAX, 0);
     for px in flat_rgba.as_chunks::<4>().0.iter().take(pixel_count) {
         let key = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32);
-        if let Some(&idx) = exact_map.get(&key) {
-            indexed.push(idx);
-        } else if exact_palette.len() < 256 {
-            let idx = exact_palette.len() as u8;
-            exact_map.insert(key, idx);
-            exact_palette.push((px[0], px[1], px[2]));
-            indexed.push(idx);
-        } else {
-            return None;
+        if key != last_key {
+            last_idx = if let Some(&idx) = s.exact_map.get(&key) {
+                idx
+            } else if s.palette.len() < 256 {
+                let idx = s.palette.len() as u8;
+                s.exact_map.insert(key, idx);
+                s.palette.push((px[0], px[1], px[2]));
+                idx
+            } else {
+                s.palette.clear();
+                s.indexed.clear();
+                return false;
+            };
+            last_key = key;
         }
+        s.indexed.push(last_idx);
     }
-    Some((exact_palette, indexed))
+    true
 }
 
-fn encode_canvas_strip(rgba: &[u8], width: u32, height: u32) -> String {
-    let (w, h) = (width as usize, height as usize);
-    let (palette, indexed) = quantize_canvas_strip(rgba);
-    encode_sixel_indexed_slice(&palette, &indexed, w, 0, 0, w, h)
-}
-
-fn quantize_canvas_strip(rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
+/// Quantizes one canvas strip into `s.palette` and `s.indexed`.
+fn quantize_canvas_strip(rgba: &[u8], s: &mut SixelScratch) {
     let pixels = rgba.as_chunks::<4>().0;
-    if let Some((palette, indexed)) = exact_palette(rgba, pixels.len()) {
-        return (palette, indexed);
+    if exact_palette(rgba, pixels.len(), s) {
+        return;
     }
 
     let runs = || pixels.chunk_by(|a, b| a[..3] == b[..3]);
     let percent = |v: u8| (100 * v as usize + 127) / 255;
     let mut grays = [false; 101];
-    let mut counts = HashMap::<Rgb, u32>::new();
+    s.counts.clear();
     for run in runs() {
         let [r, g, b, _] = run[0];
         if r == g && g == b {
             grays[percent(r)] = true;
         } else {
-            *counts.entry((r, g, b)).or_default() += run.len() as u32;
+            *s.counts.entry((r, g, b)).or_default() += run.len() as u32;
         }
     }
 
     // Reserve common fills before grouping nearby shades of the same toolbar.
     let threshold = pixels.len().div_ceil(256);
-    let mut fills: Vec<_> = counts
-        .iter()
-        .filter(|&(_, &n)| n as usize >= threshold)
-        .map(|(&rgb, &n)| (std::cmp::Reverse(n), rgb))
-        .collect();
-    fills.sort_unstable();
-    let mut palette = Vec::with_capacity(256);
-    let mut direct = HashMap::new();
-    for (_, rgb) in fills.into_iter().take(64) {
-        counts.remove(&rgb);
-        direct.insert(rgb, palette.len() as u8);
-        palette.push(rgb);
+    s.fills.clear();
+    s.fills.extend(
+        s.counts
+            .iter()
+            .filter(|&(_, &n)| n as usize >= threshold)
+            .map(|(&rgb, &n)| (Reverse(n), rgb)),
+    );
+    s.fills.sort_unstable();
+    // `exact_palette` left `palette` and `indexed` empty.
+    s.direct.clear();
+    for &(_, rgb) in s.fills.iter().take(64) {
+        s.counts.remove(&rgb);
+        s.direct.insert(rgb, s.palette.len() as u8);
+        s.palette.push(rgb);
     }
 
     let mut gray_index = [0; 101];
     for (p, present) in grays.into_iter().enumerate() {
         if present {
-            gray_index[p] = palette.len() as u8;
+            gray_index[p] = s.palette.len() as u8;
             let v = ((p * 255 + 50) / 100) as u8;
-            palette.push((v, v, v));
+            s.palette.push((v, v, v));
         }
     }
 
     // Pure grays and flat fills have already been removed from the histogram.
     let mut slate = [[0u64; 4]; 51];
-    counts.retain(|&(r, g, b), &mut n| {
+    s.counts.retain(|&(r, g, b), &mut n| {
         if r <= g && g <= b && b - r <= 31 {
             let y = (54 * r as usize + 183 * g as usize + 19 * b as usize + 128) >> 8;
             let bucket = &mut slate[(50 * y + 127) / 255];
@@ -447,40 +587,61 @@ fn quantize_canvas_strip(rgba: &[u8]) -> (Vec<Rgb>, Vec<u8>) {
         }
     });
     for [r, g, b, n] in slate.into_iter().filter(|bucket| bucket[3] > 0) {
-        palette.push(((r / n) as u8, (g / n) as u8, (b / n) as u8));
+        s.palette
+            .push(((r / n) as u8, (g / n) as u8, (b / n) as u8));
     }
-    if !counts.is_empty() {
-        palette.extend(median_cut(counts.into_iter(), 256 - palette.len()));
+    if !s.counts.is_empty() {
+        let slots = 256 - s.palette.len();
+        median_cut(s.counts.drain(), slots, &mut s.cut, &mut s.palette);
     }
 
     // Map each run independently so quantization errors never spread to adjacent pixels.
-    let mut lut = vec![-1; HIST_LEN];
+    if s.lut.is_empty() {
+        s.lut.resize(HIST_LEN, -1);
+    } else {
+        s.lut.fill(-1);
+    }
     let mut lut_populated = 0;
     let mut used = [false; 256];
-    let mut indexed = Vec::with_capacity(pixels.len());
     for run in runs() {
         let [r, g, b, _] = run[0];
         let rgb = (r, g, b);
         let idx = if r == g && g == b {
             gray_index[percent(r)]
-        } else if let Some(&index) = direct.get(&rgb) {
+        } else if let Some(&index) = s.direct.get(&rgb) {
             index
         } else {
-            find_nearest(&palette, rgb, &mut lut, &mut lut_populated)
+            find_nearest(&s.palette, rgb, &mut s.lut, &mut lut_populated)
         };
         used[idx as usize] = true;
-        indexed.resize(indexed.len() + run.len(), idx);
+        s.indexed.resize(s.indexed.len() + run.len(), idx);
     }
-    let palette = compact_palette(&palette, &used, &mut indexed);
-    (palette, indexed)
+    compact_palette(&mut s.palette, &used, &mut s.indexed);
 }
 
-fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> {
-    // Flat 32K (5-5-5) RGB histogram for median-cut over > 256 distinct colors (zero SipHash).
-    let mut hist_count = vec![0u32; HIST_LEN];
-    let mut hist_r = vec![0u64; HIST_LEN];
-    let mut hist_g = vec![0u64; HIST_LEN];
-    let mut hist_b = vec![0u64; HIST_LEN];
+/// Appends at most `slots` median-cut colors of `hist` to `palette`, reusing `cut`.
+fn median_cut(
+    hist: impl Iterator<Item = (Rgb, u32)>,
+    slots: usize,
+    cut: &mut MedianCut,
+    palette: &mut Vec<Rgb>,
+) {
+    let MedianCut {
+        hist_count,
+        hist_r,
+        hist_g,
+        hist_b,
+        buckets,
+        boxes,
+    } = cut;
+    // Flat 32K (5-5-5) RGB histogram for median-cut over > 256 distinct colors (zero SipHash),
+    // allocated on first use. The bucket scan below hands it back zeroed.
+    if hist_count.is_empty() {
+        hist_count.resize(HIST_LEN, 0);
+        hist_r.resize(HIST_LEN, 0);
+        hist_g.resize(HIST_LEN, 0);
+        hist_b.resize(HIST_LEN, 0);
+    }
 
     for ((r, g, b), count) in hist {
         let qkey = ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3);
@@ -490,16 +651,16 @@ fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> 
         hist_b[qkey] += b as u64 * count as u64;
     }
 
-    let mut buckets: Vec<ColorBucket> = Vec::with_capacity(2048);
+    buckets.clear();
     for qkey in 0..HIST_LEN {
-        let count = hist_count[qkey];
+        let count = std::mem::take(&mut hist_count[qkey]);
         if count == 0 {
             continue;
         }
         let c = count as u64;
-        let sum_r = hist_r[qkey];
-        let sum_g = hist_g[qkey];
-        let sum_b = hist_b[qkey];
+        let sum_r = std::mem::take(&mut hist_r[qkey]);
+        let sum_g = std::mem::take(&mut hist_g[qkey]);
+        let sum_b = std::mem::take(&mut hist_b[qkey]);
         buckets.push(ColorBucket {
             r_avg: (sum_r / c) as u8,
             g_avg: (sum_g / c) as u8,
@@ -511,8 +672,8 @@ fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> 
         });
     }
 
-    let total_buckets = buckets.len();
-    let mut boxes: Vec<(usize, usize)> = vec![(0, total_buckets)];
+    boxes.clear();
+    boxes.push((0, buckets.len()));
 
     while boxes.len() < slots {
         let mut best_box_idx = None;
@@ -585,26 +746,23 @@ fn median_cut(hist: impl Iterator<Item = (Rgb, u32)>, slots: usize) -> Vec<Rgb> 
         boxes.push((mid, end));
     }
 
-    boxes
-        .iter()
-        .map(|&(start, end)| {
-            let mut cnt = 0u64;
-            let mut sr = 0u64;
-            let mut sg = 0u64;
-            let mut sb = 0u64;
-            for b in &buckets[start..end] {
-                cnt += b.count as u64;
-                sr += b.sum_r;
-                sg += b.sum_g;
-                sb += b.sum_b;
-            }
-            (
-                sr.checked_div(cnt).unwrap_or(0) as u8,
-                sg.checked_div(cnt).unwrap_or(0) as u8,
-                sb.checked_div(cnt).unwrap_or(0) as u8,
-            )
-        })
-        .collect()
+    palette.extend(boxes.iter().map(|&(start, end)| {
+        let mut cnt = 0u64;
+        let mut sr = 0u64;
+        let mut sg = 0u64;
+        let mut sb = 0u64;
+        for b in &buckets[start..end] {
+            cnt += b.count as u64;
+            sr += b.sum_r;
+            sg += b.sum_g;
+            sb += b.sum_b;
+        }
+        (
+            sr.checked_div(cnt).unwrap_or(0) as u8,
+            sg.checked_div(cnt).unwrap_or(0) as u8,
+            sb.checked_div(cnt).unwrap_or(0) as u8,
+        )
+    }));
 }
 
 fn find_nearest(raw_palette: &[Rgb], (r, g, b): Rgb, lut: &mut [i16], populated: &mut usize) -> u8 {
@@ -642,8 +800,9 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
     height: usize,
 ) -> (Vec<Rgb>, Vec<u8>, usize) {
     let pixel_count = width.saturating_mul(height);
-    if let Some((palette, indexed)) = exact_palette(flat_rgba, pixel_count) {
-        return (palette, indexed, 0);
+    let mut s = SixelScratch::default();
+    if exact_palette(flat_rgba, pixel_count, &mut s) {
+        return (s.palette, s.indexed, 0);
     }
     let hist = flat_rgba
         .as_chunks::<4>()
@@ -651,7 +810,8 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
         .iter()
         .take(pixel_count)
         .map(|&[r, g, b, _]| ((r, g, b), 1));
-    let raw_palette = median_cut(hist, 256);
+    median_cut(hist, 256, &mut s.cut, &mut s.palette);
+    let mut raw_palette = s.palette;
     let mut indexed = vec![0; pixel_count];
     let mut lut = vec![-1i16; HIST_LEN];
     let mut lut_populated = 0usize;
@@ -796,28 +956,26 @@ pub(crate) fn quantize_rgba_to_256_with_stats(
     }
 
     let cache_len = lut_populated.min(MAX_QUANT_LOOKUP_CACHE);
-    (
-        compact_palette(&raw_palette, &used, &mut indexed),
-        indexed,
-        cache_len,
-    )
+    compact_palette(&mut raw_palette, &used, &mut indexed);
+    (raw_palette, indexed, cache_len)
 }
 
-fn compact_palette(raw_palette: &[Rgb], used: &[bool], indexed: &mut [u8]) -> Vec<Rgb> {
-    // Compact palette so every emitted `#idx;2;...` entry is actually referenced.
-    let mut remap = vec![0u8; raw_palette.len()];
-    let mut compact_palette = Vec::with_capacity(raw_palette.len());
-    for (old_idx, &color) in raw_palette.iter().enumerate() {
-        if used[old_idx] {
-            remap[old_idx] = compact_palette.len() as u8;
-            compact_palette.push(color);
+/// Drops unreferenced entries of a palette of at most 256 colors in place, so every emitted
+/// `#idx;2;...` entry is actually referenced.
+fn compact_palette(palette: &mut Vec<Rgb>, used: &[bool], indexed: &mut [u8]) {
+    let mut remap = [0u8; 256];
+    let mut kept = 0;
+    for (old_idx, _) in used.iter().enumerate().filter(|&(_, &u)| u) {
+        remap[old_idx] = kept as u8;
+        palette[kept] = palette[old_idx];
+        kept += 1;
+    }
+    if kept < palette.len() {
+        palette.truncate(kept);
+        for idx in indexed {
+            *idx = remap[*idx as usize];
         }
     }
-    for idx in indexed {
-        *idx = remap[*idx as usize];
-    }
-
-    compact_palette
 }
 
 #[cfg(test)]
@@ -1071,6 +1229,12 @@ mod tests {
         assert_eq!(&pixels[256..260], &[(31, 35, 40); 4]);
     }
 
+    fn encode_canvas_strip(rgba: &[u8], w: usize, h: usize) -> String {
+        let mut s = SixelScratch::default();
+        quantize_canvas_strip(rgba, &mut s);
+        encode_sixel_indexed_slice(&s.palette, &s.indexed, w, 0, 0, w, h)
+    }
+
     // Reconstruct the emitted percentage colors from palette definitions and six-bit RLE masks.
     fn decode_strip(dcs: &str, w: usize, h: usize) -> Vec<Rgb> {
         fn number(s: &mut &str) -> usize {
@@ -1286,5 +1450,425 @@ mod tests {
             grad_cache_len <= MAX_QUANT_LOOKUP_CACHE,
             "lookup_cache exceeded cap: {grad_cache_len} > {MAX_QUANT_LOOKUP_CACHE}"
         );
+    }
+
+    #[test]
+    fn dirty_strips_align_to_bands_and_floor_the_last_row() {
+        // (cell_h, band rows, encoded pixels of a lone last row)
+        for (cell_h, band, last_px) in [(17, 6, 12), (19, 6, 18), (20, 3, 18)] {
+            let geom = CanvasBandGeom {
+                rows: 13,
+                cell_h,
+                ..GEOM
+            };
+            let row_bytes = 16 * usize::from(cell_h) * 4;
+            let prev = white(geom);
+            assert_eq!(sixel_band_rows(cell_h), band);
+            assert_eq!(compute_dirty_sixel_strips(&prev, &prev, geom).unwrap(), []);
+            let dirty = |row: usize| {
+                let mut cur = prev.clone();
+                cur[row * row_bytes] = 0;
+                compute_dirty_sixel_strips(&cur, &prev, geom).unwrap()
+            };
+            let last = SixelStrip {
+                row0: 12,
+                rows: 1,
+                px_h: last_px,
+            };
+            assert_eq!(dirty(12), [last]);
+            let inner = SixelStrip {
+                row0: 6,
+                rows: band,
+                px_h: u32::from(band * cell_h),
+            };
+            assert_eq!(dirty(7), [inner]);
+            // First frame: the whole canvas, floored to whole 6-pixel bands.
+            let full = SixelStrip {
+                row0: 0,
+                rows: 13,
+                px_h: u32::from(13 * cell_h) / 6 * 6,
+            };
+            assert_eq!(
+                compute_dirty_sixel_strips(&prev, &[], geom).unwrap(),
+                [full]
+            );
+        }
+    }
+
+    #[test]
+    fn dirty_strips_merge_across_at_most_one_clean_band() {
+        // 20 px cells: bands of rows 0..3, 3..6, 6..9, 9..12 and 12..13.
+        let geom = CanvasBandGeom {
+            rows: 13,
+            cell_h: 20,
+            ..GEOM
+        };
+        let row_bytes = 16 * 20 * 4;
+        let prev = white(geom);
+        let dirty = |rows: &[usize]| {
+            let mut cur = prev.clone();
+            for &row in rows {
+                cur[row * row_bytes + 4] = 0;
+            }
+            compute_dirty_sixel_strips(&cur, &prev, geom).unwrap()
+        };
+        let strip = |row0, rows| SixelStrip {
+            row0,
+            rows,
+            px_h: u32::from(rows) * 20,
+        };
+        assert_eq!(dirty(&[1, 4]), [strip(0, 6)]);
+        assert_eq!(dirty(&[1, 7]), [strip(0, 9)]);
+        assert_eq!(dirty(&[1, 10]), [strip(0, 3), strip(9, 3)]);
+        let all = SixelStrip {
+            row0: 0,
+            rows: 13,
+            px_h: 258,
+        };
+        assert_eq!(dirty(&[1, 7, 12]), [all]);
+    }
+
+    #[test]
+    fn dirty_strips_edge_cases() {
+        let cur = white(GEOM);
+        assert!(compute_dirty_sixel_strips(&cur[1..], &cur, GEOM).is_err());
+        let empty = CanvasBandGeom { rows: 0, ..GEOM };
+        assert_eq!(compute_dirty_sixel_strips(&[], &[], empty).unwrap(), []);
+        assert_eq!(compute_dirty_sixel_strips(&[], &[1], empty).unwrap(), []);
+        let tiny = CanvasBandGeom {
+            rows: 1,
+            cell_h: 5,
+            ..GEOM
+        };
+        assert_eq!(
+            compute_dirty_sixel_strips(&white(tiny), &[], tiny).unwrap(),
+            []
+        );
+
+        // One 6 px cell is one band; one pixel is less than a band.
+        let cell = CanvasBandGeom {
+            origin_col: 0,
+            origin_row: 0,
+            cols: 1,
+            rows: 1,
+            px_w: 8,
+            cell_h: 6,
+        };
+        let one = SixelStrip {
+            row0: 0,
+            rows: 1,
+            px_h: 6,
+        };
+        let mut cur = white(cell);
+        assert_eq!(compute_dirty_sixel_strips(&cur, &[], cell).unwrap(), [one]);
+        cur[0] = 0;
+        assert_eq!(
+            compute_dirty_sixel_strips(&cur, &white(cell), cell).unwrap(),
+            [one]
+        );
+        let pixel = CanvasBandGeom {
+            px_w: 1,
+            cell_h: 1,
+            ..cell
+        };
+        let black = [0, 0, 0, 255];
+        assert_eq!(compute_dirty_sixel_strips(&black, &[], pixel).unwrap(), []);
+        assert_eq!(
+            compute_dirty_sixel_strips(&black, &[9; 4], pixel).unwrap(),
+            []
+        );
+        assert_eq!(
+            encode_sixel_rgba(&black, 1, 1),
+            "\x1bP0;1;q\"1;1;1;1#0;2;0;0;0#0@\x1b\\"
+        );
+    }
+
+    fn frame(geom: CanvasBandGeom, rgb: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+        let w = geom.px_w as usize;
+        let h = usize::from(geom.rows) * usize::from(geom.cell_h);
+        (0..w * h)
+            .flat_map(|i| {
+                let [r, g, b] = rgb(i % w, i / w);
+                [r, g, b, 255]
+            })
+            .collect()
+    }
+
+    /// Exactly `n` distinct colors, all different in red below 256.
+    fn colors(n: usize) -> impl Fn(usize, usize) -> [u8; 3] {
+        move |x, y| {
+            let c = (x + y * 64) % n;
+            [(c * 37) as u8, (c >> 2) as u8 ^ 0x55, (c * 11) as u8]
+        }
+    }
+
+    #[test]
+    fn reused_scratch_matches_a_fresh_one() {
+        let geom = |px_w: u32, rows, cell_h| CanvasBandGeom {
+            origin_col: 1,
+            origin_row: 2,
+            cols: (px_w / 8) as u16,
+            rows,
+            px_w,
+            cell_h,
+        };
+        let mut seed = 7u32;
+        let noise: Vec<u8> = (0..1024 * 240)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let v = (seed >> 24) as u8;
+                [v, 255 - v, v, 255]
+            })
+            .collect();
+        let cases = [
+            (geom(64, 2, 12), frame(geom(64, 2, 12), |_, _| [30, 60, 90])),
+            (
+                geom(256, 1, 12),
+                frame(geom(256, 1, 12), |x, _| [x as u8; 3]),
+            ),
+            (
+                geom(256, 1, 12),
+                frame(geom(256, 1, 12), |x, y| match (x, y) {
+                    (0, 0) => [200, 40, 90],
+                    _ => [x as u8; 3],
+                }),
+            ),
+            (geom(64, 2, 12), frame(geom(64, 2, 12), colors(256))),
+            (geom(64, 2, 12), frame(geom(64, 2, 12), colors(257))),
+            (
+                geom(200, 3, 18),
+                frame(geom(200, 3, 18), |x, y| {
+                    if y < 10 {
+                        [24, 28, 38]
+                    } else if x % 50 == 0 {
+                        [60, 70, 90]
+                    } else if (x / 3 + y / 2) % 7 == 0 {
+                        [(x * 5) as u8, 200, (y * 9) as u8]
+                    } else {
+                        [17, 20, 27]
+                    }
+                }),
+            ),
+            (geom(1024, 12, 20), noise),
+        ];
+
+        let mut scratch = SixelScratch::default();
+        assert_eq!(scratch.enc.out.capacity() + scratch.lut.capacity(), 0);
+        let mut split = false;
+        // Forwards, then backwards, so each case follows buffers grown by another.
+        for (geom, frame) in cases.iter().chain(cases.iter().rev()) {
+            let strip = compute_dirty_sixel_strip(frame, &[], *geom)
+                .unwrap()
+                .unwrap();
+            for tmux in [false, true] {
+                let (mut fresh, mut reused) = (Vec::new(), Vec::new());
+                let n = emit_sixel_strip_with_passthrough(
+                    &mut fresh,
+                    frame,
+                    &mut Vec::new(),
+                    *geom,
+                    strip,
+                    tmux,
+                )
+                .unwrap();
+                let m = emit_sixel_strip_with_scratch(
+                    &mut reused,
+                    frame,
+                    &mut Vec::new(),
+                    *geom,
+                    strip,
+                    tmux,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert!(n == m && fresh == reused, "{geom:?} tmux={tmux}");
+                split |= tmux && fresh.windows(2).filter(|w| w == b"\x1b[").count() > 1;
+            }
+        }
+        assert!(split, "no case crossed the 512 KiB tmux split");
+
+        // Up to 256 colors never touch the nearest-color cache or the median-cut histogram.
+        let mut fresh = SixelScratch::default();
+        let (geom, solid) = &cases[0];
+        let strip = compute_dirty_sixel_strip(solid, &[], *geom)
+            .unwrap()
+            .unwrap();
+        let mut out = Vec::new();
+        emit_sixel_strip_with_scratch(
+            &mut out,
+            solid,
+            &mut Vec::new(),
+            *geom,
+            strip,
+            false,
+            &mut fresh,
+        )
+        .unwrap();
+        assert_eq!(fresh.lut.capacity() + fresh.cut.hist_count.capacity(), 0);
+        assert!(
+            out.ends_with(b"\x1bP0;1;q\"1;1;64;24#0;2;12;24;35#0!64~-#0!64~-#0!64~-#0!64~\x1b\\")
+        );
+    }
+
+    #[test]
+    fn exact_palette_keeps_256_colors_and_rejects_257() {
+        let geom = CanvasBandGeom {
+            cols: 8,
+            rows: 2,
+            px_w: 64,
+            ..GEOM
+        };
+        let mut s = SixelScratch::default();
+        let exact = frame(geom, colors(256));
+        assert!(exact_palette(&exact, 64 * 24, &mut s));
+        let first_seen: Vec<Rgb> = (0..256).map(|c| colors(256)(c, 0).into()).collect();
+        assert_eq!(s.palette, first_seen);
+        assert!(s
+            .indexed
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| c as usize == i % 256));
+        let pixels = decode_strip(&encode_canvas_strip(&exact, 64, 24), 64, 24);
+        let pct = |v: u8| ((v as u32 * 100 + 127) / 255) as u8;
+        for (i, &p) in pixels.iter().enumerate() {
+            let [r, g, b] = colors(256)(i % 64, i / 64);
+            assert_eq!(p, (pct(r), pct(g), pct(b)));
+        }
+
+        assert!(!exact_palette(&frame(geom, colors(257)), 64 * 24, &mut s));
+        assert!(s.palette.is_empty() && s.indexed.is_empty());
+        quantize_canvas_strip(&frame(geom, colors(257)), &mut s);
+        assert!(s.palette.len() <= 256 && s.indexed.len() == 64 * 24);
+    }
+
+    #[test]
+    fn leading_empty_columns_are_one_run() {
+        for lead in [0usize, 1, 3, 4, 20] {
+            // White with one red column at `lead`.
+            let mut px = [255u8; 4].repeat(32 * 6);
+            for y in 0..6 {
+                px[(y * 32 + lead) * 4 + 1..][..2].fill(0);
+            }
+            let sixel = encode_sixel_rgba(&px, 32, 6);
+            assert!(!sixel.contains("!0?"), "{sixel}");
+            let red = usize::from(lead > 0);
+            let run = match lead {
+                0 => String::new(),
+                1..=3 => "?".repeat(lead),
+                _ => format!("!{lead}?"),
+            };
+            assert!(sixel.contains(&format!("#{red}{run}~")), "{sixel}");
+            for (i, &p) in decode_strip(&sixel, 32, 6).iter().enumerate() {
+                let want = if i % 32 == lead {
+                    (100, 0, 0)
+                } else {
+                    (100, 100, 100)
+                };
+                assert_eq!(p, want);
+            }
+        }
+    }
+
+    /// Accepts `.0` bytes, then fails every write that would go past them.
+    struct FailAfter(usize);
+
+    impl io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(buf.len())
+                .ok_or(io::ErrorKind::BrokenPipe)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn emit_all(
+        out: &mut impl io::Write,
+        cur: &[u8],
+        prev: &mut Vec<u8>,
+        geom: CanvasBandGeom,
+        strips: &[SixelStrip],
+    ) -> Result<()> {
+        let mut scratch = SixelScratch::default();
+        for &strip in strips {
+            emit_sixel_strip_with_scratch(out, cur, prev, geom, strip, false, &mut scratch)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_strip_stays_dirty_after_the_strips_before_it() {
+        let prev0 = white(GEOM);
+        let mut cur = prev0.clone();
+        for row in [1, 4, 7] {
+            cur[row * ROW_BYTES..][..ROW_BYTES / 2].fill(0x40);
+        }
+        let strip = |row0| SixelStrip {
+            row0,
+            rows: 1,
+            px_h: 12,
+        };
+        let strips = compute_dirty_sixel_strips(&cur, &prev0, GEOM).unwrap();
+        assert_eq!(strips, [strip(1), strip(4), strip(7)]);
+        let mut first = Vec::new();
+        emit_all(&mut first, &cur, &mut prev0.clone(), GEOM, &strips[..1]).unwrap();
+        // Fail the middle strip at its cursor move, then at its Sixel.
+        for budget in [first.len(), first.len() + GEOM.cursor_to_row(4).len()] {
+            let mut prev = prev0.clone();
+            let failed = emit_all(&mut FailAfter(budget), &cur, &mut prev, GEOM, &strips);
+            assert!(failed.is_err());
+            assert_eq!(prev[..2 * ROW_BYTES], cur[..2 * ROW_BYTES]);
+            assert_eq!(prev[2 * ROW_BYTES..], prev0[2 * ROW_BYTES..]);
+            let left = compute_dirty_sixel_strips(&cur, &prev, GEOM).unwrap();
+            assert_eq!(left, [strip(4), strip(7)]);
+            emit_all(&mut io::sink(), &cur, &mut prev, GEOM, &left).unwrap();
+            assert_eq!(prev, cur);
+        }
+    }
+
+    #[test]
+    fn a_failed_last_strip_keeps_its_unencoded_tail_dirty() {
+        // 20 px cells over 13 rows: the last row encodes 18 of its 20 pixel rows.
+        let geom = CanvasBandGeom {
+            rows: 13,
+            cell_h: 20,
+            ..GEOM
+        };
+        let row_bytes = 16 * 20 * 4;
+        let prev0 = white(geom);
+        let mut cur = prev0.clone();
+        cur[0] = 0;
+        cur[12 * row_bytes..].fill(0x40);
+        let last = SixelStrip {
+            row0: 12,
+            rows: 1,
+            px_h: 18,
+        };
+        let first_strip = SixelStrip {
+            row0: 0,
+            rows: 3,
+            px_h: 60,
+        };
+        let strips = compute_dirty_sixel_strips(&cur, &prev0, geom).unwrap();
+        assert_eq!(strips, [first_strip, last]);
+
+        let mut first = Vec::new();
+        emit_all(&mut first, &cur, &mut prev0.clone(), geom, &[first_strip]).unwrap();
+        let budget = first.len() + geom.cursor_to_row(12).len();
+        let mut prev = prev0.clone();
+        assert!(emit_all(&mut FailAfter(budget), &cur, &mut prev, geom, &strips).is_err());
+        assert_eq!(prev[12 * row_bytes..], prev0[12 * row_bytes..]);
+        assert_eq!(
+            compute_dirty_sixel_strips(&cur, &prev, geom).unwrap(),
+            [last]
+        );
+        // The retry records the unencoded tail too, so the next frame is clean.
+        emit_all(&mut Vec::new(), &cur, &mut prev, geom, &[last]).unwrap();
+        assert_eq!(prev, cur);
+        assert_eq!(compute_dirty_sixel_strips(&cur, &prev, geom).unwrap(), []);
     }
 }
