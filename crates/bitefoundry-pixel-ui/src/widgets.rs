@@ -88,11 +88,8 @@ impl<'a, 'b> Painter<'a, 'b> {
     }
 
     fn center(&mut self, r: Rect, text: &str, color: Rgba) {
-        let [x, y, w, h] = self.px(r);
-        let size = self.secondary;
-        let dx = ((w - self.ctx.measure_text(text, size, Attrs::new())) / 2.).max(0.);
         self.ctx
-            .draw_text(text, [x + dx, y, w - dx, h], size, color, Attrs::new());
+            .draw_text_centered(text, self.px(r), self.secondary, color, Attrs::new());
     }
 
     fn menu_row(
@@ -398,6 +395,25 @@ mod tests {
                 assert!(rows[92][..20].iter().any(|p| *p != WHITE));
                 assert!(pixels[96 * 200..].iter().all(|p| *p == WHITE));
             }
+        }
+    }
+
+    #[test]
+    fn centered_text_matches_measuring_then_drawing() {
+        let ink = StudioPalette::LIGHT.ink;
+        let rect = [20., 30., 60., 20.];
+        for text in ["Ctrl+C", "Ctrl+Shift+Alt+Delete"] {
+            let (fits, old) = paint(|ctx| {
+                let [x, y, w, h] = rect;
+                let line_w = ctx.measure_text(text, 14., Attrs::new());
+                let dx = ((w - line_w) / 2.).max(0.);
+                ctx.draw_text(text, [x + dx, y, w - dx, h], 14., ink, Attrs::new());
+                line_w <= w
+            });
+            let ((), new) = paint(|ctx| ctx.draw_text_centered(text, rect, 14., ink, Attrs::new()));
+            assert_eq!(fits, text == "Ctrl+C");
+            assert!(new.iter().any(|p| *p != WHITE));
+            assert!(old == new, "{text}");
         }
     }
 

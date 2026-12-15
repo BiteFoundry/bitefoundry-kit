@@ -39,7 +39,7 @@ pub use compositor::{
 pub use surface::{
     blend_glyph_mask, cell_pixels, linear_gradient, radial_gradient, rgba_to_premultiplied_pixmap,
     snapped_glyph, ui_font_px, DrawCtx, PixelHitCollector, PixelOverlayRect, PixelSurface, PxRect,
-    Rgba, StudioPalette, UiFontRole,
+    Rgba, StudioPalette, TextShapeCache, UiFontRole,
 };
 pub use widgets::{
     ContextMenu, ContextMenuPaintResult, OverlayScrollbarHits, OverlayScrollbars,

@@ -1,11 +1,11 @@
 //! Studio drawing primitives. Rectangles in pixels use [x, y, width, height].
 use bitefoundry_theme::SemanticStyles;
-use bitefoundry_tui_chrome::Editor;
+use bitefoundry_tui_chrome::{Editor, FrameLruCache};
 use bitefoundry_tui_mouse::{visual_col_to_byte_offset, HitMap};
 use cosmic_text::{
-    Attrs, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting,
-    LayoutGlyph, Metrics, PhysicalGlyph, Shaping, SwashCache, SwashContent, SwashImage, Weight,
-    Wrap,
+    Attrs, AttrsOwned, Buffer, CacheKey, Ellipsize, EllipsizeHeightLimit, Family, FontSystem,
+    Hinting, LayoutGlyph, Metrics, PhysicalGlyph, Shaping, SwashCache, SwashContent, SwashImage,
+    Weight, Wrap,
 };
 use ratatui::layout::Rect;
 use std::sync::LazyLock;
@@ -570,21 +570,48 @@ static TRANSFER: LazyLock<GlyphTransfer> = LazyLock::new(|| {
     }
 });
 
-pub fn blend_glyph_mask(dst: Rgba, ink: Rgba, coverage: u8) -> Rgba {
-    let lut = &*TRANSFER;
-    let luma = |[r, g, b, _]: Rgba| 54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b);
-    let weights = if luma(ink) < luma(dst) {
-        &lut.dark
-    } else {
-        &lut.light
-    };
-    let a = (weights[coverage as usize] * u32::from(ink[3]) + 127) / 255;
-    let mut out = [255; 4];
-    for i in 0..3 {
-        let sum = lut.lin[ink[i] as usize] * a + lut.lin[dst[i] as usize] * (65535 - a);
-        out[i] = lut.enc[((sum + 32767) / 65535) as usize];
+fn luma([r, g, b, _]: Rgba) -> u32 {
+    54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b)
+}
+
+/// The ink half of [`blend_glyph_mask`], computed once per glyph.
+struct MaskInk {
+    lut: &'static GlyphTransfer,
+    luma: u32,
+    lin: [u32; 3],
+    alpha: u32,
+}
+
+impl MaskInk {
+    fn new(ink: Rgba) -> Self {
+        let lut = &*TRANSFER;
+        Self {
+            lut,
+            luma: luma(ink),
+            lin: [ink[0], ink[1], ink[2]].map(|c| lut.lin[c as usize]),
+            alpha: u32::from(ink[3]),
+        }
     }
-    out
+
+    fn blend(&self, dst: Rgba, coverage: u8) -> Rgba {
+        let lut = self.lut;
+        let weights = if self.luma < luma(dst) {
+            &lut.dark
+        } else {
+            &lut.light
+        };
+        let a = (weights[coverage as usize] * self.alpha + 127) / 255;
+        let mut out = [255; 4];
+        for i in 0..3 {
+            let sum = self.lin[i] * a + lut.lin[dst[i] as usize] * (65535 - a);
+            out[i] = lut.enc[((sum + 32767) / 65535) as usize];
+        }
+        out
+    }
+}
+
+pub fn blend_glyph_mask(dst: Rgba, ink: Rgba, coverage: u8) -> Rgba {
+    MaskInk::new(ink).blend(dst, coverage)
 }
 
 // Swash blits COLR layers onto transparent black, while embedded PNGs are straight RGBA.
@@ -639,6 +666,7 @@ impl PixelSurface<'_> {
     ) {
         let widen = bold && needs_synthetic_bold(fonts, glyph.cache_key, image.content);
         let premul = image.content == SwashContent::Color && color_outline(fonts, glyph.cache_key);
+        let ink = MaskInk::new(color);
         let p = image.placement;
         let left = glyph.x + p.left;
         let top = glyph.y - p.top;
@@ -660,7 +688,16 @@ impl PixelSurface<'_> {
                         };
                         let pos = py as usize * self.width() as usize + px as usize;
                         let dst = &mut self.pix.data_mut().as_chunks_mut::<4>().0[pos];
-                        *dst = blend_glyph_mask(*dst, color, coverage);
+                        // Both shortcuts return exactly what blend_glyph_mask would.
+                        // A transparent destination still becomes opaque at zero coverage.
+                        if coverage == 0 && dst[3] == 255 {
+                            continue;
+                        }
+                        *dst = if coverage == 255 && color[3] == 255 {
+                            color
+                        } else {
+                            ink.blend(*dst, coverage)
+                        };
                     }
                     SwashContent::Color => {
                         let src = image.data.as_chunks::<4>().0[i];
@@ -675,18 +712,86 @@ impl PixelSurface<'_> {
     }
 }
 
+/// One hinted line, with an end ellipsis when it has a width.
+fn shape_buffer(
+    fonts: &mut FontSystem,
+    text: &str,
+    px: f32,
+    attrs: &Attrs<'_>,
+    width: Option<f32>,
+) -> Buffer {
+    let mut b = Buffer::new_empty(Metrics::new(px, px * 1.2));
+    b.set_hinting(Hinting::Enabled);
+    b.set_wrap(Wrap::None);
+    if width.is_some() {
+        b.set_size(width, None);
+        b.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+    }
+    b.set_text(text, attrs, Shaping::Advanced, None);
+    b.shape_until_scroll(fonts, false);
+    b
+}
+
+type ShapeKey = (String, AttrsOwned, u32, Option<u32>, u64);
+
+/// Shaped fixed UI labels, keyed by every shaping input and evicting the least
+/// recently used half when full. Change `font_gen` whenever the fonts change.
+#[derive(Debug)]
+pub struct TextShapeCache {
+    lru: FrameLruCache<ShapeKey, Buffer>,
+}
+
+impl Default for TextShapeCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextShapeCache {
+    pub fn new() -> Self {
+        Self {
+            lru: FrameLruCache::new(512),
+        }
+    }
+    pub fn clear(&mut self) {
+        self.lru.clear();
+    }
+    pub fn len(&self) -> usize {
+        self.lru.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.lru.is_empty()
+    }
+
+    fn get_or_shape(
+        &mut self,
+        fonts: &mut FontSystem,
+        font_gen: u64,
+        text: &str,
+        px: f32,
+        attrs: &Attrs<'_>,
+        width: Option<f32>,
+    ) -> Option<&Buffer> {
+        let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
+        let key = (
+            text.to_owned(),
+            AttrsOwned::new(attrs),
+            bits(px),
+            width.map(bits),
+            font_gen,
+        );
+        // Every entry shares frame 0, so eviction follows access order alone.
+        if self.lru.get(&key, 0).is_none() {
+            let buffer = shape_buffer(fonts, text, px, attrs, width);
+            self.lru.insert(key.clone(), 0, buffer);
+        }
+        self.lru.get(&key, 0)
+    }
+}
+
 impl DrawCtx<'_> {
     fn shape(&mut self, text: &str, px: f32, attrs: Attrs<'_>, width: Option<f32>) -> Buffer {
-        let mut b = Buffer::new_empty(Metrics::new(px, px * 1.2));
-        b.set_hinting(Hinting::Enabled);
-        b.set_wrap(Wrap::None);
-        if width.is_some() {
-            b.set_size(width, None);
-            b.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-        }
-        b.set_text(text, &attrs, Shaping::Advanced, None);
-        b.shape_until_scroll(self.fonts, false);
-        b
+        shape_buffer(self.fonts, text, px, &attrs, width)
     }
     pub fn measure_text(&mut self, text: &str, px: f32, attrs: Attrs<'_>) -> f32 {
         if px <= 0. {
@@ -704,6 +809,69 @@ impl DrawCtx<'_> {
         }
         let b = self.shape(text, px, attrs, Some(rect[2]));
         self.draw_run(&b, rect, color, None);
+    }
+
+    /// [`Self::measure_text`] for a fixed label, shaped once per cache entry.
+    pub fn measure_text_cached(
+        &mut self,
+        cache: &mut TextShapeCache,
+        font_gen: u64,
+        text: &str,
+        px: f32,
+        attrs: Attrs<'_>,
+    ) -> f32 {
+        if px <= 0. {
+            return 0.;
+        }
+        cache
+            .get_or_shape(self.fonts, font_gen, text, px, &attrs, None)
+            .and_then(|b| b.layout_runs().next())
+            .map_or(0., |r| r.line_w)
+    }
+
+    /// [`Self::draw_text`] for a fixed label. Placement, tail bands and color
+    /// apply on every call; only the shaping is cached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_cached(
+        &mut self,
+        cache: &mut TextShapeCache,
+        font_gen: u64,
+        text: &str,
+        rect: PxRect,
+        px: f32,
+        color: Rgba,
+        attrs: Attrs<'_>,
+    ) {
+        if px <= 0. || rect[2] <= 0. || rect[3] <= 0. {
+            return;
+        }
+        let shaped = cache.get_or_shape(self.fonts, font_gen, text, px, &attrs, Some(rect[2]));
+        if let Some(b) = shaped {
+            self.draw_run(b, rect, color, None);
+        }
+    }
+
+    /// [`Self::draw_text`] centered horizontally. A line that fits is shaped once.
+    pub fn draw_text_centered(
+        &mut self,
+        text: &str,
+        rect: PxRect,
+        px: f32,
+        color: Rgba,
+        attrs: Attrs<'_>,
+    ) {
+        if px <= 0. || rect[2] <= 0. || rect[3] <= 0. {
+            return;
+        }
+        let b = shape_buffer(self.fonts, text, px, &attrs, None);
+        let line_w = b.layout_runs().next().map_or(0., |r| r.line_w);
+        let [x, y, w, h] = rect;
+        if line_w <= w {
+            let dx = (w - line_w) / 2.;
+            self.draw_run(&b, [x + dx, y, w - dx, h], color, None);
+        } else {
+            self.draw_text(text, rect, px, color, attrs);
+        }
     }
 
     fn draw_run(&mut self, b: &Buffer, [x, y, w, h]: PxRect, color: Rgba, cell_w: Option<f32>) {
@@ -1028,6 +1196,177 @@ mod tests {
             [255, 136, 32, 255, 128]
         );
         assert!(!needs_synthetic_bold(&mut fonts, key, SwashContent::Color));
+    }
+
+    #[test]
+    fn mask_fast_paths_match_blend_glyph_mask_bit_for_bit() {
+        let lut = &*TRANSFER;
+        // Both shortcuts rely on an exact sRGB round trip.
+        assert!((0..=255).all(|v| lut.enc[lut.lin[usize::from(v)] as usize] == v));
+        // The formula before MaskInk, kept verbatim.
+        let reference = |dst: Rgba, ink: Rgba, coverage: u8| {
+            let luma =
+                |[r, g, b, _]: Rgba| 54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b);
+            let weights = if luma(ink) < luma(dst) {
+                &lut.dark
+            } else {
+                &lut.light
+            };
+            let a = (weights[coverage as usize] * u32::from(ink[3]) + 127) / 255;
+            let mut out = [255; 4];
+            for i in 0..3 {
+                let sum = lut.lin[ink[i] as usize] * a + lut.lin[dst[i] as usize] * (65535 - a);
+                out[i] = lut.enc[((sum + 32767) / 65535) as usize];
+            }
+            out
+        };
+        let dsts: [Rgba; 7] = [
+            WHITE,
+            [255, 255, 255, 128],
+            [255, 255, 255, 0],
+            BLACK,
+            [0, 0, 0, 128],
+            [0, 0, 0, 0],
+            [90, 140, 200, 255],
+        ];
+        let inks: [Rgba; 7] = [
+            BLACK,
+            [0, 0, 0, 128],
+            [0, 0, 0, 0],
+            WHITE,
+            [255, 255, 255, 128],
+            [40, 200, 120, 255],
+            [200, 30, 60, 128],
+        ];
+        for (dst, ink) in dsts.into_iter().flat_map(|d| inks.map(|i| (d, i))) {
+            for c in 0..=255 {
+                assert_eq!(blend_glyph_mask(dst, ink, c), reference(dst, ink, c));
+            }
+        }
+
+        // Bold glyphs from a static, non-bold face are widened.
+        let mut fonts = FontSystem::new();
+        let ids: Vec<_> = fonts.db().faces().map(|f| f.id).collect();
+        let key = |id| CacheKey::new(id, 1, 15., (0., 0.), Weight::BOLD, CacheKeyFlags::empty()).0;
+        let id = ids
+            .into_iter()
+            .find(|&id| needs_synthetic_bold(&mut fonts, key(id), SwashContent::Mask))
+            .expect("a static regular face");
+        let glyph = PhysicalGlyph {
+            cache_key: key(id),
+            x: 0,
+            y: 0,
+        };
+        let coverage = [0, 1, 127, 255];
+        let mut image = SwashImage::new();
+        image.placement.width = 4;
+        image.placement.height = dsts.len() as u32;
+        image.data = coverage.repeat(dsts.len());
+        for (widen, ink) in [false, true].into_iter().flat_map(|w| inks.map(|i| (w, i))) {
+            let mut pixels: Vec<Rgba> = dsts.iter().flat_map(|&d| [d; 5]).collect();
+            PixelSurface::new(pixels.as_flattened_mut(), 5, 7).blend_glyph_image(
+                &mut fonts,
+                &glyph,
+                &image,
+                ink,
+                widen,
+                [0, 0, 5, 7],
+            );
+            for (y, dst) in dsts.into_iter().enumerate() {
+                for x in 0..5 {
+                    let expected = match (widen, coverage.get(x)) {
+                        (true, _) => blend_glyph_mask(dst, ink, widened_coverage(&coverage, x)),
+                        (false, Some(&c)) => blend_glyph_mask(dst, ink, c),
+                        (false, None) => dst,
+                    };
+                    assert_eq!(pixels[y * 5 + x], expected, "{dst:?} {ink:?} {x} {widen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_shape_cache_keys_every_input_and_draws_like_draw_text() {
+        let mut fonts = FontSystem::new();
+        let mut swash = SwashCache::new();
+        let mut cache = TextShapeCache::default();
+        assert!(cache.is_empty());
+        let mut draw =
+            |cache: Option<&mut TextShapeCache>, rect: PxRect, color: Rgba, tail: bool| {
+                let mut pixels = [WHITE; 64 * 24];
+                {
+                    let mut surf = PixelSurface::new(pixels.as_flattened_mut(), 64, 24);
+                    if tail {
+                        surf.set_tail_bands(vec![(0, 64, 16, 24)]);
+                    }
+                    let mut ctx = DrawCtx {
+                        surf: &mut surf,
+                        palette: &StudioPalette::LIGHT,
+                        fonts: &mut fonts,
+                        swash: &mut swash,
+                    };
+                    let attrs = Attrs::new();
+                    match cache {
+                        Some(c) => ctx.draw_text_cached(c, 0, "Label", rect, 13., color, attrs),
+                        None => ctx.draw_text("Label", rect, 13., color, attrs),
+                    }
+                }
+                pixels
+            };
+        let rect = [4., 2., 48., 20.];
+        let plain = draw(None, rect, BLACK, false);
+        assert!(plain.iter().any(|p| *p != WHITE));
+        assert_eq!(draw(Some(&mut cache), rect, BLACK, false), plain);
+        // Placement, tail bands and color apply after the cache.
+        for (rect, color, tail) in [
+            ([10., 3., 48., 20.], BLACK, false),
+            (rect, [200, 0, 0, 255], false),
+            (rect, BLACK, true),
+        ] {
+            let cached = draw(Some(&mut cache), rect, color, tail);
+            assert_eq!(cached, draw(None, rect, color, tail));
+        }
+        assert_eq!(cache.len(), 1);
+
+        let mut pixels = [WHITE; 4];
+        let mut ctx = DrawCtx {
+            surf: &mut PixelSurface::new(pixels.as_flattened_mut(), 2, 2),
+            palette: &StudioPalette::LIGHT,
+            fonts: &mut fonts,
+            swash: &mut swash,
+        };
+        // An unbounded width is its own entry.
+        let width = ctx.measure_text_cached(&mut cache, 0, "Label", 13., Attrs::new());
+        assert_eq!(width, ctx.measure_text("Label", 13., Attrs::new()));
+        assert_eq!(cache.len(), 2);
+        let bold = Attrs::new().weight(Weight::BOLD);
+        for (text, px, attrs, font_gen) in [
+            ("Other", 13., Attrs::new(), 0),
+            ("Label", 14., Attrs::new(), 0),
+            ("Label", 13., bold, 0),
+            ("Label", 13., Attrs::new(), 1),
+        ] {
+            let before = cache.len();
+            ctx.measure_text_cached(&mut cache, font_gen, text, px, attrs.clone());
+            assert_eq!(cache.len(), before + 1, "{text} {px} {font_gen}");
+            ctx.measure_text_cached(&mut cache, font_gen, text, px, attrs);
+            assert_eq!(cache.len(), before + 1, "{text} {px} {font_gen}");
+        }
+
+        let mut small = TextShapeCache {
+            lru: FrameLruCache::new(4),
+        };
+        for text in ["a", "b", "c", "d", "e"] {
+            ctx.measure_text_cached(&mut small, 0, text, 13., Attrs::new());
+        }
+        let held = small.len();
+        assert!(held < 5);
+        ctx.measure_text_cached(&mut small, 0, "e", 13., Attrs::new());
+        assert_eq!(small.len(), held);
+        ctx.measure_text_cached(&mut small, 0, "a", 13., Attrs::new());
+        assert_eq!(small.len(), held + 1);
+        small.clear();
+        assert!(small.is_empty());
     }
 
     #[test]
