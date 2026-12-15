@@ -140,6 +140,56 @@ fn is_paste_boundary_event(ev: &Event) -> bool {
     }
 }
 
+/// Unprocessed events after which a queued `Drag` may belong to a new, unconfirmed drag.
+fn breaks_drag_continuity(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(_)
+            | Event::Paste(_)
+            | Event::FocusLost
+            | Event::Resize(_, _)
+            | Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(_) | MouseEventKind::Up(_),
+                ..
+            })
+    )
+}
+
+/// Returns `true` when `ev` may overwrite the last of the `queued` events (oldest first).
+/// The continuity scan runs only for an active same-button, same-modifier `Drag` pair.
+fn replaces_last_interactive<'a>(
+    mut queued: impl DoubleEndedIterator<Item = &'a Event>,
+    ev: &Event,
+    drag_active: bool,
+) -> bool {
+    match (queued.next_back(), ev) {
+        (Some(Event::Resize(_, _)), Event::Resize(_, _)) => true,
+        (Some(Event::Mouse(last)), Event::Mouse(next)) => match (last.kind, next.kind) {
+            (MouseEventKind::Moved, MouseEventKind::Moved) => true,
+            (MouseEventKind::Drag(a), MouseEventKind::Drag(b)) => {
+                drag_active
+                    && a == b
+                    && last.modifiers == next.modifiers
+                    && !queued.any(breaks_drag_continuity)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Like [`coalesce_pushed_event`], but also collapses consecutive `Resize` events and, when
+/// `drag_active` (the drag already crossed its activation threshold), consecutive `Drag`
+/// events with the same button and modifiers unless `batch` still holds an unprocessed
+/// `Down`/`Up`/`Key`/`Paste`/`FocusLost`/`Resize` that may start a new, unconfirmed drag.
+pub fn coalesce_pushed_event_interactive(batch: &mut Vec<Event>, ev: Event, drag_active: bool) {
+    let merge = replaces_last_interactive(batch.iter(), &ev, drag_active);
+    match batch.last_mut() {
+        Some(last) if merge => *last = ev,
+        _ => batch.push(ev),
+    }
+}
+
 /// Synchronous, zero-`tokio` terminal event backlog with hover-storm coalescing and
 /// hitmap/paste-boundary-aware dual-bounded batch draining.
 #[derive(Debug, Default, Clone)]
@@ -178,6 +228,16 @@ impl TermEventBacklog {
             }
         }
         self.queue.push_back(ev);
+    }
+
+    /// Pushes `ev` onto the back of the backlog using the
+    /// [`coalesce_pushed_event_interactive`] rules.
+    pub fn push_interactive(&mut self, ev: Event, drag_active: bool) {
+        let merge = replaces_last_interactive(self.queue.iter(), &ev, drag_active);
+        match self.queue.back_mut() {
+            Some(last) if merge => *last = ev,
+            _ => self.queue.push_back(ev),
+        }
     }
 
     /// Pops the next queued event from the front of the backlog.
@@ -233,6 +293,51 @@ impl TermEventBacklog {
             pulled += 1;
             let stop_after = event_invalidates_hitmap(&ev) || is_paste_boundary_event(&ev);
             coalesce_pushed_event(&mut batch, ev);
+            if stop_after {
+                break;
+            }
+        }
+
+        batch
+    }
+
+    /// Like [`TermEventBacklog::drain_batch`], but coalesces via
+    /// [`coalesce_pushed_event_interactive`] and also stops after a mouse `Up` so callers can
+    /// rebuild their hitmap (and drag state) before resolving later pointer events.
+    pub fn drain_batch_interactive(
+        &mut self,
+        max_events: usize,
+        max_time: Duration,
+        drag_active: bool,
+    ) -> Vec<Event> {
+        if max_events == 0 || self.queue.is_empty() {
+            return Vec::new();
+        }
+        let started = Instant::now();
+        let mut batch = Vec::with_capacity(self.queue.len().min(max_events).min(64));
+        let mut pulled = 0usize;
+
+        while pulled < max_events {
+            if pulled > 0 && started.elapsed() >= max_time {
+                break;
+            }
+            if !batch.is_empty() && self.queue.front().is_some_and(is_paste_boundary_event) {
+                break;
+            }
+            let Some(ev) = self.queue.pop_front() else {
+                break;
+            };
+            pulled += 1;
+            let stop_after = event_invalidates_hitmap(&ev)
+                || is_paste_boundary_event(&ev)
+                || matches!(
+                    ev,
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(_),
+                        ..
+                    })
+                );
+            coalesce_pushed_event_interactive(&mut batch, ev, drag_active);
             if stop_after {
                 break;
             }
@@ -507,5 +612,220 @@ mod tests {
             ),
             Some(now + Duration::from_millis(120))
         );
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, modifiers: KeyModifiers) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row: 0,
+            modifiers,
+        })
+    }
+
+    fn drag(column: u16) -> Event {
+        mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            column,
+            KeyModifiers::NONE,
+        )
+    }
+
+    fn up(column: u16) -> Event {
+        mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            column,
+            KeyModifiers::NONE,
+        )
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Feeds `events` through both interactive push entry points and asserts they agree.
+    fn push_all_interactive(events: &[Event], drag_active: bool) -> Vec<Event> {
+        let mut batch = Vec::new();
+        let mut backlog = TermEventBacklog::new();
+        for ev in events {
+            coalesce_pushed_event_interactive(&mut batch, ev.clone(), drag_active);
+            backlog.push_interactive(ev.clone(), drag_active);
+        }
+        assert_eq!(Vec::from(backlog.queue), batch);
+        batch
+    }
+
+    #[test]
+    fn interactive_collapses_moves_and_resizes_but_never_discrete_events() {
+        for drag_active in [false, true] {
+            assert_eq!(
+                push_all_interactive(&[moved(1, 1), moved(2, 2), moved(3, 3)], drag_active),
+                vec![moved(3, 3)]
+            );
+            assert_eq!(
+                push_all_interactive(
+                    &[Event::Resize(80, 24), Event::Resize(100, 30)],
+                    drag_active
+                ),
+                vec![Event::Resize(100, 30)]
+            );
+
+            // Discrete events never collapse with each other and break move/resize coalescing.
+            let discrete = [
+                key(KeyCode::Char('j')),
+                Event::Paste("x".into()),
+                down(1, 0),
+                up(1),
+                mouse(MouseEventKind::ScrollUp, 1, KeyModifiers::NONE),
+                mouse(MouseEventKind::ScrollDown, 1, KeyModifiers::NONE),
+                Event::FocusGained,
+                Event::FocusLost,
+            ];
+            for d in discrete {
+                for edge in [moved(9, 9), Event::Resize(90, 30)] {
+                    let events = [edge.clone(), d.clone(), d.clone(), edge];
+                    assert_eq!(push_all_interactive(&events, drag_active), events.to_vec());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_drag_collapses_only_when_active_with_same_button_and_modifiers() {
+        // Unconfirmed drags keep every sample so the threshold crossing survives.
+        let threshold = [drag(0), drag(10), drag(0)];
+        assert_eq!(push_all_interactive(&threshold, false), threshold.to_vec());
+
+        assert_eq!(
+            push_all_interactive(&[drag(0), drag(10), drag(20)], true),
+            vec![drag(20)]
+        );
+
+        let right = mouse(
+            MouseEventKind::Drag(MouseButton::Right),
+            5,
+            KeyModifiers::NONE,
+        );
+        let shifted = mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            5,
+            KeyModifiers::SHIFT,
+        );
+        for other in [right, shifted] {
+            let events = [drag(1), other];
+            assert_eq!(push_all_interactive(&events, true), events.to_vec());
+        }
+    }
+
+    #[test]
+    fn interactive_drag_does_not_collapse_after_unprocessed_boundary() {
+        let boundaries = [
+            vec![up(10), down(20, 0)],
+            vec![key(KeyCode::Esc)],
+            vec![Event::FocusLost],
+            vec![Event::Resize(90, 30)],
+            vec![Event::Paste("x".into())],
+        ];
+        for boundary in boundaries {
+            let mut events = vec![drag(10)];
+            events.extend(boundary);
+            events.extend([drag(21), drag(22)]);
+            assert_eq!(push_all_interactive(&events, true), events);
+        }
+
+        // Events that cannot start a new drag keep an active drag collapsible.
+        assert_eq!(
+            push_all_interactive(&[drag(10), Event::FocusGained, drag(21), drag(22)], true),
+            vec![drag(10), Event::FocusGained, drag(22)]
+        );
+    }
+
+    #[test]
+    fn drain_batch_interactive_stops_on_boundaries_and_leaves_rest_queued() {
+        let scroll_up = mouse(MouseEventKind::ScrollUp, 6, KeyModifiers::NONE);
+        let scroll_down = mouse(MouseEventKind::ScrollDown, 6, KeyModifiers::NONE);
+        let paste_key = key(KeyCode::Char('a'));
+        let paste = Event::Paste("p".into());
+        let mut backlog = TermEventBacklog {
+            queue: VecDeque::from(vec![
+                drag(1),
+                drag(2),
+                down(3, 0),
+                drag(4),
+                drag(5),
+                up(5),
+                moved(6, 0),
+                scroll_up.clone(),
+                scroll_down.clone(),
+                Event::Resize(80, 24),
+                Event::Resize(90, 30),
+                drag(7),
+                key(KeyCode::Esc),
+                drag(8),
+                drag(9),
+                moved(10, 0),
+                paste_key.clone(),
+                paste.clone(),
+            ]),
+        };
+
+        let expected = [
+            (vec![drag(2), down(3, 0)], 15),
+            (vec![drag(5), up(5)], 12),
+            (vec![moved(6, 0), scroll_up], 10),
+            (vec![scroll_down], 9),
+            (vec![Event::Resize(80, 24)], 8),
+            (vec![Event::Resize(90, 30)], 7),
+            // The unprocessed Esc keeps the later drags distinct; the paste key starts a new batch.
+            (
+                vec![drag(7), key(KeyCode::Esc), drag(8), drag(9), moved(10, 0)],
+                2,
+            ),
+            (vec![paste_key], 1),
+            (vec![paste], 0),
+        ];
+        for (want, left) in expected {
+            assert_eq!(
+                backlog.drain_batch_interactive(BATCH_EVENT_CAP, Duration::MAX, true),
+                want
+            );
+            assert_eq!(backlog.len(), left);
+        }
+
+        // Unconfirmed drags are kept as-is and the batch still ends at Up.
+        backlog.queue.extend([drag(1), drag(2), up(2), moved(3, 0)]);
+        assert_eq!(
+            backlog.drain_batch_interactive(BATCH_EVENT_CAP, Duration::MAX, false),
+            vec![drag(1), drag(2), up(2)]
+        );
+        assert_eq!(backlog.len(), 1);
+    }
+
+    #[test]
+    fn plain_coalescing_and_drain_batch_keep_original_behavior() {
+        let events = [
+            drag(1),
+            drag(2),
+            Event::Resize(80, 24),
+            Event::Resize(90, 30),
+        ];
+        let mut batch = Vec::new();
+        let mut backlog = TermEventBacklog::new();
+        for ev in events.clone() {
+            coalesce_pushed_event(&mut batch, ev.clone());
+            backlog.push(ev);
+        }
+        assert_eq!(batch, events.to_vec());
+        assert_eq!(Vec::from(backlog.queue), events.to_vec());
+
+        // `drain_batch` neither collapses drags nor stops after `Up`.
+        let mut backlog = TermEventBacklog {
+            queue: VecDeque::from(vec![drag(1), drag(2), up(2), moved(3, 0)]),
+        };
+        assert_eq!(
+            backlog.drain_batch(BATCH_EVENT_CAP, Duration::MAX),
+            vec![drag(1), drag(2), up(2), moved(3, 0)]
+        );
+        assert!(backlog.is_empty());
     }
 }

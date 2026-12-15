@@ -34,8 +34,9 @@ pub use editor::{
 };
 pub use event_reader::EventReader;
 pub use pacer::{
-    coalesce_pushed_event, earliest_deadline, event_invalidates_hitmap, next_loop_deadline,
-    FramePacer, TermEventBacklog, BATCH_EVENT_CAP, BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
+    coalesce_pushed_event, coalesce_pushed_event_interactive, earliest_deadline,
+    event_invalidates_hitmap, next_loop_deadline, FramePacer, TermEventBacklog, BATCH_EVENT_CAP,
+    BATCH_TIME_CAP, FRAME_MIN_INTERVAL,
 };
 pub use safe_backend::{open_resilient_stdout, open_resilient_terminal, SafeCursorBackend};
 
