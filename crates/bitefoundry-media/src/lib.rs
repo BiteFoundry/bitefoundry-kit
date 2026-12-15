@@ -74,8 +74,9 @@ pub use render::{
     render_halfblocks, render_halfblocks_with_bg, RenderedTerminalImage,
 };
 pub use sixel::{
-    compute_dirty_sixel_strip, emit_sixel_strip, emit_sixel_strip_with_passthrough,
-    encode_sixel_rgba, redmean_dist_sq, sixel_band_rows, SixelStrip,
+    compute_dirty_sixel_strip, compute_dirty_sixel_strips, emit_sixel_strip,
+    emit_sixel_strip_with_passthrough, emit_sixel_strip_with_scratch, encode_sixel_rgba,
+    redmean_dist_sq, sixel_band_rows, SixelScratch, SixelStrip,
 };
 pub use sniff::{
     decode_data_image_uri, fonts_ready, is_image_attachment, is_image_mime_or_name,
