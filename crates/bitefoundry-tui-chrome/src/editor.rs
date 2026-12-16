@@ -8,9 +8,10 @@ use ratatui::{
     buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent},
     layout::Rect,
-    style::Modifier,
+    style::{Modifier, Style},
 };
-use unicode_width::UnicodeWidthStr;
+use std::ops::Range;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Composition lives in the prefix. The visible preedit already belongs to the draft.
 #[derive(Default)]
@@ -24,6 +25,7 @@ pub struct Editor {
     composer: HangulComposer,
     width: u16,
     clipped_rows: usize,
+    scroll: usize,
 }
 
 impl Editor {
@@ -59,6 +61,21 @@ impl Editor {
 
     pub fn set_clipped_rows(&mut self, rows: usize) {
         self.clipped_rows = rows;
+    }
+
+    /// First visible row of a field drawn with [`draw_multiline_wrapped`].
+    pub fn scroll(&self) -> usize {
+        self.scroll
+    }
+
+    /// Store the row returned by [`draw_multiline_wrapped`].
+    pub fn set_scroll(&mut self, row: usize) {
+        self.scroll = row;
+    }
+
+    /// Call when this editor moves to another field.
+    pub fn reset_scroll(&mut self) {
+        self.scroll = 0;
     }
 
     /// Returns true for editing keys. Navigation only moves the caret.
@@ -158,6 +175,34 @@ impl Editor {
         };
     }
 
+    /// Byte offset under an absolute cell of a field drawn with [`draw_multiline_wrapped`],
+    /// scrolling by the distance the pointer has left the field. Both cells of a wide
+    /// glyph select its start.
+    pub fn drag_offset(&mut self, text: &str, field: Rect, col: u16, row_y: u16) -> usize {
+        if field.is_empty() {
+            return text.len();
+        }
+        let wrapped = wrap_lines(text, field.width, text.len());
+        let last_row = wrapped.row_ends.len() - 1;
+        let height = usize::from(field.height);
+        let max_top = wrapped.row_ends.len().saturating_sub(height);
+        let top = self.scroll.min(max_top);
+        let target_row = if row_y < field.y {
+            self.scroll = top.saturating_sub(usize::from(field.y - row_y));
+            self.scroll
+        } else if row_y >= field.bottom() {
+            self.scroll = (top + usize::from(row_y - field.bottom()) + 1).min(max_top);
+            (self.scroll + height - 1).min(last_row)
+        } else {
+            self.scroll = top;
+            (top + usize::from(row_y - field.y)).min(last_row)
+        };
+        let target_col = col.saturating_sub(field.x);
+        (wrapped.glyphs.iter())
+            .find(|&&(row, c, _, _, w)| row == target_row && target_col < c + w)
+            .map_or(wrapped.row_ends[target_row], |g| g.2)
+    }
+
     /// Paint the visible rows, reversing the cursor and underlining the preedit.
     pub fn draw(
         &mut self,
@@ -221,11 +266,120 @@ impl Editor {
     }
 }
 
+/// Styles and overlays for [`draw_multiline_wrapped`].
+#[derive(Debug, Clone)]
+pub struct MultilineRender<'a> {
+    /// Surface and text style.
+    pub base: Style,
+    /// Byte range drawn with `selection_style` instead of `base`.
+    pub selection: Option<Range<usize>>,
+    pub selection_style: Style,
+    /// Composing text, underlined while the text before the caret ends with it.
+    pub preedit: Option<&'a str>,
+}
+
+/// Paint `text` wrapped by glyph into `field` from visual row `scroll`, clamped to the
+/// text and moved the least distance that keeps the caret visible. Returns the absolute
+/// cursor cell and the first visible row to store with [`Editor::set_scroll`].
+pub fn draw_multiline_wrapped(
+    buf: &mut Buffer,
+    field: Rect,
+    text: &str,
+    caret: usize,
+    scroll: usize,
+    style: &MultilineRender<'_>,
+) -> (Option<(u16, u16)>, usize) {
+    if field.is_empty() {
+        return (None, scroll);
+    }
+    let caret = text.floor_char_boundary(caret);
+    let composing = (style.preedit)
+        .filter(|p| text[..caret].ends_with(p))
+        .map(|p| caret - p.len()..caret);
+    let wrapped = wrap_lines(text, field.width, caret);
+    let (crow, ccol) = wrapped.caret;
+    let height = usize::from(field.height);
+    let top = scroll
+        .min(wrapped.row_ends.len().saturating_sub(height))
+        .min(crow)
+        .max((crow + 1).saturating_sub(height));
+    fill_surface(buf, field, style.base);
+    let mut tmp = [0u8; 4];
+    let visible = (wrapped.glyphs.iter())
+        .skip_while(|g| g.0 < top)
+        .take_while(|g| g.0 - top < height);
+    for &(row, col, at, ch, w) in visible {
+        let mut cell = if style.selection.as_ref().is_some_and(|s| s.contains(&at)) {
+            style.selection_style
+        } else {
+            style.base
+        };
+        if composing.as_ref().is_some_and(|p| p.contains(&at)) {
+            cell = cell.add_modifier(Modifier::UNDERLINED);
+        }
+        let y = field.y + (row - top) as u16;
+        buf.set_stringn(field.x + col, y, ch.encode_utf8(&mut tmp), w.into(), cell);
+    }
+    (Some((field.x + ccol, field.y + (crow - top) as u16)), top)
+}
+
+/// Text broken at newlines and before each glyph that would overflow the width.
+struct Wrapped {
+    /// `(row, col, byte, char, width)` of each drawn glyph, in text order.
+    glyphs: Vec<(usize, u16, usize, char, u16)>,
+    /// End byte of each visual row.
+    row_ends: Vec<usize>,
+    /// Row and column of the caret, kept inside the width.
+    caret: (usize, u16),
+}
+
+fn wrap_lines(text: &str, width: u16, caret: usize) -> Wrapped {
+    let (mut glyphs, mut row_ends) = (Vec::new(), Vec::new());
+    let (mut row, mut col, mut cursor) = (0, 0, None);
+    for (at, ch) in text.char_indices() {
+        if ch == '\n' {
+            if at == caret {
+                cursor = Some((row, col));
+            }
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+            continue;
+        }
+        // Control characters have no width and are not drawn.
+        let w = ch.width().unwrap_or(0) as u16;
+        if col + w > width && col > 0 {
+            row_ends.push(at);
+            (row, col) = (row + 1, 0);
+        }
+        if at == caret {
+            cursor = Some((row, col));
+        }
+        if w > 0 {
+            glyphs.push((row, col, at, ch, w));
+        }
+        col += w;
+    }
+    row_ends.push(text.len());
+    let (crow, ccol) = cursor.unwrap_or((row, col));
+    Wrapped {
+        glyphs,
+        row_ends,
+        caret: (crow, ccol.min(width.saturating_sub(1))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bitefoundry_theme::{editorial_light, SemanticStyles};
-    use ratatui::crossterm::event::KeyModifiers;
+    use ratatui::{crossterm::event::KeyModifiers, style::Color};
+
+    const PLAIN: MultilineRender<'static> = MultilineRender {
+        base: Style::new(),
+        selection: None,
+        selection_style: Style::new(),
+        preedit: None,
+    };
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -345,5 +499,99 @@ mod tests {
         e.draw(&mut buf, r, &s, &st, true, true);
         assert_eq!(buf[(3, 2)].symbol(), "ㅎ");
         assert_eq!(e.cursor, None);
+    }
+
+    #[test]
+    fn multiline_draw_keeps_scroll_and_caret_visible() {
+        let field = Rect::new(2, 1, 4, 2);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 4));
+        let empty = Rect::new(2, 1, 0, 2);
+        assert_eq!(
+            draw_multiline_wrapped(&mut buf, empty, "ab", 0, 7, &PLAIN),
+            (None, 7)
+        );
+        let s = "abcd한글\n123";
+        let draw = |buf: &mut Buffer, s, caret, scroll| {
+            draw_multiline_wrapped(buf, field, s, caret, scroll, &PLAIN)
+        };
+        assert_eq!(draw(&mut buf, s, s.len(), 0), (Some((5, 2)), 1));
+        assert_eq!(buf[(2, 1)].symbol(), "한");
+        assert_eq!(buf[(2, 2)].symbol(), "1");
+        assert_eq!(draw(&mut buf, s, "abcd".len(), 1), (Some((2, 1)), 1));
+        assert_eq!(draw(&mut buf, s, "abcd".len(), 0), (Some((2, 2)), 0));
+        assert_eq!(draw(&mut buf, s, 0, 1), (Some((2, 1)), 0));
+        assert_eq!(draw(&mut buf, "ab", 2, 1), (Some((4, 1)), 0));
+        assert_eq!(buf[(2, 2)].symbol(), " ");
+    }
+
+    #[test]
+    fn multiline_draw_styles_selection_and_preedit_suffix() {
+        let r = Rect::new(0, 0, 6, 1);
+        let style = MultilineRender {
+            selection: Some(0.."가".len()),
+            selection_style: Style::new().bg(Color::Blue),
+            preedit: Some("다"),
+            ..PLAIN
+        };
+        let s = "가나다";
+        let mut buf = Buffer::empty(r);
+        assert_eq!(
+            draw_multiline_wrapped(&mut buf, r, s, s.len(), 0, &style),
+            (Some((5, 0)), 0)
+        );
+        assert_eq!(buf[(0, 0)].bg, Color::Blue);
+        assert_eq!(buf[(2, 0)].bg, Color::Reset);
+        assert!(buf[(4, 0)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
+        let mut buf = Buffer::empty(r);
+        draw_multiline_wrapped(&mut buf, r, s, "가".len(), 0, &style);
+        assert!(!buf[(4, 0)].modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn drag_offset_selects_wide_glyph_start_from_either_cell() {
+        let mut e = Editor::default();
+        let r = Rect::new(10, 3, 4, 1);
+        assert_eq!(
+            [10, 11, 12, 13].map(|x| e.drag_offset("가나", r, x, 3)),
+            [0, 0, 3, 3]
+        );
+        assert_eq!(
+            e.drag_offset("가\n나", Rect::new(10, 3, 4, 2), 13, 3),
+            "가".len()
+        );
+        assert_eq!(
+            e.drag_offset("가나", Rect::new(10, 3, 0, 1), 10, 3),
+            "가나".len()
+        );
+    }
+
+    #[test]
+    fn drag_offset_scrolls_past_edges_and_clamps_stale_scroll() {
+        let mut e = Editor::default();
+        let r = Rect::new(0, 5, 3, 2);
+        let s = "a\nb\nc\nd";
+        e.set_scroll(2);
+        assert_eq!(e.drag_offset(s, r, 0, 5), 4);
+        assert_eq!(e.drag_offset(s, r, 0, 4), 2);
+        assert_eq!(e.scroll(), 1);
+        assert_eq!(e.drag_offset(s, r, 0, 7), 6);
+        assert_eq!(e.scroll(), 2);
+        e.reset_scroll();
+        assert_eq!(e.drag_offset(s, r, 0, 7), 4);
+        assert_eq!(e.scroll(), 1);
+        e.set_scroll(9);
+        assert_eq!(e.drag_offset("a\nb", r, 0, 6), 2);
+        assert_eq!(e.scroll(), 0);
+    }
+
+    #[test]
+    fn click_without_draw_follows_caret_not_stored_scroll() {
+        let mut e = Editor::default();
+        let s = "=1\n둘\n셋";
+        e.caret = s.len();
+        e.click(s, Rect::new(1, 1, 6, 2), 1, 2, true);
+        assert_eq!(e.caret, "=1\n둘\n".len());
+        assert_eq!(e.scroll(), 0);
     }
 }
