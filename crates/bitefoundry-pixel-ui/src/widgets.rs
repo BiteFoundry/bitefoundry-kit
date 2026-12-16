@@ -322,6 +322,43 @@ pub struct ThemePickerLabels<'a> {
     pub dark_tag: &'a str,
 }
 
+/// The backdrop dimming behind the theme picker card.
+pub const THEME_PICKER_SCRIM: Rgba = [0, 0, 0, 140];
+
+/// The theme picker card centred in `area`, in absolute cells.
+pub fn theme_picker_card_rect(area: Rect, filtered_len: usize) -> Rect {
+    let list = filtered_len.clamp(1, 14) as u16;
+    let (w, h) = (
+        area.width.saturating_sub(4).min(60),
+        (list + 5).min(area.height.saturating_sub(2)),
+    );
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+/// `card` grown by the widest card shadow (6 px across, 2 px above and 10 px
+/// below), in whole cells and clipped to `area`.
+pub fn shadow_pad_rect(card: Rect, area: Rect, cell: Cell) -> Rect {
+    if card.is_empty() {
+        return Rect::ZERO;
+    }
+    let (cw, ch) = cell;
+    let pad_x = 6u16.div_ceil(cw.max(1));
+    let (top, bottom) = (2u16.div_ceil(ch.max(1)), 10u16.div_ceil(ch.max(1)));
+    let (x, y) = (card.x.saturating_sub(pad_x), card.y.saturating_sub(top));
+    let grown = Rect {
+        x,
+        y,
+        width: card.right().saturating_add(pad_x) - x,
+        height: card.bottom().saturating_add(bottom) - y,
+    };
+    grown.intersection(area)
+}
+
 /// Dims `area` and paints the theme picker card on a surface rooted at `area`,
 /// as from `PixelCompositor::composite_overlay`. The layout and the filter caret,
 /// returned while the filter is being typed, are absolute cells.
@@ -333,29 +370,38 @@ pub fn paint_theme_picker_pixel(
     hover_filtered: Option<usize>,
     labels: &ThemePickerLabels<'_>,
 ) -> (ThemePickerLayout, Option<(u16, u16)>) {
+    if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
+        return (ThemePickerLayout::default(), None);
+    }
+    ctx.surf
+        .fill_rect(cell_pixels(area, area, cell), THEME_PICKER_SCRIM);
+    paint_theme_picker_card_pixel(ctx, area, area, cell, picker, hover_filtered, labels)
+}
+
+/// Paints only the theme picker card centred in `area` on a surface rooted at
+/// `origin`, such as its [`shadow_pad_rect`] under
+/// `PixelCompositor::composite_overlay_scrim`. Returns what
+/// [`paint_theme_picker_pixel`] does.
+pub fn paint_theme_picker_card_pixel(
+    ctx: &mut DrawCtx<'_>,
+    origin: Rect,
+    area: Rect,
+    cell: Cell,
+    picker: &ThemePickerState,
+    hover_filtered: Option<usize>,
+    labels: &ThemePickerLabels<'_>,
+) -> (ThemePickerLayout, Option<(u16, u16)>) {
     let mut layout = ThemePickerLayout::default();
     if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
         return (layout, None);
     }
     let p = ctx.palette;
-    let mut painter = Painter::new(ctx, area, cell);
-    let dim = painter.px(area);
-    painter.ctx.surf.fill_rect(dim, [0, 0, 0, 140]);
-    let list = picker.filtered.len().clamp(1, 14) as u16;
-    let (w, h) = (
-        area.width.saturating_sub(4).min(60),
-        (list + 5).min(area.height.saturating_sub(2)),
-    );
-    let card = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let card = theme_picker_card_rect(area, picker.filtered.len());
     layout.modal_area = card;
     if card.is_empty() {
         return (layout, None);
     }
+    let mut painter = Painter::new(ctx, origin, cell);
     painter.card(card, 10., p.surface_elevated);
     let mut body = card.inner(Margin::new(2, 1));
     painter.text(take_top(&mut body), labels.title, p.ink);
@@ -725,6 +771,67 @@ mod tests {
                 pixel(&pixels, area, x + w * 0.2, y + h / 2.),
                 [r, g, b, 255]
             );
+        }
+    }
+
+    #[test]
+    fn shadow_pad_covers_the_card_shadow_in_whole_cells() {
+        let (card, area) = (Rect::new(10, 10, 5, 3), Rect::new(0, 0, 100, 100));
+        for (cell, want) in [
+            ((0, 0), Rect::new(4, 8, 17, 15)),
+            ((1, 1), Rect::new(4, 8, 17, 15)),
+            ((4, 8), Rect::new(8, 9, 9, 6)),
+            ((10, 20), Rect::new(9, 9, 7, 5)),
+        ] {
+            assert_eq!(shadow_pad_rect(card, area, cell), want, "{cell:?}");
+        }
+        let edge = Rect::new(1, 0, 5, 3);
+        let small = Rect::new(0, 0, 8, 4);
+        assert_eq!(shadow_pad_rect(edge, small, (1, 1)), small);
+        let max = u16::MAX;
+        let (corner, far) = (
+            Rect::new(max - 3, max - 2, 3, 2),
+            Rect::new(max - 10, max - 10, 10, 10),
+        );
+        let clipped = shadow_pad_rect(corner, far, CELL);
+        assert_eq!(
+            (clipped.x, clipped.y, clipped.right(), clipped.bottom()),
+            (max - 4, max - 3, max, max)
+        );
+        assert_eq!(
+            shadow_pad_rect(Rect::new(5, 5, 0, 3), area, CELL),
+            Rect::ZERO
+        );
+    }
+
+    #[test]
+    fn theme_picker_card_paints_the_same_pixels_inside_its_shadow_pad() {
+        let area = Rect::new(2, 1, 80, 24);
+        let mut state = picker("midnight-dark");
+        state.filter_active = true;
+        let (full_layout, full_cursor, full) = paint_picker(area, &state, Some(1));
+        let card = theme_picker_card_rect(area, state.filtered.len());
+        assert_eq!(full_layout.modal_area, card);
+        let pad = shadow_pad_rect(card, area, CELL);
+        assert!(within(card, pad) && pad != card && within(pad, area));
+        let [x0, y0, w, h] = cell_pixels(pad, area, CELL);
+        let ((layout, cursor), pixels) = paint_sized(w as u32, h as u32, |ctx| {
+            ctx.surf.fill_rect([0., 0., w, h], THEME_PICKER_SCRIM);
+            paint_theme_picker_card_pixel(ctx, pad, area, CELL, &state, Some(1), &LABELS)
+        });
+        assert_eq!((layout, cursor), (full_layout, full_cursor));
+        // Outside the pad the full paint shows only the scrim.
+        let [.., fw, fh] = cell_pixels(area, area, CELL);
+        for y in 0..fh as u16 {
+            for x in 0..fw as u16 {
+                let (x, y) = (f32::from(x), f32::from(y));
+                let inside = (x0..x0 + w).contains(&x) && (y0..y0 + h).contains(&y);
+                let want = match inside {
+                    true => pixel(&pixels, pad, x - x0, y - y0),
+                    false => full[0],
+                };
+                assert_eq!(pixel(&full, area, x, y), want, "({x}, {y})");
+            }
         }
     }
 
