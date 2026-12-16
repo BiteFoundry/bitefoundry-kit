@@ -153,17 +153,30 @@ impl PixelRegion {
     }
 
     /// Blend a premultiplied color over the visible pixels as tiny-skia's lowp
-    /// `SourceOver` does, reading the base directly when there is no overlay yet.
+    /// `SourceOver` does, writing directly to `present_rgba` without seeding it
+    /// from `base_rgba` when no overlay exists yet.
     fn tint(&mut self, src: [u16; 4]) {
         let inv = 255 - src[3];
-        let blend = |d: u8, s: u16| (s + (u16::from(d) * inv).div_ceil(256)) as u8;
-        let src = src.iter().cycle();
+        let [sr, sg, sb, sa] = src;
+        // `d * inv <= 65025`, so `+ 255 >> 8` matches `div_ceil(256)` without
+        // blocking auto-vectorization on multi-megapixel regions.
+        let blend = |d: u8, s: u16| (s + ((u16::from(d) * inv + 255) >> 8)) as u8;
         if self.present_rgba.is_empty() {
-            let base = self.base_rgba.iter().zip(src);
-            self.present_rgba.extend(base.map(|(&d, &s)| blend(d, s)));
+            self.present_rgba.resize(self.base_rgba.len(), 0);
+            let dst = self.present_rgba.as_chunks_mut::<4>().0;
+            let base = self.base_rgba.as_chunks::<4>().0;
+            for (d, b) in dst.iter_mut().zip(base) {
+                d[0] = blend(b[0], sr);
+                d[1] = blend(b[1], sg);
+                d[2] = blend(b[2], sb);
+                d[3] = blend(b[3], sa);
+            }
         } else {
-            for (d, &s) in self.present_rgba.iter_mut().zip(src) {
-                *d = blend(*d, s);
+            for px in self.present_rgba.as_chunks_mut::<4>().0 {
+                px[0] = blend(px[0], sr);
+                px[1] = blend(px[1], sg);
+                px[2] = blend(px[2], sb);
+                px[3] = blend(px[3], sa);
             }
         }
     }
