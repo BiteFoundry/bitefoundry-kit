@@ -1,6 +1,8 @@
 //! Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps.
 //!
 //! Provides:
+//! - [`path_scope`]: Native-path `--root` containment ([`PathScope`]) and symlink/reparse-point
+//!   inspection for app file arguments, leaving each app's write policy in the app.
 //! - [`safe_text`]: Zero-allocation terminal/agent output sanitization, Hangul NFD-to-NFC
 //!   composition, safe OS-openable URL validation, SQL `LIKE` escaping, and Windows-safe file
 //!   name sanitization.
@@ -56,6 +58,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod path_scope;
 pub mod safe_text;
 pub mod util;
 pub mod watch;
@@ -84,6 +87,10 @@ pub use cli::{read_required_text_input, read_text_input};
 pub use desktop::{
     can_launch_desktop, can_launch_desktop_with_env, open_external_url, open_local_file, print_pdf,
     DesktopError,
+};
+pub use path_scope::{
+    check_unlinked, ends_with_separator, has_parent_dir, is_link_metadata,
+    strip_trailing_separators, PathScope, ScopeError,
 };
 pub use safe_text::{
     compose_hangul_nfd, escape_like, is_http_url, is_openable_url, is_windows_reserved_name,

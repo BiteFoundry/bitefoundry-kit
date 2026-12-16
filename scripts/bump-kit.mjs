@@ -10,7 +10,7 @@ const TAG_RE = /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const DEP_SECTION_RE = /^\[(?:[^\]]+\.)?(?:dev-|build-)?dependencies\]\s*(?:#.*)?$/;
 const ANY_SECTION_RE = /^\[.+\]\s*(?:#.*)?$/;
 const KIT_DEP_RE =
-  /^(\s*)(bitefoundry-(?:runtime|auth|sqlite|serve|mcp|theme|tui-mouse|tui-chrome|html|media|tui-preview))(\s*=\s*\{)([^}]*)(\}[^\n]*)$/;
+  /^(\s*)(bitefoundry-(?:runtime|auth|sqlite|serve|mcp|theme|tui-mouse|tui-chrome|html|media|tui-preview|pixel-ui))(\s*=\s*\{)([^}]*)(\}[^\n]*)$/;
 
 function rewriteBody(body, tag) {
   let next = body.replace(/\bgit\s*=\s*"[^"]*"/, `git = "${KIT_URL}"`);
