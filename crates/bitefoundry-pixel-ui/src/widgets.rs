@@ -1,9 +1,11 @@
 //! Widgets paint relative to a surface origin and return absolute cell hit rectangles.
 use crate::surface::{cell_pixels, ui_font_px, DrawCtx, PxRect, Rgba, UiFontRole};
+use bitefoundry_theme::{ThemePickerLayout, ThemePickerState};
 use bitefoundry_tui_chrome::{ContextMenuState, ToastLevel};
 use bitefoundry_tui_mouse::{HorizontalScrollbarGeom, ScrollbarGeom};
 use cosmic_text::{Attrs, Weight};
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
+use ratatui::style::Color;
 use unicode_width::UnicodeWidthStr;
 
 type Cell = (u16, u16);
@@ -75,6 +77,11 @@ impl<'a, 'b> Painter<'a, 'b> {
     fn text(&mut self, r: Rect, text: &str, color: Rgba) {
         self.ctx
             .draw_text(text, self.px(r), self.primary, color, Attrs::new());
+    }
+
+    fn small(&mut self, r: Rect, text: &str, color: Rgba) {
+        self.ctx
+            .draw_text(text, self.px(r), self.secondary, color, Attrs::new());
     }
 
     fn title(&mut self, r: Rect, text: &str) {
@@ -304,10 +311,184 @@ impl OverlayScrollbars<'_> {
     }
 }
 
+/// Caller-translated strings for [`paint_theme_picker_pixel`].
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePickerLabels<'a> {
+    pub title: &'a str,
+    /// Shown while the filter is inactive and empty.
+    pub filter_placeholder: &'a str,
+    pub footer: &'a str,
+    pub light_tag: &'a str,
+    pub dark_tag: &'a str,
+}
+
+/// Dims `area` and paints the theme picker card on a surface rooted at `area`,
+/// as from `PixelCompositor::composite_overlay`. The layout and the filter caret,
+/// returned while the filter is being typed, are absolute cells.
+pub fn paint_theme_picker_pixel(
+    ctx: &mut DrawCtx<'_>,
+    area: Rect,
+    cell: Cell,
+    picker: &ThemePickerState,
+    hover_filtered: Option<usize>,
+    labels: &ThemePickerLabels<'_>,
+) -> (ThemePickerLayout, Option<(u16, u16)>) {
+    let mut layout = ThemePickerLayout::default();
+    if area.is_empty() || cell.0 == 0 || cell.1 == 0 {
+        return (layout, None);
+    }
+    let p = ctx.palette;
+    let mut painter = Painter::new(ctx, area, cell);
+    let dim = painter.px(area);
+    painter.ctx.surf.fill_rect(dim, [0, 0, 0, 140]);
+    let list = picker.filtered.len().clamp(1, 14) as u16;
+    let (w, h) = (
+        area.width.saturating_sub(4).min(60),
+        (list + 5).min(area.height.saturating_sub(2)),
+    );
+    let card = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    layout.modal_area = card;
+    if card.is_empty() {
+        return (layout, None);
+    }
+    painter.card(card, 10., p.surface_elevated);
+    let mut body = card.inner(Margin::new(2, 1));
+    painter.text(take_top(&mut body), labels.title, p.ink);
+    let filter_row = take_top(&mut body);
+    painter.small(take_bottom(&mut body), labels.footer, p.muted);
+
+    // Keep the end of a long query, where the caret is, inside the row.
+    let room = f32::from(filter_row.width) * f32::from(cell.0);
+    let px = painter.secondary;
+    let mut tail = picker.query.as_str();
+    if picker.filter_active {
+        let starts: Vec<usize> = tail.char_indices().map(|(i, _)| i).collect();
+        let k = starts.partition_point(|&i| {
+            let text = format!("/ {}", &tail[i..]);
+            painter.ctx.measure_text(&text, px, Attrs::new()) > room
+        });
+        tail = &tail[starts.get(k).copied().unwrap_or(tail.len())..];
+    }
+    let filter = format!("/ {tail}");
+    let shown = match (picker.filter_active, picker.query.is_empty()) {
+        (false, true) => labels.filter_placeholder,
+        _ => &filter,
+    };
+    painter.small(filter_row, shown, p.ink_soft);
+    let cursor = (picker.filter_active && !filter_row.is_empty()).then(|| {
+        let text_w = painter.ctx.measure_text(&filter, px, Attrs::new());
+        let col = (text_w / f32::from(cell.0)).ceil() as u16;
+        let x = filter_row.x.saturating_add(col);
+        (x.min(filter_row.right() - 1), filter_row.y)
+    });
+    layout.filter_area = filter_row;
+    layout.list_area = body;
+
+    let n = usize::from(body.height).max(1);
+    let sel = picker.selected;
+    let top = if sel >= picker.scroll + n {
+        sel + 1 - n
+    } else {
+        picker.scroll.min(sel)
+    };
+    for (row, (i, &entry)) in body
+        .rows()
+        .zip(picker.filtered.iter().enumerate().skip(top))
+    {
+        if row.is_empty() {
+            break;
+        }
+        let Some(e) = picker.entries.get(entry) else {
+            continue;
+        };
+        layout.row_rects.push((i, row));
+        let fill = match (i == sel, hover_filtered == Some(i)) {
+            (true, _) => Some(p.accent_soft),
+            (false, true) => Some(p.btn_hover),
+            _ => None,
+        };
+        if let Some(fill) = fill {
+            let r = painter.px(row);
+            painter.ctx.surf.fill_rounded_rect(r, 4., fill);
+        }
+        let mut label = row;
+        let swatches = take_right(&mut label, 7);
+        let tag = take_right(&mut label, 7);
+        let name = match e.id == picker.active_id {
+            true => format!("{} ✓", e.label),
+            false => e.label.clone(),
+        };
+        painter.text(label, &name, if i == sel { p.accent } else { p.ink });
+        let light = if e.is_light {
+            labels.light_tag
+        } else {
+            labels.dark_tag
+        };
+        painter.small(tag, light, p.ink_soft);
+        let [sx, sy, sw, sh] = painter.px(swatches);
+        let r = (sh * 0.28).min(sw / 7.);
+        let t = &e.tokens;
+        // Editorial themes keep the canvas transparent; show their surface instead.
+        let bg = if t.bg_canvas == Color::Reset {
+            t.sidebar_surface_bg()
+        } else {
+            t.bg_canvas
+        };
+        for (k, color) in [bg, t.fg_primary, t.accent].into_iter().enumerate() {
+            if let Color::Rgb(red, green, blue) = color {
+                let (cx, cy) = (sx + sw * (0.2 + 0.3 * k as f32), sy + sh / 2.);
+                let surf = &mut *painter.ctx.surf;
+                surf.fill_circle(cx, cy, r + 1., p.popover_border);
+                surf.fill_circle(cx, cy, r, [red, green, blue, 255]);
+            }
+        }
+    }
+    (layout, cursor)
+}
+
+/// The first row of area, taken off its top.
+fn take_top(area: &mut Rect) -> Rect {
+    let row = Rect {
+        height: area.height.min(1),
+        ..*area
+    };
+    area.y += row.height;
+    area.height -= row.height;
+    row
+}
+
+/// The last row of area, taken off its bottom.
+fn take_bottom(area: &mut Rect) -> Rect {
+    let height = area.height.min(1);
+    area.height -= height;
+    Rect {
+        y: area.bottom(),
+        height,
+        ..*area
+    }
+}
+
+/// Up to width columns off the right of row.
+fn take_right(row: &mut Rect, width: u16) -> Rect {
+    let width = width.min(row.width);
+    row.width -= width;
+    Rect {
+        x: row.right(),
+        width,
+        ..*row
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{PixelSurface, StudioPalette};
+    use bitefoundry_theme::{builtin_entries, ThemeCatalog};
     use bitefoundry_tui_chrome::ContextMenuItem;
     use cosmic_text::{FontSystem, SwashCache};
 
@@ -316,9 +497,13 @@ mod tests {
     const WHITE: Rgba = [255; 4];
 
     fn paint<T>(draw: impl FnOnce(&mut DrawCtx<'_>) -> T) -> (T, Vec<Rgba>) {
-        let mut pixels = vec![WHITE; 200 * 100];
+        paint_sized(200, 100, draw)
+    }
+
+    fn paint_sized<T>(w: u32, h: u32, draw: impl FnOnce(&mut DrawCtx<'_>) -> T) -> (T, Vec<Rgba>) {
+        let mut pixels = vec![WHITE; (w * h) as usize];
         let result = draw(&mut DrawCtx {
-            surf: &mut PixelSurface::new(pixels.as_flattened_mut(), 200, 100),
+            surf: &mut PixelSurface::new(pixels.as_flattened_mut(), w, h),
             palette: &StudioPalette::LIGHT,
             fonts: &mut FontSystem::new(),
             swash: &mut SwashCache::new(),
@@ -427,5 +612,132 @@ mod tests {
         assert_eq!(rect, Rect::new(10, 6, 8, 1));
         assert!(pixels.contains(&StudioPalette::LIGHT.saved_dot));
         assert_eq!(toast.rect(Rect::new(3, 5, 6, 20)), Rect::new(3, 22, 6, 2));
+    }
+
+    const LABELS: ThemePickerLabels<'static> = ThemePickerLabels {
+        title: "App Theme",
+        filter_placeholder: "Type to filter",
+        footer: "Enter apply · Esc cancel",
+        light_tag: "light",
+        dark_tag: "dark",
+    };
+
+    fn picker(current: &str) -> ThemePickerState {
+        let catalog = ThemeCatalog {
+            entries: builtin_entries(),
+        };
+        ThemePickerState::new(catalog, current)
+    }
+
+    fn within(inner: Rect, outer: Rect) -> bool {
+        inner.x >= outer.x
+            && inner.y >= outer.y
+            && inner.right() <= outer.right()
+            && inner.bottom() <= outer.bottom()
+    }
+
+    /// Paints on a surface rooted at area, as composite_overlay allocates it.
+    fn paint_picker(
+        area: Rect,
+        picker: &ThemePickerState,
+        hover: Option<usize>,
+    ) -> (ThemePickerLayout, Option<(u16, u16)>, Vec<Rgba>) {
+        let (w, h) = (area.width.max(1) * CELL.0, area.height.max(1) * CELL.1);
+        let ((layout, cursor), pixels) = paint_sized(w.into(), h.into(), |ctx| {
+            paint_theme_picker_pixel(ctx, area, CELL, picker, hover, &LABELS)
+        });
+        (layout, cursor, pixels)
+    }
+
+    fn pixel(pixels: &[Rgba], area: Rect, x: f32, y: f32) -> Rgba {
+        pixels[y as usize * usize::from(area.width * CELL.0) + x as usize]
+    }
+
+    #[test]
+    fn theme_picker_tiny_areas_keep_rows_and_cursor_inside() {
+        let mut state = picker("midnight-dark");
+        state.query = "dark".into();
+        state.filter_active = true;
+        let (layout, cursor, _) = paint_picker(Rect::ZERO, &state, None);
+        assert_eq!((layout, cursor), (ThemePickerLayout::default(), None));
+        for area in [
+            Rect::new(0, 0, 5, 4),
+            Rect::new(0, 0, 10, 5),
+            Rect::new(3, 2, 8, 20),
+        ] {
+            let (layout, cursor, _) = paint_picker(area, &state, Some(0));
+            assert!(within(layout.modal_area, area), "{area:?}");
+            for &(_, row) in &layout.row_rects {
+                assert!(!row.is_empty() && within(row, layout.list_area), "{area:?}");
+                assert!(within(row, area), "{area:?}");
+            }
+            if let Some((x, y)) = cursor {
+                assert!(layout.is_in_filter(x, y), "{area:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_picker_dims_area_and_returns_rows_and_cursor_in_cells() {
+        let area = Rect::new(2, 1, 80, 24);
+        let mut state = picker("midnight-dark");
+        state.filter_active = true;
+        let hover = (0..state.filtered.len()).find(|&i| i != state.selected);
+        let (layout, cursor, pixels) = paint_picker(area, &state, hover);
+
+        assert!(!layout.modal_area.is_empty() && within(layout.modal_area, area));
+        assert_eq!(layout.row_rects.len(), 14);
+        for (k, &(i, row)) in layout.row_rects.iter().enumerate() {
+            assert_eq!(i, k);
+            assert!(within(row, layout.list_area) && within(row, area));
+        }
+        let (x, y) = cursor.unwrap();
+        assert!(layout.is_in_filter(x, y));
+        assert!(pixels[0][0] < 140, "backdrop is dimmed");
+
+        // Past the label and before the tag, a row shows only its fill.
+        let fill = |i: usize| {
+            let row = layout.row_rects[i].1;
+            let [x, y, _, h] = cell_pixels(Rect::new(row.x + 35, row.y, 1, 1), area, CELL);
+            pixel(&pixels, area, x, y + h / 2.)
+        };
+        let plain = (0..14).find(|&i| i != state.selected && Some(i) != hover);
+        let [sel, hov, plain] = [Some(state.selected), hover, plain].map(|i| fill(i.unwrap()));
+        assert!(sel != hov && hov != plain && sel != plain);
+    }
+
+    #[test]
+    fn theme_picker_editorial_swatch_uses_sidebar_surface() {
+        let area = Rect::new(2, 1, 80, 24);
+        let mut state = picker("editorial-dark");
+        let _ = state.handle_paste("editorial");
+        let (layout, _, pixels) = paint_picker(area, &state, None);
+        assert_eq!(layout.row_rects.len(), 2);
+        for &(i, row) in &layout.row_rects {
+            let t = &state.entries[state.filtered[i]].tokens;
+            assert_eq!(t.bg_canvas, Color::Reset);
+            let Color::Rgb(r, g, b) = t.sidebar_surface_bg() else {
+                panic!("editorial surface is RGB");
+            };
+            let swatches = Rect::new(row.right() - 7, row.y, 7, 1);
+            let [x, y, w, h] = cell_pixels(swatches, area, CELL);
+            assert_eq!(
+                pixel(&pixels, area, x + w * 0.2, y + h / 2.),
+                [r, g, b, 255]
+            );
+        }
+    }
+
+    #[test]
+    fn theme_picker_long_filter_keeps_cursor_in_filter_row() {
+        let mut state = picker("midnight-dark");
+        state.query = "테마 filter ".repeat(40);
+        state.filter_active = true;
+        for area in [Rect::new(2, 1, 80, 24), Rect::new(0, 0, 20, 12)] {
+            let (layout, cursor, _) = paint_picker(area, &state, None);
+            let (x, y) = cursor.unwrap();
+            assert!(layout.is_in_filter(x, y), "{area:?}");
+            assert!(within(layout.filter_area, area), "{area:?}");
+        }
     }
 }

@@ -42,6 +42,6 @@ pub use surface::{
     Rgba, StudioPalette, TextShapeCache, UiFontRole,
 };
 pub use widgets::{
-    ContextMenu, ContextMenuPaintResult, OverlayScrollbarHits, OverlayScrollbars,
-    ScrollbarAxisState, ScrollbarHits, Toast,
+    paint_theme_picker_pixel, ContextMenu, ContextMenuPaintResult, OverlayScrollbarHits,
+    OverlayScrollbars, ScrollbarAxisState, ScrollbarHits, ThemePickerLabels, Toast,
 };
