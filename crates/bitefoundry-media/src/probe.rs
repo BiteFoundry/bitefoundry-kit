@@ -191,31 +191,37 @@ pub fn refresh_cell_pixel_size_with_passthrough(
         caps.cell_px_exact = true;
     } else if can_probe() && non_empty_env(&env, "STY").is_none() {
         let timeout = probe_timeout(is_ssh_env(&env));
-        let (reply, grid) = if tmux_passthrough {
-            (
-                write_and_read_terminal_probe(&wrapped_query(CELL_QUERY), timeout, |buf| {
-                    parse_csi_cell_size_reply(buf).is_some()
-                }),
-                None,
-            )
-        } else if non_empty_env(&env, "TMUX").is_some() {
-            (
-                write_and_read_terminal_probe(NATIVE_QUERY, timeout, da1_reply_complete),
-                None,
-            )
-        } else {
-            (
-                write_and_read_terminal_probe(
-                    "\x1b[16t\x1b[14t\x1b[c",
-                    timeout,
-                    da1_reply_complete,
-                ),
-                crossterm::terminal::size().ok(),
-            )
-        };
-        apply_terminal_probe_reply(caps, &reply, true, false, grid);
+        refresh_probe(
+            caps,
+            tmux_passthrough,
+            timeout,
+            write_and_read_terminal_probe,
+        );
     }
     (caps.cell_px, caps.cell_px_exact) != prev
+}
+
+/// Every refresh query ends with DA1, so its reply is the end of the exchange.
+fn refresh_probe(
+    caps: &mut TerminalGraphicsCaps,
+    tmux_passthrough: bool,
+    timeout: Duration,
+    exchange: impl FnOnce(&str, Duration, fn(&[u8]) -> bool) -> String,
+) {
+    let (reply, grid) = if tmux_passthrough {
+        (
+            exchange(&wrapped_query(NATIVE_QUERY), timeout, da1_reply_complete),
+            None,
+        )
+    } else if non_empty_env(&env, "TMUX").is_some() {
+        (exchange(NATIVE_QUERY, timeout, da1_reply_complete), None)
+    } else {
+        (
+            exchange("\x1b[16t\x1b[14t\x1b[c", timeout, da1_reply_complete),
+            crossterm::terminal::size().ok(),
+        )
+    };
+    apply_terminal_probe_reply(caps, &reply, true, false, grid);
 }
 
 pub(crate) fn apply_terminal_probe_reply(
@@ -846,6 +852,43 @@ mod tests {
             } else if first == native {
                 assert_eq!((caps.cell_px, caps.cell_px_exact), ((9, 18), true));
             }
+        }
+    }
+
+    #[test]
+    fn tmux_refresh_reads_through_the_da1_sentinel() {
+        let (cell, da1, typed) = ("\x1b[6;20;10t", "\x1b[?62;4c", "typed");
+        // A DA1-only reply keeps the size; a missing DA1 reads until the timeout.
+        for (input, read, px) in [
+            (format!("{da1}{typed}"), da1.to_owned(), (9, 18)),
+            (
+                format!("{cell}{da1}{typed}"),
+                format!("{cell}{da1}"),
+                (10, 20),
+            ),
+            (cell.to_owned(), cell.to_owned(), (10, 20)),
+            (String::new(), String::new(), (9, 18)),
+        ] {
+            let mut caps = TerminalGraphicsCaps {
+                cell_px: (9, 18),
+                cell_px_exact: true,
+                ..TerminalGraphicsCaps::default()
+            };
+            refresh_probe(&mut caps, true, PROBE_TIMEOUT, |query, wait, complete| {
+                assert_eq!(query, "\x1bPtmux;\x1b\x1b[16t\x1b\x1b[c\x1b\\");
+                assert_eq!(wait, PROBE_TIMEOUT);
+                // Read byte by byte, as the terminal readers do.
+                let mut out = Vec::new();
+                for &b in input.as_bytes() {
+                    out.push(b);
+                    if complete(&out) {
+                        break;
+                    }
+                }
+                assert_eq!(out, read.as_bytes());
+                read.clone()
+            });
+            assert_eq!((caps.cell_px, caps.cell_px_exact), (px, true), "{input:?}");
         }
     }
 

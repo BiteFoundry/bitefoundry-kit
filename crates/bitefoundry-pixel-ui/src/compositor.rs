@@ -152,6 +152,22 @@ impl PixelRegion {
         &mut self.present_rgba
     }
 
+    /// Blend a premultiplied color over the visible pixels as tiny-skia's lowp
+    /// `SourceOver` does, reading the base directly when there is no overlay yet.
+    fn tint(&mut self, src: [u16; 4]) {
+        let inv = 255 - src[3];
+        let blend = |d: u8, s: u16| (s + (u16::from(d) * inv).div_ceil(256)) as u8;
+        let src = src.iter().cycle();
+        if self.present_rgba.is_empty() {
+            let base = self.base_rgba.iter().zip(src);
+            self.present_rgba.extend(base.map(|(&d, &s)| blend(d, s)));
+        } else {
+            for (d, &s) in self.present_rgba.iter_mut().zip(src) {
+                *d = blend(*d, s);
+            }
+        }
+    }
+
     pub fn placed_bands(&self) -> u16 {
         self.bands
     }
@@ -325,15 +341,29 @@ impl<const N: usize> PixelCompositor<N> {
         }
     }
 
+    /// The cell size shared by every region `area` overlaps, or None if they differ.
+    fn overlay_cell(&self, area: Rect) -> Option<CellSize> {
+        let mut cells = self
+            .regions
+            .iter()
+            .filter(|r| !r.rect.intersection(area).is_empty())
+            .map(|r| r.cell);
+        let cell = cells
+            .next()
+            .or_else(|| self.regions.first().map(|r| r.cell))
+            .unwrap_or_default();
+        cells.all(|c| c == cell).then_some(cell)
+    }
+
     /// Draw once in card-local coordinates, seeded with the opaque pixels beneath it.
     /// Include shadow padding in the cell bounds. Only intersected regions need a copy.
-    /// Returns false if the card exceeds the RGBA limit.
+    /// Returns false if the card exceeds the RGBA limit or spans different cell sizes.
     #[must_use]
     pub fn composite_overlay(&mut self, area: Rect, draw: impl FnOnce(PixelSurface<'_>)) -> bool {
-        let Some(first) = self.regions.first() else {
-            return true;
+        let Some(cell) = self.overlay_cell(area) else {
+            return false;
         };
-        let (w, h) = dimensions(area, first.cell);
+        let (w, h) = dimensions(area, cell);
         let Some(bytes) = surface_bytes((w, h)) else {
             return false;
         };
@@ -370,12 +400,51 @@ impl<const N: usize> PixelCompositor<N> {
         for region in &mut self.regions {
             let clip = region.rect.intersection(area);
             if !clip.is_empty() {
+                // A card over the whole region overwrites every byte.
+                if region.present_rgba.is_empty() && clip == region.rect {
+                    region.present_rgba.resize(region.base_rgba.len(), 0);
+                }
                 let rect = region.rect;
                 let cell = region.cell;
                 copy_rows(card, area, region.overlay_bytes(), rect, clip, cell);
             }
         }
         true
+    }
+
+    /// Dim every region with `scrim` as `PixelSurface::fill_rect` does, keeping
+    /// overlays already composited, then draw the card as [`Self::composite_overlay`].
+    /// Returns false, dimming nothing, when `composite_overlay` would.
+    #[must_use]
+    pub fn composite_overlay_scrim(
+        &mut self,
+        area: Rect,
+        scrim: Rgba,
+        draw: impl FnOnce(PixelSurface<'_>),
+    ) -> bool {
+        let Some(cell) = self.overlay_cell(area) else {
+            return false;
+        };
+        let Some(bytes) = surface_bytes(dimensions(area, cell)) else {
+            return false;
+        };
+        if bytes == 0 || !self.regions.iter().any(|r| r.rect.intersects(area)) {
+            return true;
+        }
+        let sized = |r: &PixelRegion| {
+            r.base_rgba.is_empty()
+                || surface_bytes(dimensions(r.rect, r.cell)) == Some(r.base_rgba.len())
+        };
+        if !self.regions.iter().all(sized) {
+            return false;
+        }
+        let [r, g, b, a] = scrim;
+        let c = tiny_skia::Color::from_rgba8(r, g, b, a).premultiply();
+        let src = [c.red(), c.green(), c.blue(), c.alpha()].map(|v| (v * 255. + 0.5) as u16);
+        for region in &mut self.regions {
+            region.tint(src);
+        }
+        self.composite_overlay(area, draw)
     }
 
     /// Clear obsolete placements before writing any new image. A moved cut
@@ -1020,6 +1089,101 @@ mod tests {
             );
             reused.reset_overlays();
         }
+    }
+
+    fn opaque_noise(data: &mut [u8]) {
+        noise(data);
+        data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
+    }
+
+    #[test]
+    fn scrim_matches_fill_rect_source_over_in_every_region() {
+        let regions = [spec(Rect::new(0, 0, 3, 2)), spec(Rect::new(3, 0, 2, 2))];
+        for scrim in [
+            [0, 0, 0, 140],
+            [200, 100, 50, 77],
+            [9, 9, 9, 255],
+            [7, 8, 9, 0],
+        ] {
+            let mut px = PixelCompositor::<2>::default();
+            assert!(px.layout(regions, (2, 3)));
+            let want: Vec<_> = (0..2)
+                .map(|slot| {
+                    let r = px.region_mut(slot);
+                    opaque_noise(&mut r.base_rgba);
+                    let mut want = r.base_rgba.clone();
+                    let (w, h) = dimensions(r.rect, r.cell);
+                    PixelSurface::new(&mut want, w, h)
+                        .fill_rect([0., 0., w as f32, h as f32], scrim);
+                    want
+                })
+                .collect();
+            // The card covers one region, yet the scrim dims both.
+            assert!(px.composite_overlay_scrim(Rect::new(0, 0, 1, 1), scrim, |_| {}));
+            for (slot, want) in want.iter().enumerate() {
+                assert_eq!(px.region(slot).present_rgba(), want, "{scrim:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrim_dims_composited_drawers_under_the_card() {
+        let mut px = PixelCompositor::<1>::default();
+        assert!(px.layout([spec(Rect::new(0, 0, 6, 2))], (2, 2)));
+        assert!(px.composite_overlay(Rect::new(0, 0, 2, 2), |mut card| {
+            card.clear([40, 80, 120, 255]);
+        }));
+        let mut want = px.region(0).present_rgba().to_vec();
+        assert_ne!(want[..4], want[16..20], "drawer differs from the base");
+        let mut surface = PixelSurface::new(&mut want, 12, 4);
+        surface.fill_rect([0., 0., 12., 4.], [0, 0, 0, 140]);
+        surface.fill_rect([8., 0., 4., 4.], [9, 9, 9, 255]);
+        assert!(
+            px.composite_overlay_scrim(Rect::new(4, 0, 2, 2), [0, 0, 0, 140], |mut card| {
+                card.clear([9, 9, 9, 255]);
+            })
+        );
+        assert_eq!(px.region(0).present_rgba(), want);
+    }
+
+    #[test]
+    fn scrim_refuses_oversize_and_mixed_cells_before_dimming() {
+        let mut px = PixelCompositor::<2>::default();
+        let right = spec(Rect::new(2, 0, 2, 2));
+        assert!(px.layout([spec(Rect::new(0, 0, 2, 2)), right], (2, 2)));
+        assert!(px.composite_overlay(Rect::new(0, 0, 1, 1), |mut card| card.clear([9; 4])));
+        let scrim = [0, 0, 0, 140];
+        let drawn = |_: PixelSurface<'_>| panic!("refused overlay drawn");
+        let presents =
+            |px: &PixelCompositor<2>| px.regions.each_ref().map(|r| r.present_rgba.clone());
+        let before = presents(&px);
+        assert!(!px.composite_overlay_scrim(Rect::new(0, 0, 4096, 4096), scrim, drawn));
+        assert!(px.composite_overlay_scrim(Rect::new(9, 9, 2, 2), scrim, drawn));
+        assert_eq!(presents(&px), before);
+
+        assert!(px
+            .region_mut(1)
+            .resize(right.rect, (3, 3), right.background));
+        let before = presents(&px);
+        assert!(!px.composite_overlay_scrim(Rect::new(1, 0, 2, 1), scrim, drawn));
+        assert!(!px.composite_overlay(Rect::new(1, 0, 2, 1), drawn));
+        assert_eq!(presents(&px), before);
+    }
+
+    #[test]
+    fn card_covering_a_region_writes_it_back_without_seeding() {
+        let mut px = PixelCompositor::<2>::default();
+        let partial = spec(Rect::new(3, 1, 3, 2));
+        assert!(px.layout([spec(Rect::new(1, 1, 2, 2)), partial], (2, 2)));
+        opaque_noise(&mut px.region_mut(0).base_rgba);
+        let color = [200, 100, 50, 128];
+        let mut want = px.region(0).base_rgba.clone();
+        PixelSurface::new(&mut want, 4, 4).fill_rect([1., 1., 2., 2.], color);
+        assert!(px.composite_overlay(Rect::new(0, 0, 4, 4), |mut card| {
+            card.fill_rect([3., 3., 2., 2.], color);
+        }));
+        assert_eq!(px.region(0).present_rgba(), want);
+        assert_eq!(px.region(1).present_rgba(), partial.background.repeat(24));
     }
 
     #[test]
