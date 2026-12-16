@@ -312,6 +312,8 @@ impl<'a> PixelSurface<'a> {
     pub fn height(&self) -> u32 {
         self.pix.height()
     }
+    /// Fills the surface with an opaque color; the alpha channel is ignored and stored as `255`,
+    /// matching `PixelSurface`'s opaque RGBA contract.
     pub fn clear(&mut self, [r, g, b, _]: Rgba) {
         self.pix.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
     }
