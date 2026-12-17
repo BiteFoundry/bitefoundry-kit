@@ -434,6 +434,13 @@ pub fn paint_theme_picker_card_pixel(
     });
     layout.filter_area = filter_row;
     layout.list_area = body;
+    if picker.filtered.is_empty() {
+        if let Some(row) = body.rows().next() {
+            if !row.is_empty() {
+                painter.small(row, "No matching themes", p.muted);
+            }
+        }
+    }
 
     let n = usize::from(body.height).max(1);
     let sel = picker.selected;
@@ -832,6 +839,33 @@ mod tests {
                 };
                 assert_eq!(pixel(&full, area, x, y), want, "({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn theme_picker_shows_a_muted_hint_when_nothing_matches() {
+        let mut state = picker("midnight-dark");
+        let _ = state.handle_paste("no-such-theme");
+        assert!(state.filtered.is_empty());
+        let area = Rect::new(2, 1, 80, 24);
+        let (layout, _, pixels) = paint_picker(area, &state, None);
+        assert!(layout.row_rects.is_empty());
+        let row = layout.list_area.rows().next().unwrap();
+        let [x, y, w, h] = cell_pixels(row, area, CELL);
+        let darkest = (y as u16..(y + h) as u16)
+            .flat_map(|py| (x as u16..(x + w) as u16).map(move |px| (px, py)))
+            .map(|(px, py)| pixel(&pixels, area, px.into(), py.into())[0])
+            .min()
+            .unwrap();
+        let p = StudioPalette::LIGHT;
+        assert!((p.muted[0]..p.surface_elevated[0]).contains(&darkest));
+
+        // A list with no row, or a zero-width row, skips the hint.
+        for area in [Rect::new(0, 0, 20, 6), Rect::new(0, 0, 8, 12)] {
+            let (layout, _, _) = paint_picker(area, &state, None);
+            let first = layout.list_area.rows().next();
+            assert!(first.is_none_or(|row| row.is_empty()), "{area:?}");
+            assert!(within(layout.modal_area, area), "{area:?}");
         }
     }
 

@@ -302,6 +302,16 @@ impl ThemePickerState {
         self.selected_entry()
     }
 
+    /// Cancels the picker in one step, even with an active filter (where `Esc` in
+    /// [`Self::handle_key`] only clears the filter), reverting to [`Self::original_theme_id`].
+    #[must_use]
+    pub fn cancel(&mut self) -> ThemePickerOutcome {
+        self.filter_active = false;
+        ThemePickerOutcome::Cancelled {
+            revert_to: self.original_theme_id().to_string(),
+        }
+    }
+
     /// Processes a single terminal [`KeyEvent`] for the live-preview Theme Picker modal.
     ///
     /// Handles:
@@ -1502,6 +1512,32 @@ mod tests {
 
     fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn cancel_reverts_in_one_step_while_esc_clears_the_filter_first() {
+        let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+        state.push_filter_char('c');
+        let _ = state.move_down();
+        let mut esc = state.clone();
+        assert!(!matches!(
+            esc.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::Cancelled { .. }
+        ));
+        assert_eq!(
+            esc.handle_key(key(KeyCode::Esc)),
+            ThemePickerOutcome::Cancelled {
+                revert_to: "midnight-dark".to_string()
+            }
+        );
+
+        assert_eq!(
+            state.cancel(),
+            ThemePickerOutcome::Cancelled {
+                revert_to: "midnight-dark".to_string()
+            }
+        );
+        assert!(!state.filter_active);
     }
 
     #[test]

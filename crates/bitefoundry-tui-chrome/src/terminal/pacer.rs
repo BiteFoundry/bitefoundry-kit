@@ -114,7 +114,7 @@ pub fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Insta
 }
 
 /// Returns `true` when `ev` can invalidate screen layout or mouse hit-test geometry
-/// (`Resize`, mouse button `Down`, or mouse wheel `ScrollUp`/`ScrollDown`).
+/// (`Resize`, mouse button `Down`, or any mouse wheel scroll, vertical or horizontal).
 ///
 /// Event loops should redraw and rebuild their hitmap after processing a hitmap-invalidating
 /// event before resolving subsequent pointer events.
@@ -126,7 +126,9 @@ pub fn event_invalidates_hitmap(ev: &Event) -> bool {
             | Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Down(_)
                     | MouseEventKind::ScrollUp
-                    | MouseEventKind::ScrollDown,
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight,
                 ..
             })
     )
@@ -799,6 +801,26 @@ mod tests {
             vec![drag(1), drag(2), up(2)]
         );
         assert_eq!(backlog.len(), 1);
+    }
+
+    #[test]
+    fn horizontal_scroll_invalidates_hitmap_but_up_stops_only_interactive_batches() {
+        let [left, right] = [MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight]
+            .map(|kind| mouse(kind, 1, KeyModifiers::NONE));
+        assert!(event_invalidates_hitmap(&left) && event_invalidates_hitmap(&right));
+        assert!(!event_invalidates_hitmap(&up(1)));
+
+        let mut backlog = TermEventBacklog {
+            queue: VecDeque::from(vec![moved(1, 0), left.clone(), right.clone()]),
+        };
+        assert_eq!(
+            backlog.drain_batch(BATCH_EVENT_CAP, Duration::MAX),
+            vec![moved(1, 0), left]
+        );
+        assert_eq!(
+            backlog.drain_batch(BATCH_EVENT_CAP, Duration::MAX),
+            vec![right]
+        );
     }
 
     #[test]

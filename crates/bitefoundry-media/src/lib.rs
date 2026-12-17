@@ -51,9 +51,10 @@ pub use pixel_layer::{
     PixelPlacement, PixelReconcileOutcome, PixelReconcilePlan, KITTY_CLEANUP_SEQUENCE,
 };
 pub use probe::{
-    detect_graphics_caps, detect_graphics_caps_auto, detect_stdout_protocol, is_stackbite_env,
-    is_stackbite_env_with, parse_csi_cell_size_reply, parse_csi_win_size_reply,
-    parse_da1_has_sixel, parse_kitty_query_ok, probe_terminal_graphics_caps,
+    detect_graphics_caps, detect_graphics_caps_auto, detect_stdout_protocol,
+    effective_cli_protocol_preference, is_stackbite_env, is_stackbite_env_with,
+    parse_csi_cell_size_reply, parse_csi_win_size_reply, parse_da1_has_sixel, parse_kitty_query_ok,
+    probe_terminal_graphics_caps, probe_terminal_graphics_caps_cli_with_passthrough,
     probe_terminal_graphics_caps_with_passthrough, refresh_cell_pixel_size,
     refresh_cell_pixel_size_with_passthrough, resolve_protocol_from_env_map,
 };
