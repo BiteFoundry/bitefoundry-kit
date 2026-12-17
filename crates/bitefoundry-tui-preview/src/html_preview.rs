@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use bitefoundry_html::{ContentKind, HtmlEffect, HtmlViewSession, SourceKind};
+use bitefoundry_html::{ContentKind, HtmlEffect, HtmlViewSession, JsKeyModifiers, SourceKind};
 use bitefoundry_media::{RenderedTerminalImage, TerminalImageProtocol};
 use bitefoundry_tui_chrome::{
     centered_modal_rect, is_actionable_key, normalize_ime_key, printable_text_char,
@@ -337,6 +337,24 @@ impl HtmlPreviewState {
         let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page_step = self.last_layout.viewport.height.saturating_sub(2).max(10);
 
+        // Page scripts see navigation keys first; a handled key skips the default scroll/activation.
+        if let Some((dom_key, dom_code)) = dom_nav_key(key.code).filter(|_| self.session.js_active)
+        {
+            let mods = JsKeyModifiers {
+                ctrl: has_ctrl,
+                alt: key.modifiers.contains(KeyModifiers::ALT),
+                shift: key.modifiers.contains(KeyModifiers::SHIFT),
+                meta: key.modifiers.contains(KeyModifiers::SUPER),
+            };
+            let (prevented, effects) = self.session.dispatch_key(dom_key, dom_code, mods);
+            if !effects.is_empty() {
+                return self.apply_effects(effects);
+            }
+            if prevented {
+                return HtmlPreviewOutcome::Continue;
+            }
+        }
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') if !has_ctrl => HtmlPreviewOutcome::Close,
             KeyCode::Tab => {
@@ -583,4 +601,20 @@ impl HtmlPreviewState {
             HtmlPreviewOutcome::Continue
         }
     }
+}
+
+/// W3C `KeyboardEvent` `(key, code)` of the navigation keys forwarded to page scripts.
+fn dom_nav_key(code: KeyCode) -> Option<(&'static str, &'static str)> {
+    Some(match code {
+        KeyCode::Left => ("ArrowLeft", "ArrowLeft"),
+        KeyCode::Right => ("ArrowRight", "ArrowRight"),
+        KeyCode::Up => ("ArrowUp", "ArrowUp"),
+        KeyCode::Down => ("ArrowDown", "ArrowDown"),
+        KeyCode::PageUp => ("PageUp", "PageUp"),
+        KeyCode::PageDown => ("PageDown", "PageDown"),
+        KeyCode::Home => ("Home", "Home"),
+        KeyCode::End => ("End", "End"),
+        KeyCode::Char(' ') => (" ", "Space"),
+        _ => return None,
+    })
 }

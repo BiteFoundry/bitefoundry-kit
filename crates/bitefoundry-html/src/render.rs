@@ -1142,7 +1142,11 @@ impl<'a> RenderCtx<'a> {
         let src = el.get_attr("src").unwrap_or("").trim();
 
         #[cfg(feature = "graphics")]
-        if src.len() >= 11 && src[..11].eq_ignore_ascii_case("data:image/") {
+        if src
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:image/"))
+        {
             let alt = (!alt_str.is_empty()).then(|| alt_str.to_string());
             let cached = self
                 .graphic_cache
@@ -1687,7 +1691,7 @@ fn collapse_html_ws(s: &str) -> String {
 
 pub(crate) fn parse_css_color(raw: &str) -> Option<Color> {
     let s = raw.trim().to_ascii_lowercase();
-    if let Some(hex) = s.strip_prefix('#') {
+    if let Some(hex) = s.strip_prefix('#').filter(|h| h.is_ascii()) {
         if hex.len() == 6 {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
             let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -1729,6 +1733,18 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn non_ascii_img_src_and_hex_colors_do_not_panic() {
+        let html =
+            r#"<img src="사진파일.png" alt="사진"><img src="한.png"><p style="color:#한글">글</p>"#;
+        let doc = DomDocument::parse(html);
+        let r = render_dom(&doc, 60, &HtmlTheme::dark(), None, None, false);
+        assert!(rendered_text(&r).contains('글'));
+        for raw in ["#한글", "#한", "#한글ab"] {
+            assert_eq!(parse_css_color(raw), None, "{raw}");
+        }
     }
 
     #[test]

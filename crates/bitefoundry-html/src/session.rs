@@ -54,6 +54,15 @@ impl DomSharedState {
     }
 }
 
+/// Modifier keys held during a `keydown` forwarded by [`HtmlViewSession::dispatch_key`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsKeyModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
 /// Side effect produced by interacting with an HTML page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlEffect {
@@ -198,6 +207,11 @@ impl HtmlViewSession {
 
     pub fn source_kind(&self) -> SourceKind {
         self.source_kind
+    }
+
+    /// Increments on every DOM / Canvas mutation; keys inline graphics to the current document.
+    pub fn dom_version(&self) -> u64 {
+        self.dom_version
     }
 
     /// Returns standalone HTML ready to serve in an external browser via `NativeHtmlServer`.
@@ -612,6 +626,44 @@ impl HtmlViewSession {
         }
 
         effects
+    }
+
+    /// Dispatches `keydown` from the focused control (or `document.body`) through its ancestors,
+    /// `document`, and `window`. Returns whether a listener called `preventDefault()` and the
+    /// resulting effects; `(false, [])` in raw mode or when the page has no scripts.
+    pub fn dispatch_key(
+        &mut self,
+        key: &str,
+        code: &str,
+        mods: JsKeyModifiers,
+    ) -> (bool, Vec<HtmlEffect>) {
+        #[cfg(feature = "js")]
+        {
+            let focused = self.focused_control.and_then(|idx| {
+                self.cached_render
+                    .as_ref()
+                    .and_then(|r| r.controls.get(idx))
+                    .map(|c| c.node_id)
+            });
+            let Some(js) = self.js.as_mut().filter(|_| !self.raw_mode) else {
+                return (false, Vec::new());
+            };
+            let prevented = js.dispatch_keydown(focused, key, code, mods);
+            let effects = self.drain_shared_effects();
+            if let Some(err) = self.last_js_error().map(ToString::to_string) {
+                self.last_status = Some(format!("JS error: {err}"));
+            }
+            if effects.contains(&HtmlEffect::DomChanged) {
+                self.dom_version += 1;
+                self.invalidate_cache();
+            }
+            (prevented, effects)
+        }
+        #[cfg(not(feature = "js"))]
+        {
+            let _ = (key, code, mods);
+            (false, Vec::new())
+        }
     }
 
     fn dispatch_js_click(&mut self, node_id: DomNodeId) -> bool {

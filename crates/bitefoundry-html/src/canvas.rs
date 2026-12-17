@@ -725,7 +725,7 @@ pub fn parse_canvas_color(raw: &str) -> Option<[u8; 4]> {
     if s.is_empty() {
         return None;
     }
-    if let Some(hex) = s.strip_prefix('#') {
+    if let Some(hex) = s.strip_prefix('#').filter(|h| h.is_ascii()) {
         return match hex.len() {
             3 => Some([
                 u8::from_str_radix(&hex[0..1], 16).ok()? * 17,
@@ -876,6 +876,13 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ascii_hex_canvas_colors_are_rejected_without_panicking() {
+        for raw in ["#한글", "#한", "#éé", "#한글ab"] {
+            assert_eq!(parse_canvas_color(raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn canvas_draws_rect_arc_text_and_exports_png() {

@@ -8,6 +8,7 @@ use rquickjs::{CatchResultExt, Context, Function, Runtime, Value};
 
 use crate::dom::DomNodeId;
 pub use crate::session::DomSharedState;
+use crate::session::JsKeyModifiers;
 
 /// Hard heap memory limit for each QuickJS runtime (8 MiB).
 pub const JS_MEMORY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
@@ -21,6 +22,7 @@ const BF_DOM_SHIM: &str = r#"
   const _cache = new Map();
   const _listeners = new Map();
   const _docListeners = new Map();
+  const _winListeners = new Map();
   const _ctxCache = new Map();
   let _timerId = 0;
   const _timers = [];
@@ -435,6 +437,42 @@ const BF_DOM_SHIM: &str = r#"
     return !!ev.defaultPrevented;
   };
 
+  function _createKeyEvent(type, key, code, ctrl, alt, shift, meta) {
+    const ev = _createEvent(type, null);
+    ev.key = key;
+    ev.code = code;
+    ev.ctrlKey = ctrl;
+    ev.altKey = alt;
+    ev.shiftKey = shift;
+    ev.metaKey = meta;
+    ev.repeat = false;
+    return ev;
+  }
+
+  g.__bf_dispatch_key_event = function(nodeId, key, code, ctrl, alt, shift, meta) {
+    const ev = _createKeyEvent("keydown", key, code, ctrl, alt, shift, meta);
+    ev.target = nodeId >= 0 ? _wrap(nodeId) : (g.document.body || g.document);
+    function fire(self, list) {
+      ev.currentTarget = self;
+      if (self && typeof self.onkeydown === 'function' && self.onkeydown.call(self, ev) === false) {
+        ev.preventDefault();
+      }
+      const copy = list ? list.slice() : [];
+      for (let i = 0; i < copy.length; i++) copy[i].call(self, ev);
+    }
+    let curId = nodeId;
+    while (curId >= 0 && !ev._stopped) {
+      fire(_wrap(curId), _listeners.get(curId + ':keydown'));
+      const parentId = __bf_get_parent(curId);
+      if (parentId < 0 || parentId === curId) break;
+      curId = parentId;
+    }
+    if (!ev._stopped) fire(g.document, _docListeners.get("keydown"));
+    if (!ev._stopped) fire(g, _winListeners.get("keydown"));
+    g.__bf_flush_timers();
+    return !!ev.defaultPrevented;
+  };
+
   g.__bf_fire_dom_content_loaded = function() {
     const ev = _createEvent("domcontentloaded", g.document);
     const dlist = _docListeners.get("domcontentloaded");
@@ -545,6 +583,19 @@ const BF_DOM_SHIM: &str = r#"
     error: function() { __bf_log("error", Array.prototype.slice.call(arguments).map(String).join(" ")); }
   };
   g.Event = function(type) { return _createEvent(String(type).toLowerCase(), null); };
+  g.addEventListener = function(type, fn) {
+    if (typeof fn !== 'function') return;
+    const key = String(type).toLowerCase();
+    let list = _winListeners.get(key);
+    if (!list) { list = []; _winListeners.set(key, list); }
+    if (list.indexOf(fn) === -1) list.push(fn);
+  };
+  g.removeEventListener = function(type, fn) {
+    const list = _winListeners.get(String(type).toLowerCase());
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx !== -1) list.splice(idx, 1);
+  };
   g.window = g;
   g.self = g;
 })(globalThis);
@@ -723,6 +774,42 @@ impl JsSession {
             .and_then(|s| s.doc.get_attr(form_id, "onsubmit").map(ToString::to_string))
             .unwrap_or_default();
         self.dispatch_event(form_id, "submit", &onsubmit)
+    }
+
+    /// Dispatches `keydown` from `focused` (or `document.body` when `None`) through its
+    /// ancestors, `document`, then `window`. Returns `true` if `preventDefault()` was called.
+    pub fn dispatch_keydown(
+        &mut self,
+        focused: Option<DomNodeId>,
+        key: &str,
+        code: &str,
+        mods: JsKeyModifiers,
+    ) -> bool {
+        let res: Result<bool, String> = {
+            let _guard = arm_deadline(self.epoch, &self.deadline_ms);
+            self.ctx.with(|ctx| {
+                let func: Function = ctx
+                    .globals()
+                    .get("__bf_dispatch_key_event")
+                    .catch(&ctx)
+                    .map_err(|e| format!("{e}"))?;
+                func.call::<_, bool>((
+                    focused.map_or(-1, |id| id.0 as i64),
+                    key.to_string(),
+                    code.to_string(),
+                    mods.ctrl,
+                    mods.alt,
+                    mods.shift,
+                    mods.meta,
+                ))
+                .catch(&ctx)
+                .map_err(|e| format!("{e}"))
+            })
+        };
+        res.unwrap_or_else(|err| {
+            self.last_js_error = Some(err);
+            false
+        })
     }
 
     fn dispatch_event(&mut self, node_id: DomNodeId, event_type: &str, inline_code: &str) -> bool {
@@ -1741,7 +1828,7 @@ impl Drop for DeadlineGuard<'_> {
 #[cfg(test)]
 mod tests {
     use crate::render::{HtmlTheme, RenderedHtml};
-    use crate::session::{HtmlEffect, HtmlViewSession};
+    use crate::session::{HtmlEffect, HtmlViewSession, JsKeyModifiers};
 
     fn rendered_text(r: &RenderedHtml) -> String {
         r.lines
@@ -1821,6 +1908,87 @@ mod tests {
         let t2 = rendered_text(r2);
         assert!(!t2.contains("Secret Panel"));
         assert!(t2.contains("Visible Banner"));
+    }
+
+    #[test]
+    fn document_window_and_focused_keydown_listeners_switch_slides() {
+        let html = r#"
+            <button id="b">Focus me</button>
+            <section id="s1">Slide One</section>
+            <section id="s2" hidden>Slide Two</section>
+            <script>
+              function show(n) {
+                document.getElementById('s1').hidden = n !== 1;
+                document.getElementById('s2').hidden = n !== 2;
+              }
+              document.addEventListener('keydown', function(e) {
+                if (e.key === 'ArrowRight') { show(2); e.preventDefault(); }
+                if (e.key === 'Home') { show(2); }
+              });
+              window.addEventListener('keydown', function(e) {
+                if (e.code === 'ArrowLeft' && e.shiftKey) show(1);
+              });
+              document.getElementById('b').addEventListener('keydown', function(e) {
+                if (e.key === 'Home') { e.stopPropagation(); this.textContent = 'Home seen'; }
+              });
+            </script>
+        "#;
+        let mut session = HtmlViewSession::new(None, html.into());
+        let theme = HtmlTheme::dark();
+        let none = JsKeyModifiers::default();
+        assert!(rendered_text(session.render(80, &theme, false)).contains("Slide One"));
+
+        let (prevented, effects) = session.dispatch_key("ArrowRight", "ArrowRight", none);
+        assert!(prevented);
+        assert_eq!(effects, vec![HtmlEffect::DomChanged]);
+        let text = rendered_text(session.render(80, &theme, false));
+        assert!(
+            text.contains("Slide Two") && !text.contains("Slide One"),
+            "{text}"
+        );
+
+        let shift = JsKeyModifiers {
+            shift: true,
+            ..none
+        };
+        assert_eq!(
+            session.dispatch_key("ArrowLeft", "ArrowLeft", shift),
+            (false, vec![HtmlEffect::DomChanged])
+        );
+        assert!(rendered_text(session.render(80, &theme, false)).contains("Slide One"));
+        assert_eq!(
+            session.dispatch_key("ArrowDown", "ArrowDown", none),
+            (false, vec![])
+        );
+
+        // The focused control sees the key first and can stop it before `document`.
+        session.focus_next_control();
+        session.dispatch_key("Home", "Home", none);
+        let text = rendered_text(session.render(80, &theme, false));
+        assert!(
+            text.contains("Home seen") && text.contains("Slide One"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn keydown_dom_change_with_open_url_still_bumps_dom_version() {
+        let html = r#"<p id="out">before</p><script>
+            document.addEventListener('keydown', function() {
+              document.getElementById('out').textContent = 'after';
+              window.open('https://example.com/next');
+            });
+        </script>"#;
+        let mut session = HtmlViewSession::new(None, html.into());
+        let theme = HtmlTheme::dark();
+        assert!(rendered_text(session.render(80, &theme, false)).contains("before"));
+        let v0 = session.dom_version();
+
+        let (_, effects) = session.dispatch_key("End", "End", JsKeyModifiers::default());
+        assert!(effects.contains(&HtmlEffect::OpenUrl("https://example.com/next".into())));
+        assert!(effects.contains(&HtmlEffect::DomChanged));
+        assert_eq!(session.dom_version(), v0 + 1);
+        assert!(rendered_text(session.render(80, &theme, false)).contains("after"));
     }
 
     #[test]
