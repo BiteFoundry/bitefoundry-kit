@@ -478,3 +478,156 @@ fn graphic_cache_drops_stale_width_and_protocol_entries_and_reuses_cropped_paylo
     assert!(crop_y(&scrolled[0]) > crop_y(&first[0]));
     assert_ne!(first[0].payload, scrolled[0].payload);
 }
+
+#[cfg(feature = "html-graphics")]
+#[test]
+fn pixel_key_tracks_dom_version_at_identical_layout() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let html = r#"<html><body>
+        <svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="red"/></svg>
+        <input type="text" value="" />
+    </body></html>"#;
+    let mut state = HtmlPreviewState::new(None, html.to_string());
+    let area = Rect::new(0, 0, 90, 26);
+    let caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: (8, 16),
+        cell_px_exact: true,
+    };
+    let ctx = HtmlRenderContext::new(&semantic).with_graphics_caps(caps);
+    let render = |state: &mut HtmlPreviewState| {
+        let mut buf = Buffer::empty(area);
+        let mut pending = Vec::new();
+        let _ = render_html_preview_modal(&mut buf, area, state, &ctx, &mut pending);
+        pending.remove(0)
+    };
+
+    let before = render(&mut state);
+    let v0 = state.session.dom_version();
+    state.handle_key(key(KeyCode::Tab));
+    state.handle_key(key(KeyCode::Enter));
+    state.handle_key(key(KeyCode::Char('x')));
+    state.handle_key(key(KeyCode::Esc));
+    assert!(state.session.dom_version() > v0);
+
+    let after = render(&mut state);
+    assert_eq!(before.rect, after.rect);
+    assert_ne!(before.cache_key, after.cache_key);
+}
+
+#[cfg(feature = "html-js")]
+const JS_DECK: &str = r#"<html><body>
+    <section id="s1">Slide One</section>
+    <section id="s2" hidden>Slide Two</section>
+    <button onclick="document.getElementById('log').textContent = 'clicked'">Act</button>
+    <input type="text" value="" />
+    <p id="log">idle</p>
+    <script>
+      document.addEventListener('keydown', function(e) {
+        if (e.key === 'ArrowRight') {
+          document.getElementById('s1').hidden = true;
+          document.getElementById('s2').hidden = false;
+        } else if (e.key === 'PageDown') {
+          e.preventDefault();
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          alert('end of deck');
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          window.open('https://example.com/first');
+        }
+      });
+    </script>
+</body></html>"#;
+
+#[cfg(feature = "html-js")]
+fn rich_text(state: &mut HtmlPreviewState) -> String {
+    let rendered = state.session.render(80, &HtmlTheme::dark(), false);
+    rendered
+        .lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(feature = "html-js")]
+#[test]
+fn js_keydown_runs_before_default_navigation() {
+    let deck = || HtmlPreviewState::new(None, JS_DECK.to_string());
+
+    // Handled: the slide advances and the default does not run.
+    let mut state = deck();
+    assert_eq!(
+        state.handle_key(key(KeyCode::Right)),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    let text = rich_text(&mut state);
+    assert!(
+        text.contains("Slide Two") && !text.contains("Slide One"),
+        "{text}"
+    );
+
+    // Unhandled: Down still scrolls.
+    let mut state = deck();
+    assert_eq!(
+        state.handle_key(key(KeyCode::Down)),
+        HtmlPreviewOutcome::ScrollChanged
+    );
+    assert_eq!(state.scroll_y(), 2);
+
+    // preventDefault alone: nothing to re-render and no scroll.
+    let mut state = deck();
+    state.set_scroll_y(5);
+    assert_eq!(
+        state.handle_key(key(KeyCode::PageDown)),
+        HtmlPreviewOutcome::Continue
+    );
+    assert_eq!(state.scroll_y(), 5);
+
+    // preventDefault with alert()/open(): the effect surfaces and scroll stays put.
+    assert_eq!(
+        state.handle_key(key(KeyCode::End)),
+        HtmlPreviewOutcome::Toast("end of deck".to_string())
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Home)),
+        HtmlPreviewOutcome::OpenUrl("https://example.com/first".to_string())
+    );
+    assert_eq!(state.scroll_y(), 5);
+
+    // Unhandled Space on a focused control activates it.
+    let mut state = deck();
+    state.handle_key(key(KeyCode::Tab));
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char(' '))),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    assert!(rich_text(&mut state).contains("clicked"));
+
+    // While editing an <input>, keys go to the input, not to page scripts.
+    let mut state = deck();
+    state.handle_key(key(KeyCode::Tab));
+    state.handle_key(key(KeyCode::Tab));
+    state.handle_key(key(KeyCode::Enter));
+    assert!(state.is_editing_input());
+    assert_eq!(
+        state.handle_key(key(KeyCode::Right)),
+        HtmlPreviewOutcome::Continue
+    );
+    assert_eq!(
+        state.handle_key(key(KeyCode::Char(' '))),
+        HtmlPreviewOutcome::RequestReRender
+    );
+    state.handle_key(key(KeyCode::Esc));
+    let text = rich_text(&mut state);
+    assert!(
+        text.contains("Slide One") && !text.contains("Slide Two"),
+        "{text}"
+    );
+}

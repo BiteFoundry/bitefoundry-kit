@@ -124,13 +124,17 @@ pub fn rasterize_svg_to_png(
         Arc::clone(EMPTY_FONTDB.get_or_init(|| Arc::new(fontdb::Database::new())))
     };
     let opts = usvg::Options {
+        resources_dir: None,
         fontdb,
-        font_family: "sans-serif".to_string(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(resolve_svg_data_href),
+            resolve_string: Box::new(|_, _| None),
+        },
         ..usvg::Options::default()
     };
 
-    let tree =
-        usvg::Tree::from_data(&normalized, &opts).map_err(|e| anyhow!("SVG parse failed: {e}"))?;
+    let tree = usvg::Tree::from_data_nested(&normalized, &opts)
+        .map_err(|e| anyhow!("SVG parse failed: {e}"))?;
 
     let src_size = tree.size();
     let src_w = src_size.width();
@@ -168,11 +172,43 @@ pub fn rasterize_svg_to_png(
     })
 }
 
+/// `<image href>` resolver: only `data:` payloads resolve (local paths never do), capped at
+/// [`MAX_DATA_URI_BYTES`], uncompressed, and at most [`MAX_RASTER_DIM_PX`] on each side.
+fn resolve_svg_data_href(
+    mime: &str,
+    data: Arc<Vec<u8>>,
+    opts: &usvg::Options,
+) -> Option<usvg::ImageKind> {
+    if data.len() > MAX_DATA_URI_BYTES || data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    if mime != "image/svg+xml" {
+        let (w, h) = probe_raster_dimensions(&data)?;
+        if w > MAX_RASTER_DIM_PX || h > MAX_RASTER_DIM_PX {
+            return None;
+        }
+    }
+    let kind = (usvg::ImageHrefResolver::default_data_resolver())(mime, data, opts)?;
+    if let usvg::ImageKind::SVG(tree) = &kind {
+        let max = MAX_RASTER_DIM_PX as f32;
+        let fits = |v: f32| v.is_finite() && v > 0.0 && v.ceil() <= max;
+        if !(fits(tree.size().width()) && fits(tree.size().height())) {
+            return None;
+        }
+    }
+    Some(kind)
+}
+
 /// Decodes a `data:image/*` URI, enforces the 8 MiB size limit, and re-verifies the decoded
 /// payload with [`sniff_content_kind`] so spoofed HTML/script payloads are rejected.
 pub fn decode_data_image_uri(uri: &str) -> Result<DecodedDataUri> {
     let trimmed = uri.trim();
-    if trimmed.len() < 12 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed.len() < 12
+        || !trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    {
         bail!("URI is not a data: URI");
     }
     // Reject absurdly large raw strings upfront before allocating decode buffers.
@@ -401,6 +437,88 @@ mod tests {
         // Spoofed HTML disguised as PNG must be rejected
         let spoofed = "data:image/png;base64,PGh0bWw+PGJvZHk+SGk8L2JvZHk+PC9odG1sPg==";
         assert!(decode_data_image_uri(spoofed).is_err());
+    }
+
+    fn red_png(w: u32, h: u32) -> Vec<u8> {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(Color::from_rgba8(255, 0, 0, 255));
+        pm.encode_png().unwrap()
+    }
+
+    /// Highest alpha in a 10x10 `<svg>` holding one `<image href=...>`.
+    fn image_href_alpha(href: &str) -> u8 {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{href}" width="10" height="10"/></svg>"#
+        );
+        let img = rasterize_svg_to_png(svg.as_bytes(), 10, 10, None).unwrap();
+        let pm = Pixmap::decode_png(&img.png_bytes).unwrap();
+        pm.data().chunks(4).map(|p| p[3]).max().unwrap()
+    }
+
+    fn red_svg(w: u32, h: u32) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="red"/></svg>"#
+        )
+    }
+
+    #[test]
+    fn svg_image_href_never_reads_local_files_or_huge_nested_svg() {
+        // Rasters are never drawn (resvg is built without `raster-images`), so a local SVG file
+        // is what makes a resolved path visible.
+        let path = std::env::temp_dir().join(format!("bf-html-href-{}.svg", std::process::id()));
+        std::fs::write(&path, red_svg(4, 4)).unwrap();
+        let file_href = path.display().to_string();
+        let nested = STANDARD.encode(format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{file_href}" width="10" height="10"/></svg>"#
+        ));
+        let direct = image_href_alpha(&file_href);
+        let via_nested = image_href_alpha(&format!("data:image/svg+xml;base64,{nested}"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(direct, 0);
+        assert_eq!(via_nested, 0);
+
+        let data_svg = |w| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                STANDARD.encode(red_svg(w, 4))
+            )
+        };
+        assert_eq!(image_href_alpha(&data_svg(4)), 255);
+        assert_eq!(image_href_alpha(&data_svg(MAX_RASTER_DIM_PX + 1)), 0);
+    }
+
+    #[test]
+    fn svg_data_href_resolver_rejects_gzip_oversized_and_huge_images() {
+        let opts = usvg::Options::default();
+        let resolves = |mime: &str, data: Vec<u8>| {
+            resolve_svg_data_href(mime, Arc::new(data), &opts).is_some()
+        };
+        assert!(resolves("image/png", red_png(4, 4)));
+        assert!(resolves("image/svg+xml", red_svg(4, 4).into_bytes()));
+        assert!(!resolves("image/png", red_png(MAX_RASTER_DIM_PX + 1, 4)));
+        assert!(!resolves("image/png", red_png(4, MAX_RASTER_DIM_PX + 1)));
+        assert!(!resolves(
+            "image/svg+xml",
+            red_svg(4, MAX_RASTER_DIM_PX + 1).into_bytes()
+        ));
+        assert!(!resolves(
+            "image/svg+xml",
+            [&[0x1f, 0x8b][..], red_svg(4, 4).as_bytes()].concat()
+        ));
+        let mut big = red_png(4, 4);
+        big.resize(MAX_DATA_URI_BYTES + 1, 0);
+        assert!(!resolves("image/png", big));
+    }
+
+    #[test]
+    fn non_ascii_data_uri_prefix_is_rejected_without_panicking() {
+        for uri in [
+            "데이터:image/png;base64,AAAA",
+            "한글한글",
+            "data:이미지/png;base64,AAAA",
+        ] {
+            assert!(decode_data_image_uri(uri).is_err(), "{uri}");
+        }
     }
 
     #[test]

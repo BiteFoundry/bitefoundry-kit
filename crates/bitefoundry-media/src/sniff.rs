@@ -480,6 +480,41 @@ fn svg_raster_bounds(fit: FitBox, cell_px: (u16, u16)) -> (u32, u32) {
     )
 }
 
+/// `<image href>` resolver: only `data:` payloads resolve (local paths never do), capped at
+/// [`MAX_DATA_URI_BYTES`], uncompressed, and at most [`MAX_SVG_RASTER_DIM_PX`] on each side.
+#[cfg(feature = "svg-graphics")]
+fn resolve_svg_data_href(
+    mime: &str,
+    data: Arc<Vec<u8>>,
+    opts: &resvg::usvg::Options,
+) -> Option<resvg::usvg::ImageKind> {
+    use resvg::usvg::{ImageHrefResolver, ImageKind};
+
+    if data.len() > MAX_DATA_URI_BYTES || data.starts_with(&[0x1f, 0x8b]) {
+        return None;
+    }
+    if mime != "image/svg+xml" {
+        validate_raster_image_bytes(&data).ok()?;
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(data.as_slice()))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        if w > MAX_SVG_RASTER_DIM_PX || h > MAX_SVG_RASTER_DIM_PX {
+            return None;
+        }
+    }
+    let kind = (ImageHrefResolver::default_data_resolver())(mime, data, opts)?;
+    if let ImageKind::SVG(tree) = &kind {
+        let max = MAX_SVG_RASTER_DIM_PX as f32;
+        let fits = |v: f32| v.is_finite() && v > 0.0 && v.ceil() <= max;
+        if !(fits(tree.size().width()) && fits(tree.size().height())) {
+            return None;
+        }
+    }
+    Some(kind)
+}
+
 #[cfg(feature = "svg-graphics")]
 pub(crate) fn rasterize_svg_png(
     bytes: &[u8],
@@ -501,11 +536,15 @@ pub(crate) fn rasterize_svg_png(
         Arc::clone(EMPTY_FONTDB.get_or_init(|| Arc::new(resvg::usvg::fontdb::Database::new())))
     };
     let opts = usvg::Options {
+        resources_dir: None,
         fontdb,
-        font_family: "sans-serif".to_string(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(resolve_svg_data_href),
+            resolve_string: Box::new(|_, _| None),
+        },
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_data(&normalized, &opts)
+    let tree = usvg::Tree::from_data_nested(&normalized, &opts)
         .map_err(|e| anyhow!("Failed to rasterize SVG image: {e}"))?;
 
     let src_size = tree.size();
@@ -556,6 +595,95 @@ mod tests {
         let warmed = super::warm_fonts_blocking();
         assert_eq!(warmed, cfg!(feature = "svg-graphics"));
         assert_eq!(super::fonts_ready(), warmed);
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    fn red_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    fn red_svg(w: u32, h: u32) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="red"/></svg>"#
+        )
+    }
+
+    /// Highest alpha in a rasterized 10x10 `<svg>` holding one `<image href=...>`.
+    #[cfg(feature = "svg-graphics")]
+    fn image_href_alpha(href: &str) -> u8 {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{href}" width="10" height="10"/></svg>"#
+        );
+        let fit = crate::protocol::FitBox::fixed(40, 20);
+        let png = super::rasterize_svg_png(svg.as_bytes(), fit, (8, 16)).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        img.pixels().map(|p| p.0[3]).max().unwrap()
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    #[test]
+    fn rasterize_svg_png_ignores_local_file_hrefs_and_huge_nested_svg() {
+        use base64::Engine as _;
+        // Rasters are never drawn (resvg is built without `raster-images`), so a local SVG file
+        // is what makes a resolved path visible.
+        let path = std::env::temp_dir().join(format!("bf-media-href-{}.svg", std::process::id()));
+        std::fs::write(&path, red_svg(4, 4)).unwrap();
+        let direct = image_href_alpha(&path.display().to_string());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(direct, 0);
+
+        let data_svg = |w| {
+            format!(
+                "data:image/svg+xml;base64,{}",
+                super::B64_STANDARD.encode(red_svg(w, 4))
+            )
+        };
+        assert_eq!(image_href_alpha(&data_svg(4)), 255);
+        assert_eq!(
+            image_href_alpha(&data_svg(super::MAX_SVG_RASTER_DIM_PX + 1)),
+            0
+        );
+    }
+
+    #[cfg(feature = "svg-graphics")]
+    #[test]
+    fn svg_data_href_resolver_rejects_gzip_oversized_and_huge_images() {
+        use super::{resolve_svg_data_href, MAX_DATA_URI_BYTES, MAX_SVG_RASTER_DIM_PX};
+        use std::sync::Arc;
+
+        let opts = resvg::usvg::Options::default();
+        let resolves = |mime: &str, data: Vec<u8>| {
+            resolve_svg_data_href(mime, Arc::new(data), &opts).is_some()
+        };
+        assert!(resolves("image/png", red_png(4, 4)));
+        assert!(resolves("image/svg+xml", red_svg(4, 4).into_bytes()));
+        assert!(!resolves(
+            "image/png",
+            red_png(MAX_SVG_RASTER_DIM_PX + 1, 4)
+        ));
+        assert!(!resolves(
+            "image/png",
+            red_png(4, MAX_SVG_RASTER_DIM_PX + 1)
+        ));
+        assert!(!resolves(
+            "image/png",
+            b"<html><body>not an image</body></html>".to_vec()
+        ));
+        assert!(!resolves(
+            "image/svg+xml",
+            red_svg(4, MAX_SVG_RASTER_DIM_PX + 1).into_bytes()
+        ));
+        assert!(!resolves(
+            "image/svg+xml",
+            [&[0x1f, 0x8b][..], red_svg(4, 4).as_bytes()].concat()
+        ));
+        let mut big = red_png(4, 4);
+        big.resize(MAX_DATA_URI_BYTES + 1, 0);
+        assert!(!resolves("image/png", big));
     }
 
     #[cfg(feature = "svg-graphics")]

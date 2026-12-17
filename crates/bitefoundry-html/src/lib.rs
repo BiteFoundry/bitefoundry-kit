@@ -67,7 +67,7 @@ pub use render::{
 };
 #[cfg(feature = "serve")]
 pub use serve::NativeHtmlServer;
-pub use session::{DomSharedState, HtmlEffect, HtmlViewSession, SourceKind};
+pub use session::{DomSharedState, HtmlEffect, HtmlViewSession, JsKeyModifiers, SourceKind};
 pub use sniff::{
     is_safe_raster_image, looks_like_html_bytes, looks_like_svg_bytes, sniff_content_kind,
     ContentKind,

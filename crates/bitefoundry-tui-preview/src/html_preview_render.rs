@@ -424,8 +424,9 @@ pub fn render_html_preview_modal(
                 continue;
             }
             let pixel_key = format!(
-                "html:n{}:w{}:r{}x{}:{}:c{},{}",
+                "html:n{}:v{}:w{}:r{}x{}:{}:c{},{}",
                 g.node_id.0,
+                state.session.dom_version(),
                 content_w,
                 rendered_img.cols,
                 rendered_img.rows,
