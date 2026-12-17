@@ -70,8 +70,44 @@ pub fn probe_terminal_graphics_caps_with_passthrough(
     probe(pref, true)
 }
 
+/// Returns an explicit (non-`Auto`) command-line `pref` as is; for `Auto`, the first
+/// protocol environment override ([`ENV_PROTOCOL_KEYS`]), or `Auto` without one.
+pub fn effective_cli_protocol_preference(pref: ImageProtocolPreference) -> ImageProtocolPreference {
+    cli_protocol_preference_with(pref, &env)
+}
+
+fn cli_protocol_preference_with(
+    pref: ImageProtocolPreference,
+    get_env: &impl Fn(&str) -> Option<String>,
+) -> ImageProtocolPreference {
+    match pref {
+        ImageProtocolPreference::Auto => protocol_override(get_env).unwrap_or(pref),
+        _ => pref,
+    }
+}
+
+/// Like [`probe_terminal_graphics_caps_with_passthrough`], but an explicit command-line
+/// `pref` wins over the protocol environment overrides, both for the chosen protocol and
+/// while probing. See [`effective_cli_protocol_preference`].
+pub fn probe_terminal_graphics_caps_cli_with_passthrough(
+    pref: ImageProtocolPreference,
+) -> (TerminalGraphicsCaps, bool) {
+    probe_resolved(effective_cli_protocol_preference(pref), true)
+}
+
 fn probe(pref: ImageProtocolPreference, allow_passthrough: bool) -> (TerminalGraphicsCaps, bool) {
+    probe_resolved(protocol_override(&env).unwrap_or(pref), allow_passthrough)
+}
+
+/// Probes with `pref` final: the protocol environment overrides are not applied again.
+fn probe_resolved(
+    pref: ImageProtocolPreference,
+    allow_passthrough: bool,
+) -> (TerminalGraphicsCaps, bool) {
     let mut caps = detect_graphics_caps(pref);
+    if pref != ImageProtocolPreference::Auto {
+        caps.protocol = protocol_from_pref(pref);
+    }
     let tmux = non_empty_env(&env, "TMUX").is_some();
     let screen = non_empty_env(&env, "STY").is_some();
     if screen || tmux {
@@ -81,7 +117,6 @@ fn probe(pref: ImageProtocolPreference, allow_passthrough: bool) -> (TerminalGra
         return (caps, false);
     }
 
-    let pref = protocol_override(&env).unwrap_or(pref);
     let need_cell_px = resolve_cell_pixel_size_with(env).is_none();
     let timeout = probe_timeout(is_ssh_env(&env));
     if tmux {
@@ -124,7 +159,7 @@ fn probe_tmux(
     timeout: Duration,
     mut exchange: impl FnMut(&str, Duration, fn(&[u8]) -> bool) -> String,
 ) -> bool {
-    use ImageProtocolPreference::{Auto, Halfblock, Sixel};
+    use ImageProtocolPreference::{Auto, Halfblock, Kitty, Sixel};
     if pref == Halfblock {
         return false;
     }
@@ -149,13 +184,18 @@ fn probe_tmux(
         return false;
     }
 
-    // A DA1 can arrive before Kitty. Only the highest-priority reply can finish early.
-    let query = wrapped_query(&format!("{CELL_QUERY}{PROTOCOL_QUERY}"));
-    let outer = exchange(&query, remaining, |buf| {
-        parse_kitty_query_ok(buf) && da1_reply_complete(buf)
-    });
     // Without a completed native DA1 a late response could still belong to tmux.
-    let Some(protocol) = reply_protocol(&outer, da1_reply_complete(native.as_bytes())) else {
+    let trust_da1 = da1_reply_complete(native.as_bytes());
+    // A DA1 can arrive before Kitty. Only the highest-priority reply can finish early, unless
+    // the protocol is fixed and any recognised outer reply will do.
+    let complete: fn(&[u8]) -> bool = match (pref, trust_da1) {
+        (Auto | Kitty, _) => |buf| parse_kitty_query_ok(buf) && da1_reply_complete(buf),
+        (_, true) => outer_reply_complete::<true>,
+        (_, false) => outer_reply_complete::<false>,
+    };
+    let query = wrapped_query(&format!("{CELL_QUERY}{PROTOCOL_QUERY}"));
+    let outer = exchange(&query, remaining, complete);
+    let Some(protocol) = reply_protocol(&outer, trust_da1) else {
         return false;
     };
     caps.protocol = if pref == Auto {
@@ -165,6 +205,10 @@ fn probe_tmux(
     };
     apply_terminal_probe_reply(caps, &outer, need_cell_px, false, None);
     true
+}
+
+fn outer_reply_complete<const TRUST_DA1: bool>(buf: &[u8]) -> bool {
+    da1_reply_complete(buf) && reply_protocol(&String::from_utf8_lossy(buf), TRUST_DA1).is_some()
 }
 
 fn wrapped_query(query: &str) -> String {
@@ -797,6 +841,8 @@ mod tests {
             (Pref::Sixel, true, plain, Some(native), (Sixel, true)),
             (Pref::Kitty, true, native, Some(kitty), (Kitty, true)),
             (Pref::Iterm2, true, native, Some(iterm), (ITerm2, true)),
+            (Pref::Iterm2, true, "", Some(iterm), (ITerm2, true)),
+            (Pref::Sixel, true, "", Some(native), (Halfblock, false)),
             (Pref::Kitty, true, native, Some(""), (Halfblock, false)),
             (Pref::Auto, true, plain, Some(""), (Halfblock, false)),
             (
@@ -838,10 +884,19 @@ mod tests {
                         return first.to_owned();
                     }
                     assert_eq!(query, "\x1bPtmux;\x1b\x1b[16t\x1b\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\x1b\\\x1b\x1b[>0q\x1b\x1b[c\x1b\\");
-                    for end in 0..kitty.len() {
-                        assert!(!complete(&kitty.as_bytes()[..end]));
+                    if matches!(pref, Pref::Auto | Pref::Kitty) {
+                        for end in 0..kitty.len() {
+                            assert!(!complete(&kitty.as_bytes()[..end]));
+                        }
+                        assert!(complete(kitty.as_bytes()));
+                    } else {
+                        // A fixed protocol stops at the outer DA1 once a reply names one.
+                        let trusted = da1_reply_complete(first.as_bytes());
+                        assert_eq!(complete(b"\x1b[?62;4c"), trusted);
+                        assert!(!complete(plain.as_bytes()));
+                        assert!(!complete(iterm.as_bytes()));
+                        assert!(complete(format!("{iterm}{plain}").as_bytes()));
                     }
-                    assert!(complete(kitty.as_bytes()));
                     second.unwrap().to_owned()
                 },
             );
@@ -853,6 +908,27 @@ mod tests {
                 assert_eq!((caps.cell_px, caps.cell_px_exact), ((9, 18), true));
             }
         }
+    }
+
+    #[test]
+    fn explicit_cli_preference_beats_env_override_but_auto_follows_it() {
+        use ImageProtocolPreference as Pref;
+        let key = "BITEFOUNDRY_IMAGE_PROTOCOL";
+        let sixel = |k: &str| (k == key).then(|| "sixel".to_string());
+        for pref in [Pref::Kitty, Pref::Iterm2, Pref::Halfblock] {
+            assert_eq!(cli_protocol_preference_with(pref, &sixel), pref);
+            // The env-first resolver keeps its contract.
+            assert_eq!(
+                resolve_protocol_with(pref, sixel),
+                TerminalImageProtocol::Sixel
+            );
+        }
+        assert_eq!(
+            cli_protocol_preference_with(Pref::Auto, &sixel),
+            Pref::Sixel
+        );
+        let auto = |k: &str| (k == key).then(|| "auto".to_string());
+        assert_eq!(cli_protocol_preference_with(Pref::Auto, &auto), Pref::Auto);
     }
 
     #[test]

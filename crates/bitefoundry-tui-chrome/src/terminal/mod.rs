@@ -703,6 +703,18 @@ impl PasteBurstDetector {
         self.keys.clear();
     }
 
+    /// Returns the buffered key events, oldest first.
+    #[must_use]
+    pub fn keys(&self) -> &[KeyEvent] {
+        &self.keys
+    }
+
+    /// Consumes the detector and returns the buffered key events, oldest first.
+    #[must_use]
+    pub fn into_keys(self) -> Vec<KeyEvent> {
+        self.keys
+    }
+
     /// Finalizes the burst into either a coalesced multi-line paste string (`Ok`) or the
     /// original individual [`KeyEvent`] sequence (`Err`).
     pub fn into_paste_or_keys(mut self) -> Result<String, Vec<KeyEvent>> {
@@ -973,6 +985,22 @@ mod tests {
         altgr_burst.push(press(KeyCode::Enter, KeyModifiers::NONE));
         altgr_burst.push(altgr_euro);
         assert_eq!(altgr_burst.into_paste_or_keys(), Ok("a@\n€".to_string()));
+    }
+
+    #[test]
+    fn paste_burst_detector_exposes_buffered_keys_in_order() {
+        let keys = [
+            press(KeyCode::Char('a'), KeyModifiers::NONE),
+            press(KeyCode::Enter, KeyModifiers::NONE),
+            press(KeyCode::Char('b'), KeyModifiers::SHIFT),
+        ];
+        let mut burst = PasteBurstDetector::new();
+        assert!(burst.keys().is_empty());
+        for k in keys {
+            burst.push(k);
+        }
+        assert_eq!(burst.keys(), keys);
+        assert_eq!(burst.into_keys(), keys.to_vec());
     }
 
     #[test]
