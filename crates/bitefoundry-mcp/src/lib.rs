@@ -69,5 +69,5 @@ pub use server::{
 };
 pub use tool::{
     tool_catalog, validate_schema_additional_properties, McpToolDef, ToolAnnotations,
-    ToolCallOutput,
+    ToolCallOutput, ToolCallResponse, ToolImage,
 };
