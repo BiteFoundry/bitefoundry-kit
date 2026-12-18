@@ -164,6 +164,150 @@ fn partition_probe_records(
     (records.len(), put_back)
 }
 
+use crossterm::event::Event;
+
+thread_local! {
+    static BUFFERED: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opt in around a startup probe on the calling thread. EventReader drains these
+/// events at spawn. Direct poll loops should call take_buffered_events first.
+#[must_use]
+pub fn register_event_consumer() -> impl Drop {
+    struct Registration(bool, std::marker::PhantomData<*mut ()>);
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            REGISTERED.set(self.0);
+        }
+    }
+    Registration(REGISTERED.replace(true), std::marker::PhantomData)
+}
+
+pub fn take_buffered_events() -> Vec<Event> {
+    BUFFERED.take()
+}
+
+#[cfg(any(windows, test))]
+fn buffer_input(records: &[InputRecord]) -> bool {
+    use crossterm::event::{
+        KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MouseButton as MB, MouseEvent,
+        MouseEventKind as MK,
+    };
+    if !REGISTERED.get() {
+        return false;
+    }
+    let modifiers = |bits: u32| {
+        let mut m = M::empty();
+        m.set(M::SHIFT, bits & 16 != 0);
+        m.set(M::CONTROL, bits & 12 != 0);
+        m.set(M::ALT, bits & 3 != 0);
+        m
+    };
+    let mut high = None;
+    let mut pressed = 0;
+    BUFFERED.with_borrow_mut(|events| {
+        for record in records {
+            // SAFETY: the event type selects the initialized fields of the console union.
+            let event = match record.event_type {
+                KEY_EVENT => {
+                    let key = unsafe { record.event.key_event };
+                    let mods = modifiers(key.dw_control_key_state);
+                    let code = match key.w_virtual_key_code {
+                        8 => K::Backspace,
+                        9 if mods.contains(M::SHIFT) => K::BackTab,
+                        9 => K::Tab,
+                        13 => K::Enter,
+                        27 => K::Esc,
+                        33 => K::PageUp,
+                        34 => K::PageDown,
+                        35 => K::End,
+                        36 => K::Home,
+                        37 => K::Left,
+                        38 => K::Up,
+                        39 => K::Right,
+                        40 => K::Down,
+                        45 => K::Insert,
+                        46 => K::Delete,
+                        v @ 112..=135 => K::F((v - 111) as u8),
+                        v @ 65..=90 if mods.contains(M::CONTROL) && key.u_char < 32 => {
+                            K::Char((v as u8).to_ascii_lowercase() as char)
+                        }
+                        _ => match key.u_char {
+                            0 => continue,
+                            8 => K::Backspace,
+                            9 => K::Tab,
+                            13 => K::Enter,
+                            27 => K::Esc,
+                            u @ 0xd800..=0xdbff => {
+                                high = Some(u);
+                                continue;
+                            }
+                            u => K::Char(
+                                char::decode_utf16(high.take().into_iter().chain([u]))
+                                    .next()
+                                    .expect("one unit")
+                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                            ),
+                        },
+                    };
+                    let kind = if key.b_key_down != 0 {
+                        KeyEventKind::Press
+                    } else {
+                        KeyEventKind::Release
+                    };
+                    let ev = Event::Key(KeyEvent::new_with_kind(code, mods, kind));
+                    events.extend(std::iter::repeat_n(
+                        ev,
+                        usize::from(key.w_repeat_count.max(1)),
+                    ));
+                    continue;
+                }
+                2 => {
+                    let [xy, buttons, ctrl, flags] = unsafe { record.event._pad };
+                    let mask = buttons & 7;
+                    let button = match (mask ^ pressed) | mask {
+                        1 => MB::Left,
+                        2 => MB::Right,
+                        _ => MB::Middle,
+                    };
+                    let kind = match flags {
+                        4 if buttons as i32 > 0 => MK::ScrollUp,
+                        4 => MK::ScrollDown,
+                        8 if buttons as i32 > 0 => MK::ScrollRight,
+                        8 => MK::ScrollLeft,
+                        1 if mask == 0 => MK::Moved,
+                        1 => MK::Drag(button),
+                        _ if mask == 0 => MK::Up(button),
+                        _ => MK::Down(button),
+                    };
+                    pressed = mask;
+                    Event::Mouse(MouseEvent {
+                        kind,
+                        column: xy as u16,
+                        row: (xy >> 16) as u16,
+                        modifiers: modifiers(ctrl),
+                    })
+                }
+                4 => {
+                    let xy = unsafe { record.event._pad[0] };
+                    Event::Resize(xy as u16, (xy >> 16) as u16)
+                }
+                16 => {
+                    if unsafe { record.event._pad[0] } != 0 {
+                        Event::FocusGained
+                    } else {
+                        Event::FocusLost
+                    }
+                }
+                _ => continue,
+            };
+            events.push(event);
+        }
+    });
+    true
+}
+
 /// Reads only through the final reply record and restores console mode via RAII.
 #[cfg(windows)]
 pub(crate) fn write_and_read_windows_probe<F>(
@@ -346,6 +490,9 @@ where
             probe.out
         },
     );
+    if buffer_input(&put_back) {
+        return reply;
+    }
     let mut remaining = put_back.as_slice();
     while !remaining.is_empty() {
         let mut written = 0;
@@ -391,6 +538,22 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    #[test]
+    fn buffered_keys_are_utf16_fifo_and_registration_is_scoped() {
+        let input = keys("1가😀q");
+        assert!(!buffer_input(&input));
+        let guard = register_event_consumer();
+        assert!(buffer_input(&input));
+        let chars: String = take_buffered_events()
+            .into_iter()
+            .map(|e| e.as_key_event().unwrap().code.as_char().unwrap())
+            .collect();
+        assert_eq!(chars, "1가😀q");
+        assert!(take_buffered_events().is_empty());
+        drop(guard);
+        assert!(!buffer_input(&input));
     }
 
     fn key_text(records: &[InputRecord]) -> String {

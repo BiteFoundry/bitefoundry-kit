@@ -13,9 +13,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::{cursor, queue};
 use ratatui_core::buffer::{Buffer, CellDiffOption};
-use ratatui_core::layout::Rect;
+use ratatui_core::{
+    backend::Backend,
+    layout::{Position, Rect},
+    terminal::Terminal,
+};
+
+/// Flush a manually rendered frame and retire one-frame invalidations before swapping.
+/// Unlike Terminal::draw, this does not increment Frame::count().
+pub fn flush_and_reset_always_update<B: Backend>(
+    terminal: &mut Terminal<B>,
+    cursor_position: Option<Position>,
+) -> Result<(), B::Error> {
+    terminal.flush()?;
+    for cell in &mut terminal.current_buffer_mut().content {
+        if cell.diff_option == CellDiffOption::AlwaysUpdate {
+            cell.set_diff_option(CellDiffOption::None);
+        }
+    }
+    if let Some(position) = cursor_position {
+        terminal.show_cursor()?;
+        terminal.set_cursor_position(position)?;
+    } else {
+        terminal.hide_cursor()?;
+    }
+    terminal.swap_buffers();
+    terminal.backend_mut().flush()
+}
 
 use crate::cache::DecodedImageCache;
+use crate::kitty::{write_commands, KittyImageIds};
 use crate::protocol::{
     erase_pixel_rect_sequence, write_tmux_passthrough, ActivePixelGraphic, TerminalImageProtocol,
     KITTY_PREVIEW_IMAGE_ID,
@@ -474,20 +501,28 @@ pub fn resolve_cached_pixel_payload<'a>(
     }
 }
 
-/// Rewrites the first Kitty image ID parameter (`i=4242,`) in `payload` to a unique ID
-/// (`KITTY_PREVIEW_IMAGE_ID + kitty_index`) when `kitty_index > 0` so multiple simultaneous Kitty
-/// placements on one frame do not overwrite each other.
-pub fn rewrite_kitty_image_id<'a>(payload: Cow<'a, str>, kitty_index: u32) -> Cow<'a, str> {
-    if kitty_index == 0 {
-        return payload;
+/// Assign a preview slot even if the HTML renderer has already assigned an ID.
+pub fn rewrite_kitty_image_id(payload: Cow<'_, str>, kitty_index: u32) -> Cow<'_, str> {
+    let id = KITTY_PREVIEW_IMAGE_ID.saturating_add(kitty_index);
+    rewrite_id(payload, id)
+}
+
+fn rewrite_id(mut cmd: Cow<'_, str>, id: u32) -> Cow<'_, str> {
+    let Some((header, _)) = cmd.split_once(';') else {
+        return cmd;
+    };
+    let Some(start) = header.find("i=").map(|i| i + 2) else {
+        return cmd;
+    };
+    let end = start
+        + header[start..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+    if end > start && header[start..end].parse::<u32>() != Ok(id) {
+        cmd.to_mut().replace_range(start..end, &id.to_string());
     }
-    let from = format!("i={KITTY_PREVIEW_IMAGE_ID},");
-    let to = format!("i={},", KITTY_PREVIEW_IMAGE_ID.saturating_add(kitty_index));
-    if payload.contains(&from) {
-        Cow::Owned(payload.replacen(&from, &to, 1))
-    } else {
-        payload
-    }
+    cmd
 }
 
 /// Executes the erase half of a [`PixelReconcilePlan`]: deletes Kitty placements if
@@ -628,6 +663,69 @@ where
         plan,
         committed,
         pixels_touched: erased || emitted,
+    })
+}
+
+/// Reconcile without global deletes. Share the same owner with the web band emitter.
+pub fn reconcile_and_emit_pixels_with_options<'a, W, RenderTui, ResolvePayload>(
+    tracker: &mut PixelLayerTracker,
+    writer: &mut W,
+    desired: &[ActivePixelGraphic],
+    term_size: (u16, u16),
+    ids: &mut KittyImageIds,
+    render_tui: RenderTui,
+    mut resolve_payload: ResolvePayload,
+) -> io::Result<PixelReconcileOutcome>
+where
+    W: io::Write,
+    RenderTui: FnOnce(&mut W, &PixelReconcilePlan) -> io::Result<()>,
+    ResolvePayload: FnMut(usize, &ActivePixelGraphic) -> Option<Cow<'a, str>>,
+{
+    let mut plan = tracker.plan_transition(desired, term_size);
+    let delete = (plan.erase_and_redraw || plan.emit_desired) && !ids.previews.is_empty();
+    if delete {
+        ids.delete_previews(writer)?;
+    }
+    plan.delete_kitty = false;
+    let erased = erase_pixel_plan(writer, &plan, term_size)?;
+    plan.delete_kitty = delete;
+    render_tui(writer, &plan)?;
+    let mut committed = Vec::new();
+    if plan.emit_desired {
+        for (index, graphic) in desired.iter().enumerate() {
+            let Some(payload) = resolve_payload(index, graphic) else {
+                continue;
+            };
+            queue!(writer, cursor::MoveTo(graphic.rect.x, graphic.rect.y))?;
+            if graphic.protocol == TerminalImageProtocol::Kitty {
+                for cmd in payload.split_inclusive("\x1b\\") {
+                    let has_id = cmd
+                        .split_once(';')
+                        .is_some_and(|(head, _)| head.contains("i="));
+                    let id = ids.preview_id(ids.previews.len() as u32);
+                    let cmd = rewrite_id(Cow::Borrowed(cmd), id);
+                    write_tmux_passthrough(writer, cmd.as_bytes(), ids.passthrough)?;
+                    if has_id {
+                        ids.previews.insert(id);
+                    }
+                }
+            } else {
+                write_commands(writer, &payload, ids.passthrough)?;
+            }
+            committed.push(graphic.clone());
+        }
+        writer.flush()?;
+    } else {
+        committed.extend_from_slice(desired);
+    }
+    tracker.active.clone_from(&committed);
+    tracker.last_term_size = term_size;
+    tracker.kitty_used = !ids.previews.is_empty();
+    let pixels_touched = delete || erased || (plan.emit_desired && !committed.is_empty());
+    Ok(PixelReconcileOutcome {
+        plan,
+        committed,
+        pixels_touched,
     })
 }
 

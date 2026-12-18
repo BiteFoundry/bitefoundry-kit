@@ -1,7 +1,72 @@
 //! Kitty Graphics Protocol (`APC G`) and iTerm2 (`OSC 1337`) image encoders and PNG utilities.
 
+use crate::{delete_kitty_image_with_passthrough, write_tmux_passthrough};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io;
+
+/// One owner per terminal session. Preview slots and web bands use opposite
+/// halves of the ID space. Spread consecutive process IDs apart within each half.
+#[derive(Debug)]
+pub struct KittyImageIds {
+    pub(crate) passthrough: bool,
+    pub(crate) previews: BTreeSet<u32>,
+    bands: BTreeSet<u32>,
+}
+
+impl KittyImageIds {
+    pub fn new(passthrough: bool) -> Self {
+        Self {
+            passthrough,
+            previews: BTreeSet::new(),
+            bands: BTreeSet::new(),
+        }
+    }
+
+    pub fn preview_id(&self, index: u32) -> u32 {
+        let base = std::process::id().wrapping_mul(0x9e37_79b1);
+        1 + ((u64::from(base) + u64::from(index)) % 0x7fff_ffff) as u32
+    }
+    pub fn band_id(&self, index: u32) -> u32 {
+        self.preview_id(index) | 0x8000_0000
+    }
+
+    pub fn delete_previews(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+        delete_sent(out, &mut self.previews, self.passthrough)
+    }
+
+    /// Clear the caller's previous RGBA frame when retiring its bands.
+    pub fn delete_bands(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+        delete_sent(out, &mut self.bands, self.passthrough)
+    }
+}
+
+fn delete_sent(
+    out: &mut impl io::Write,
+    ids: &mut BTreeSet<u32>,
+    passthrough: bool,
+) -> io::Result<()> {
+    while let Some(&id) = ids.first() {
+        delete_kitty_image_with_passthrough(out, id, passthrough)?;
+        ids.pop_first();
+    }
+    Ok(())
+}
+
+pub(crate) fn write_commands(
+    out: &mut impl io::Write,
+    payload: &str,
+    passthrough: bool,
+) -> io::Result<usize> {
+    let mut written = payload.len();
+    for cmd in payload.split_inclusive("\x1b\\") {
+        write_tmux_passthrough(out, cmd.as_bytes(), passthrough)?;
+        if passthrough {
+            written += b"\x1bPtmux;\x1b\\".len() + cmd.matches('\x1b').count();
+        }
+    }
+    Ok(written)
+}
 
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64_STANDARD, Engine as _};
@@ -89,7 +154,12 @@ pub(crate) fn encode_kitty_tui_payload(png_bytes: &[u8], fit_axis: KittyFitAxis)
     out
 }
 
-pub(crate) fn encode_kitty_stdout_payload(png_bytes: &[u8]) -> String {
+pub(crate) fn encode_kitty_stdout_payload(png_bytes: &[u8], axis: Option<KittyFitAxis>) -> String {
+    let size = match axis {
+        Some(KittyFitAxis::Cols(c)) => format!("c={c},"),
+        Some(KittyFitAxis::Rows(r)) => format!("r={r},"),
+        None => String::new(),
+    };
     let b64 = B64_STANDARD.encode(png_bytes);
     let total = b64.len().div_ceil(4096).max(1);
     let mut out = String::with_capacity(b64.len() + total * 24 + 1);
@@ -97,7 +167,7 @@ pub(crate) fn encode_kitty_stdout_payload(png_bytes: &[u8]) -> String {
         let chunk = std::str::from_utf8(chunk_bytes).expect("base64 is valid ASCII");
         let more = if idx + 1 < total { 1 } else { 0 };
         if idx == 0 {
-            let _ = write!(out, "\x1b_Gf=100,a=T,m={more};{chunk}\x1b\\");
+            let _ = write!(out, "\x1b_Gf=100,a=T,{size}m={more};{chunk}\x1b\\");
         } else {
             let _ = write!(out, "\x1b_Gm={more};{chunk}\x1b\\");
         }
@@ -198,6 +268,27 @@ pub fn emit_kitty_dirty_bands<W: io::Write>(
     prev_rgba: &mut Vec<u8>,
     geom: CanvasBandGeom,
 ) -> Result<(u16, usize)> {
+    emit_bands(out, cur_rgba, prev_rgba, geom, None)
+}
+
+/// Emit only changed bands, sharing the session's ID range and passthrough policy.
+pub fn emit_kitty_dirty_bands_with_options(
+    out: &mut impl io::Write,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+    ids: &mut KittyImageIds,
+) -> Result<(u16, usize)> {
+    emit_bands(out, cur_rgba, prev_rgba, geom, Some(ids))
+}
+
+fn emit_bands(
+    out: &mut impl io::Write,
+    cur_rgba: &[u8],
+    prev_rgba: &mut Vec<u8>,
+    geom: CanvasBandGeom,
+    mut ids: Option<&mut KittyImageIds>,
+) -> Result<(u16, usize)> {
     let row_bytes = geom.row_bytes_for(cur_rgba.len()).with_context(|| {
         format!(
             "RGBA frame of {} bytes does not match {geom:?}",
@@ -216,21 +307,36 @@ pub fn emit_kitty_dirty_bands<W: io::Write>(
         if !all && cur_rgba[span.clone()] == prev_rgba[span.clone()] {
             continue;
         }
-        let mut seq = geom.cursor_to_row(row0);
-        seq.push_str(&encode_kitty_band_rgba(
+        let pos = geom.cursor_to_row(row0);
+        let id = ids
+            .as_ref()
+            .map_or(KITTY_BAND_ID_BASE + band as u32, |owner| {
+                owner.band_id(band as u32)
+            });
+        let seq = encode_kitty_band_rgba(
             &cur_rgba[span],
             geom.px_w,
             u32::from(rows) * u32::from(geom.cell_h),
             geom.cols,
             rows,
-            KITTY_BAND_ID_BASE + band as u32,
-        )?);
-        out.write_all(seq.as_bytes())?;
+            id,
+        )?;
+        out.write_all(pos.as_bytes())?;
+        written += pos.len()
+            + write_commands(
+                out,
+                &seq,
+                ids.as_ref().is_some_and(|owner| owner.passthrough),
+            )?;
+        if let Some(owner) = ids.as_mut() {
+            owner.bands.insert(id);
+        }
         sent_rows += rows;
-        written += seq.len();
     }
     if sent_rows > 0 {
-        mark_global_kitty_used();
+        if ids.is_none() {
+            mark_global_kitty_used();
+        }
         prev_rgba.clear();
         prev_rgba.extend_from_slice(cur_rgba);
     }

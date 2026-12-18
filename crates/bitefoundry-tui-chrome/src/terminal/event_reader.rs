@@ -91,6 +91,8 @@ enum DrainStatus {
 pub struct EventReader {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    sender: Arc<Mutex<dyn FnMut(Event) -> bool + Send>>,
 }
 
 impl fmt::Debug for EventReader {
@@ -121,6 +123,18 @@ impl EventReader {
             waker,
         });
 
+        #[cfg(windows)]
+        let sender = Arc::new(Mutex::new(on_event));
+        #[cfg(windows)]
+        let on_event = {
+            let sink = Arc::clone(&sender);
+            for event in bitefoundry_media::take_buffered_events() {
+                if !lock_unpoison(&sink)(event) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+            }
+            move |event| lock_unpoison(&sink)(event)
+        };
         let thread_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("bf-event-reader".to_string())
@@ -129,6 +143,8 @@ impl EventReader {
         Ok(Self {
             shared,
             thread: Some(handle),
+            #[cfg(windows)]
+            sender,
         })
     }
 
@@ -154,6 +170,15 @@ impl EventReader {
         self.shared.waker.wake();
         while !st.parked && !st.exited {
             st = wait_unpoison(&self.shared.cvar, st);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn inject(&self, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            if !self.sender.lock().unwrap_or_else(PoisonError::into_inner)(event) {
+                break;
+            }
         }
     }
 
@@ -803,6 +828,22 @@ mod tests {
             start.elapsed() < Duration::from_millis(100),
             "EventReader lifecycle took {:?} (expected < 100ms)",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn paused_injection_keeps_the_reader_fifo() {
+        let (reader, rx) = EventReader::spawn_channel().unwrap();
+        let event = |c: char| Event::Key(ratatui::crossterm::event::KeyCode::Char(c).into());
+        reader.inject([event('a')]);
+        reader.pause();
+        reader.inject([event('가')]);
+        reader.resume();
+        reader.inject([event('q')]);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [event('a'), event('가'), event('q')]
         );
     }
 

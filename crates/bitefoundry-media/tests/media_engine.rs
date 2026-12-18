@@ -1062,3 +1062,140 @@ fn test_fit_box_sizing_invariants_and_cache_keys_and_theme_bg() {
     let physical_ratio = (sq_rendered.cols as f64 * 9.0) / (sq_rendered.rows as f64 * 22.0);
     assert!((0.90..=1.10).contains(&physical_ratio));
 }
+
+#[test]
+fn one_frame_invalidation() {
+    use ratatui_core::{
+        backend::{Backend, ClearType, WindowSize},
+        buffer::Cell,
+        layout::{Position, Size},
+        terminal::Terminal,
+    };
+    use std::io::Result;
+    struct Count(usize);
+    impl Backend for Count {
+        type Error = std::io::Error;
+        fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, content: I) -> Result<()> {
+            self.0 += content.count();
+            Ok(())
+        }
+        fn hide_cursor(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> Result<Position> {
+            Ok(Position::default())
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, _: P) -> Result<()> {
+            Ok(())
+        }
+        fn clear(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn clear_region(&mut self, _: ClearType) -> Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> Result<Size> {
+            Ok(Size::new(10, 5))
+        }
+        fn window_size(&mut self) -> Result<WindowSize> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let mut term = Terminal::new(Count(0)).unwrap();
+    mark_always_update_rects(term.current_buffer_mut(), &[Rect::new(1, 1, 3, 2)]);
+    flush_and_reset_always_update(&mut term, None).unwrap();
+    assert!(term.backend().0 > 0);
+    term.backend_mut().0 = 0;
+    flush_and_reset_always_update(&mut term, None).unwrap();
+    assert_eq!(term.backend().0, 0);
+    term.current_buffer_mut()[(1, 1)].set_symbol("x");
+    flush_and_reset_always_update(&mut term, Some(Position::new(1, 1))).unwrap();
+    assert_eq!(term.backend().0, 1);
+    assert_eq!(term.get_frame().count(), 0);
+}
+
+#[test]
+fn kitty_stdout_axes_and_owned_slots() {
+    let png = encode_png_rgba_fast(&[255; 16], 2, 2).unwrap();
+    for (w, h, expected) in [
+        (None, None, "a=T,m="),
+        (Some(11), None, "c=11,"),
+        (None, Some(4), "r=4,"),
+        (Some(11), Some(4), "r=4,"),
+        (Some(5), Some(4), "c=5,"),
+    ] {
+        assert!(render_kitty_png_fitted(&png, w, h, (8, 16))
+            .unwrap()
+            .contains(expected));
+    }
+    let mut ids = KittyImageIds::new(true);
+    let rect = Rect::new(1, 1, 2, 2);
+    let kitty = ActivePixelGraphic::new("k", rect, TerminalImageProtocol::Kitty, 1);
+    let sixel = ActivePixelGraphic::new("s", rect, TerminalImageProtocol::Sixel, 1);
+    let mut tracker = PixelLayerTracker::new();
+    let mut out = Vec::new();
+    let payload = "\x1b_Ga=T,i=4248,m=1;foo\x1b\\\x1b_Gm=0;bar\x1b\\";
+    reconcile_and_emit_pixels_with_options(
+        &mut tracker,
+        &mut out,
+        &[kitty.clone(), kitty],
+        (10, 10),
+        &mut ids,
+        |_, _| Ok(()),
+        |_, _| Some(payload.into()),
+    )
+    .unwrap();
+    let output = String::from_utf8(out).unwrap();
+    for i in [0, 1] {
+        assert!(output.contains(&format!("i={},", ids.preview_id(i))));
+    }
+    assert_eq!(output.matches("\x1bPtmux;").count(), 4);
+    assert!(!output.contains("d=A"));
+    assert_ne!(ids.preview_id(58), ids.band_id(0));
+    let geom = CanvasBandGeom {
+        origin_col: 0,
+        origin_row: 0,
+        cols: 2,
+        rows: 1,
+        px_w: 2,
+        cell_h: 2,
+    };
+    let mut web = vec![];
+    emit_kitty_dirty_bands_with_options(&mut web, &[255; 16], &mut vec![], geom, &mut ids).unwrap();
+    assert!(String::from_utf8(web)
+        .unwrap()
+        .contains(&format!("i={},", ids.band_id(0))));
+    for (step, n) in [(0, 2), (1, 0)] {
+        let mut out = vec![];
+        reconcile_and_emit_pixels_with_options(
+            &mut tracker,
+            &mut out,
+            std::slice::from_ref(&sixel),
+            (10 + step, 10),
+            &mut ids,
+            |_, _| Ok(()),
+            |_, _| Some("\x1bPqfoo\x1b\\".into()),
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s.matches("_G").count(), n);
+        assert_eq!(s.matches("d=I").count(), n);
+        assert_eq!(s.matches("Ptmux;").count(), n + 1);
+    }
+    let mut cleanup = vec![];
+    ids.delete_bands(&mut cleanup).unwrap();
+    ids.delete_bands(&mut cleanup).unwrap();
+    assert_eq!(
+        String::from_utf8(cleanup)
+            .unwrap()
+            .matches(&format!("i={},", ids.band_id(0)))
+            .count(),
+        1
+    );
+}

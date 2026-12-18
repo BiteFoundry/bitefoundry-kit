@@ -622,6 +622,8 @@ pub fn refresh_cell_px_paused<T, F: FnOnce() -> T>(
                 let _ = self.guard.set_mouse_capture(true);
             }
             if let Some(reader) = self.events {
+                #[cfg(windows)]
+                reader.inject(bitefoundry_media::take_buffered_events());
                 reader.resume();
             }
         }
@@ -631,6 +633,8 @@ pub fn refresh_cell_px_paused<T, F: FnOnce() -> T>(
     if let Some(reader) = events {
         reader.pause();
     }
+    #[cfg(windows)]
+    let _consumer = events.map(|_| bitefoundry_media::register_event_consumer());
     let _resume = ResumeGuard {
         events,
         guard,
