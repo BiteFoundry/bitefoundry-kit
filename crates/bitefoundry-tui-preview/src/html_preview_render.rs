@@ -186,6 +186,11 @@ pub fn render_html_preview_modal(
             "[✕ Esc]",
         )
     };
+    let close_pill = if state.close_pill_compact {
+        "✕"
+    } else {
+        close_pill
+    };
     let pills: [(&str, HeaderPill); 3] = [
         (mode_pill, HeaderPill::Mode),
         (browser_pill, HeaderPill::Browser),
@@ -195,6 +200,9 @@ pub fn render_html_preview_modal(
     let mut visible_pills: Vec<(&str, HeaderPill, u16)> = Vec::new();
     let mut pills_w = 0u16;
     for &(label, kind) in pills.iter().rev() {
+        if kind == HeaderPill::Browser && !state.show_browser_hint {
+            continue;
+        }
         let w = u16::try_from(label.width()).unwrap_or(u16::MAX);
         let sep = if visible_pills.is_empty() { 0 } else { 1 };
         if rect.width
@@ -267,7 +275,7 @@ pub fn render_html_preview_modal(
             .map(|u| format!("Serving: {u}"))
     });
     let has_status = status_text.is_some() && inner.height >= 3;
-    let reserved_bottom = if has_status { 2u16 } else { 1u16 };
+    let reserved_bottom = u16::from(has_status) + u16::from(state.show_footer_hint);
     let viewport_h = inner.height.saturating_sub(reserved_bottom);
     let content_w = if inner.width > 12 {
         inner.width.saturating_sub(1)
@@ -292,8 +300,9 @@ pub fn render_html_preview_modal(
             .and_then(|idx| rendered.controls.get(idx))
             .map(|c| c.line);
 
-        let mut scroll_y = initial_scroll_y;
-        if ensure_focus_visible {
+        let jump = state.search.locate(&rendered.lines);
+        let mut scroll_y = jump.unwrap_or(initial_scroll_y);
+        if ensure_focus_visible && jump.is_none() {
             if let Some(fline) = focused_line {
                 let sy = usize::from(scroll_y);
                 if fline < sy {
@@ -311,7 +320,8 @@ pub fn render_html_preview_modal(
         let vis_bot = vis_top.saturating_add(vh);
         let slice_start = vis_top.min(total_lines);
         let slice_end = vis_bot.min(total_lines);
-        let visible_lines: Vec<Line<'static>> = rendered.lines[slice_start..slice_end].to_vec();
+        let mut visible_lines: Vec<Line<'static>> = rendered.lines[slice_start..slice_end].to_vec();
+        state.search.highlight(slice_start, &mut visible_lines);
         let visible_graphics: Vec<_> = if raw_mode || viewport_h == 0 {
             Vec::new()
         } else {
@@ -349,21 +359,29 @@ pub fn render_html_preview_modal(
 
     // Entries decoded for another width or protocol are unreachable until the terminal is resized
     // back; dropping them keeps a resize from accumulating one decoded copy per width.
-    state
-        .graphic_cache
-        .retain(|k, _| k.1 == content_w && k.2 == ctx.graphics_caps.protocol);
+    state.graphic_cache.retain(|k, _| {
+        k.1 == content_w
+            && k.2 == ctx.graphics_caps.protocol
+            && k.3 == ctx.graphics_caps.cell_px_exact
+    });
     let mut prev_cropped = std::mem::take(&mut state.cropped_payloads);
 
     for g in &visible_graphics {
         let g_start = g.line_start;
         let g_end = g.line_start.saturating_add(g.line_count);
-        let cache_k = (g.node_id.0, content_w, ctx.graphics_caps.protocol);
+        let cache_k = (
+            g.node_id.0,
+            content_w,
+            ctx.graphics_caps.protocol,
+            ctx.graphics_caps.cell_px_exact,
+        );
         let needs_decode = state.graphic_cache.get(&cache_k).is_none_or(|c| {
             c.cell_px != ctx.graphics_caps.cell_px
                 || c.bg_rgb != bg_rgb
                 || !Arc::ptr_eq(&c.source_bytes, &g.image_bytes)
         });
         if needs_decode {
+            state.graphic_cache.remove(&cache_k);
             let slot_rows = u16::try_from(g.line_count.max(1)).unwrap_or(u16::MAX);
             let fit = FitBox::fixed(content_w.max(1), slot_rows);
             if let Ok(rendered_img) =
@@ -424,13 +442,17 @@ pub fn render_html_preview_modal(
                 continue;
             }
             let pixel_key = format!(
-                "html:n{}:v{}:w{}:r{}x{}:{}:c{},{}",
+                "html:n{}:v{}:w{}:r{}x{}:{}:px{:?}:exact{}:bg{bg_rgb:?}:fg{:?}:accent{:?}:c{},{}",
                 g.node_id.0,
                 state.session.dom_version(),
                 content_w,
                 rendered_img.cols,
                 rendered_img.rows,
                 rendered_img.protocol.as_str(),
+                ctx.graphics_caps.cell_px,
+                ctx.graphics_caps.cell_px_exact,
+                html_theme.text,
+                html_theme.accent,
                 crop_y,
                 vis_rows
             );
@@ -532,6 +554,10 @@ pub fn render_html_preview_modal(
         .render(status_area, buf);
     }
 
+    if !state.show_footer_hint {
+        state.last_layout = layout;
+        return layout;
+    }
     let footer_area = Rect::new(
         inner.x,
         inner.y.saturating_add(inner.height.saturating_sub(1)),

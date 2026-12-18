@@ -9,9 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::pixel::rect_contains;
 
-pub use crate::image_preview_render::{
-    draw_image_preview_modal, render_image_preview_modal, ImageRenderContext,
-};
+pub use crate::image_preview_render::*;
 
 /// Minimum allowed zoom percentage (`25%`).
 pub const MIN_ZOOM_PCT: u16 = 25;

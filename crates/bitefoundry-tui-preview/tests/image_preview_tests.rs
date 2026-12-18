@@ -422,3 +422,57 @@ fn tall_png_renders_sixel_crop_keys_scrollbars_and_skip_masking() {
         }
     }
 }
+
+#[test]
+fn compact_header_preserves_controls_and_disables_protocol_hit() {
+    use bitefoundry_tui_preview::{render_image_preview_modal_with_options, ImageRenderOptions};
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = ImageRenderContext::new(&semantic, "image", None);
+    let mut state = ImagePreviewState::new("pic", 0, 2);
+    let area = Rect::new(0, 0, 140, 24);
+    let mut buf = Buffer::empty(area);
+    let mut opts = ImageRenderOptions {
+        show_close_hint: false,
+        ..Default::default()
+    };
+    let layout = render_image_preview_modal_with_options(
+        &mut buf,
+        area,
+        &mut state,
+        &ctx,
+        &mut vec![],
+        opts,
+    );
+    let text = buffer_text(&buf);
+    assert!(text.contains('✕') && !text.contains("Esc"));
+    assert_eq!(layout.close_button.width, 1);
+    for rect in [
+        layout.prev_button,
+        layout.next_button,
+        layout.zoom_in_button,
+        layout.zoom_out_button,
+        layout.fit_button,
+        layout.protocol_button,
+    ] {
+        assert!(rect.width > 0);
+    }
+    let button = layout.protocol_button;
+    opts.protocol_button_enabled = false;
+    let disabled = render_image_preview_modal_with_options(
+        &mut buf,
+        area,
+        &mut state,
+        &ctx,
+        &mut vec![],
+        opts,
+    );
+    assert_eq!(disabled.protocol_button, Rect::default());
+    assert_ne!(
+        state.handle_mouse_click(button.x, button.y, &disabled),
+        ImagePreviewOutcome::ProtocolChanged
+    );
+    assert_eq!(
+        state.handle_mouse_click(layout.close_button.x, layout.close_button.y, &disabled),
+        ImagePreviewOutcome::Close
+    );
+}

@@ -454,22 +454,19 @@ impl CanvasSurface {
         {
             return;
         }
-        let mut sweep = end_angle - start_angle;
-        if counterclockwise {
-            if sweep <= -TAU {
-                sweep = -TAU;
+        let tau = f64::from(TAU);
+        let direction = if counterclockwise { -1.0 } else { 1.0 };
+        let delta = direction * (f64::from(end_angle) - f64::from(start_angle));
+        let sweep = (direction
+            * if delta >= tau {
+                tau
             } else {
-                while sweep >= 0.0 {
-                    sweep -= TAU;
-                }
-            }
-        } else if sweep >= TAU {
-            sweep = TAU;
-        } else {
-            while sweep <= 0.0 {
-                sweep += TAU;
-            }
+                delta.rem_euclid(tau)
+            }) as f32;
+        if sweep == 0.0 {
+            return;
         }
+        let start_angle = f64::from(start_angle).rem_euclid(std::f64::consts::TAU) as f32;
 
         let steps = ((sweep.abs() / (PI / 24.0)).ceil() as usize).clamp(8, 128);
         let cos_r = rotation.cos();
@@ -875,6 +872,23 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_full_and_extreme_sweeps() {
+        for (start, end, ccw) in [
+            (0., TAU, false),
+            (0., -TAU, true),
+            (1e30, -1e30, true),
+            (-f32::MAX, f32::MAX, false),
+        ] {
+            let mut s = CanvasSurface::new(32, 32);
+            s.arc(16., 16., 10., start, start, ccw);
+            assert!(!s.has_subpath);
+            s.arc(16., 16., 10., start, end, ccw);
+            assert!(s.has_subpath);
+            s.ellipse(16., 16., 10., 8., 0., end, start, ccw);
+        }
+    }
+
     use super::*;
 
     #[test]

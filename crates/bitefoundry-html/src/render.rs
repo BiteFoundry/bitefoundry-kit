@@ -177,45 +177,39 @@ pub fn render_dom(
     editing_input: Option<DomNodeId>,
     show_link_urls: bool,
 ) -> RenderedHtml {
-    #[cfg(feature = "graphics")]
-    {
-        render_dom_with_graphics(
-            doc,
-            width,
-            theme,
-            focused_control,
-            editing_input,
-            show_link_urls,
-            None,
-            None,
-            0,
-        )
-    }
-    #[cfg(not(feature = "graphics"))]
-    {
-        render_dom_internal(
-            doc,
-            width,
-            theme,
-            focused_control,
-            editing_input,
-            show_link_urls,
-        )
-    }
+    render_dom_internal(
+        doc,
+        width,
+        theme,
+        focused_control,
+        editing_input,
+        show_link_urls,
+        &mut Vec::new(),
+        #[cfg(feature = "graphics")]
+        None,
+        #[cfg(feature = "graphics")]
+        None,
+        #[cfg(feature = "graphics")]
+        0,
+    )
 }
 
-#[cfg(feature = "graphics")]
+pub(crate) type ControlHit = (usize, std::ops::Range<u16>, usize);
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_dom_with_graphics(
+pub(crate) fn render_dom_internal(
     doc: &DomDocument,
     width: u16,
     theme: &HtmlTheme,
     focused_control: Option<usize>,
     editing_input: Option<DomNodeId>,
     show_link_urls: bool,
-    canvases: Option<&HashMap<DomNodeId, CanvasSurface>>,
-    graphic_cache: Option<&mut HashMap<(u64, DomNodeId), RasterizedImage>>,
-    dom_version: u64,
+    hits: &mut Vec<ControlHit>,
+    #[cfg(feature = "graphics")] canvases: Option<&HashMap<DomNodeId, CanvasSurface>>,
+    #[cfg(feature = "graphics")] graphic_cache: Option<
+        &mut HashMap<(u64, DomNodeId), RasterizedImage>,
+    >,
+    #[cfg(feature = "graphics")] dom_version: u64,
 ) -> RenderedHtml {
     let max_width = width.max(12) as usize;
     let mut ctx = RenderCtx {
@@ -232,50 +226,13 @@ pub(crate) fn render_dom_with_graphics(
         cur_col: 0,
         prefix_stack: Vec::new(),
         prefix_emitted: false,
+        hits,
+        #[cfg(feature = "graphics")]
         canvases,
+        #[cfg(feature = "graphics")]
         graphic_cache,
+        #[cfg(feature = "graphics")]
         dom_version,
-    };
-
-    ctx.emit_external_scripts_banner();
-    let base_style = Style::default().fg(theme.text);
-    ctx.render_children(doc.root(), base_style);
-    ctx.flush_line(false);
-    ctx.trim_trailing_empty_lines();
-
-    RenderedHtml {
-        title: doc.title(),
-        lines: ctx.lines,
-        controls: ctx.controls,
-        graphics: ctx.graphics,
-        external_scripts: doc.external_scripts().to_vec(),
-    }
-}
-
-#[cfg(not(feature = "graphics"))]
-fn render_dom_internal(
-    doc: &DomDocument,
-    width: u16,
-    theme: &HtmlTheme,
-    focused_control: Option<usize>,
-    editing_input: Option<DomNodeId>,
-    show_link_urls: bool,
-) -> RenderedHtml {
-    let max_width = width.max(12) as usize;
-    let mut ctx = RenderCtx {
-        doc,
-        width: max_width,
-        theme,
-        focused_control,
-        editing_input,
-        show_link_urls,
-        lines: Vec::new(),
-        controls: Vec::new(),
-        graphics: Vec::new(),
-        cur_spans: Vec::new(),
-        cur_col: 0,
-        prefix_stack: Vec::new(),
-        prefix_emitted: false,
     };
 
     ctx.emit_external_scripts_banner();
@@ -357,6 +314,7 @@ pub fn render_raw_html(raw: &str, width: u16, theme: &HtmlTheme) -> Vec<Line<'st
 }
 
 struct RenderCtx<'a> {
+    hits: &'a mut Vec<ControlHit>,
     doc: &'a DomDocument,
     width: usize,
     theme: &'a HtmlTheme,
@@ -626,6 +584,13 @@ impl<'a> RenderCtx<'a> {
         let col_start = pfx_w.min(first_line_w) as u16;
         let col_end = first_line_w as u16;
 
+        for (offset, line) in wrapped.iter().enumerate().skip(1) {
+            self.hits.push((
+                first_line_idx + offset,
+                col_start..line.width().min(self.width) as u16,
+                idx,
+            ));
+        }
         let mut iter_lines = wrapped.into_iter().peekable();
         while let Some(line) = iter_lines.next() {
             if iter_lines.peek().is_some() {
@@ -720,6 +685,13 @@ impl<'a> RenderCtx<'a> {
             return;
         }
 
+        let separator = self.doc.display_break(id);
+        let separate = |ctx: &mut Self| match separator {
+            Some('\n') => ctx.ensure_block_break(false),
+            Some(' ') => ctx.push_inline_text(" ", inherited_style),
+            _ => {}
+        };
+        separate(self);
         let mut style = inherited_style;
         if let Some(color_str) = self.doc.effective_color(id) {
             if let Some(c) = parse_css_color(&color_str) {
@@ -1023,6 +995,7 @@ impl<'a> RenderCtx<'a> {
                 self.render_children(id, style);
             }
         }
+        separate(self);
     }
 
     fn render_svg_element(&mut self, id: DomNodeId, el: &ElementData) {
@@ -1039,7 +1012,7 @@ impl<'a> RenderCtx<'a> {
             let rasterized = if let Some(hit) = cached {
                 Ok(hit)
             } else {
-                let svg_markup = self.doc.serialize_outer_html(id);
+                let svg_markup = self.doc.themed_svg(id, self.theme);
                 let max_px_w = ((self.width as u32) * 12).clamp(256, 1600);
                 let res = rasterize_svg_to_png(svg_markup.as_bytes(), max_px_w, 1200, None);
                 if let (Ok(ref img), Some(cache)) = (&res, self.graphic_cache.as_deref_mut()) {
@@ -1203,9 +1176,9 @@ impl<'a> RenderCtx<'a> {
         let _ = (id, src);
 
         let txt = if alt_str.is_empty() {
-            "[🖼 image]".to_string()
+            "[img: image]".to_string()
         } else {
-            format!("[🖼 {alt_str}]")
+            format!("[img: {alt_str}]")
         };
         self.push_inline_text(&txt, Style::default().fg(self.theme.muted));
     }
@@ -1271,6 +1244,10 @@ impl<'a> RenderCtx<'a> {
         let col_start = pfx_w.min(self.width) as u16;
         let col_end = (pfx_w + box_inner_w + 4).min(self.width) as u16;
 
+        for offset in 1..wrapped.len() {
+            self.hits
+                .push((first_line_idx + offset, col_start..col_end, idx));
+        }
         for line in wrapped {
             let mut row_spans = pfx.clone();
             let content_text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
