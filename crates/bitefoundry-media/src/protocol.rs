@@ -200,6 +200,17 @@ impl TerminalImageProtocol {
         !matches!(self, Self::Halfblock)
     }
 
+    /// Cycles in caller order, starting at the first allowed entry if absent.
+    pub fn next_within(self, allowed: &[Self]) -> Self {
+        allowed
+            .iter()
+            .skip_while(|&&p| p != self)
+            .nth(1)
+            .or(allowed.first())
+            .copied()
+            .unwrap_or(self)
+    }
+
     pub fn next_manual(self) -> Self {
         match self {
             Self::Kitty => Self::ITerm2,
@@ -370,6 +381,31 @@ pub struct CanvasBandGeom {
     pub rows: u16,
     pub px_w: u32,
     pub cell_h: u16,
+}
+
+impl TerminalGraphicsCaps {
+    /// Sixel pixels have no terminal-side scaling. Budget for 8x16 cells until measured.
+    pub fn sixel_cell_px(self) -> (u16, u16) {
+        if self.cell_px_exact {
+            self.cell_px
+        } else {
+            (self.cell_px.0.min(8), self.cell_px.1.min(16))
+        }
+    }
+
+    /// Canvas with complete six-pixel bands ending exactly at a cell boundary.
+    pub fn sixel_canvas(self, area: Rect) -> CanvasBandGeom {
+        let (w, cell_h) = self.sixel_cell_px();
+        let band = crate::sixel_band_rows(cell_h);
+        CanvasBandGeom {
+            origin_col: area.x,
+            origin_row: area.y,
+            cols: area.width,
+            rows: area.height / band * band,
+            px_w: u32::from(area.width) * u32::from(w),
+            cell_h,
+        }
+    }
 }
 
 impl CanvasBandGeom {
@@ -588,4 +624,37 @@ pub fn compute_rounded_cell_px(win_w: u32, win_h: u32, cols: u16, rows: u16) -> 
 /// Alias for [`compute_rounded_cell_px`].
 pub fn cell_px_from_window_px(win_w: u32, win_h: u32, cols: u16, rows: u16) -> Option<(u16, u16)> {
     compute_rounded_cell_px(win_w, win_h, cols, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn allowed_protocols_only() {
+        use TerminalImageProtocol::*;
+        let allowed = [Halfblock, Sixel];
+        assert_eq!(Kitty.next_within(&allowed), Halfblock);
+        assert_eq!(Halfblock.next_within(&allowed), Sixel);
+        assert_eq!(Sixel.next_within(&allowed), Halfblock);
+        assert_eq!(Kitty.next_within(&[Sixel]), Sixel);
+        assert_eq!(Kitty.next_within(&[]), Kitty);
+    }
+    #[test]
+    fn canvas_fits_unmeasured_cells() {
+        for cell_px_exact in [true, false] {
+            let caps = TerminalGraphicsCaps {
+                protocol: TerminalImageProtocol::Sixel,
+                cell_px: (10, 20),
+                cell_px_exact,
+            };
+            let g = caps.sixel_canvas(Rect::new(1, 1, 80, 13));
+            assert_eq!(g.rows, 12);
+            assert_eq!(g.cell_h * g.rows % 6, 0);
+            if !cell_px_exact {
+                for (w, h) in [(8, 16), (9, 18)] {
+                    assert!(g.px_w <= 80 * w && g.cell_h * g.rows <= 13 * h);
+                }
+            }
+        }
+    }
 }

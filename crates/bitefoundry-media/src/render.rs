@@ -443,6 +443,10 @@ pub fn decode_and_render_for_protocol(
     caps: TerminalGraphicsCaps,
 ) -> Result<RenderedTerminalImage> {
     reject_html_bytes(bytes)?;
+    let mut caps = caps;
+    if caps.protocol == TerminalImageProtocol::Sixel {
+        caps.cell_px = caps.sixel_cell_px();
+    }
     if caps.protocol == TerminalImageProtocol::Halfblock {
         return decode_and_render_halfblocks_with_cell_px(bytes, fit, bg_rgb, caps.cell_px);
     }
@@ -684,33 +688,7 @@ pub fn render_ansi_stdout_with_caps(
             };
             Ok(encode_iterm2_stdout_payload(raw_bytes, cols))
         }
-        TerminalImageProtocol::Kitty => {
-            let svg_rasterized = if looks_like_svg_bytes(bytes) {
-                Some(rasterize_svg_png(bytes, fit, caps.cell_px)?)
-            } else {
-                None
-            };
-            let decode_bytes = svg_rasterized.as_deref().unwrap_or(bytes);
-            let guessed = image::guess_format(decode_bytes).ok();
-            let dyn_img =
-                image::load_from_memory(decode_bytes).context("Failed to decode image")?;
-            let (width_px, height_px) = (dyn_img.width(), dyn_img.height());
-            if width_px == 0 || height_px == 0 {
-                bail!("Image dimensions are 0x0");
-            }
-            let png_owned;
-            let png_bytes: &[u8] = if matches!(guessed, Some(ImageFormat::Png))
-                && width_px <= MAX_RENDER_PX_W
-                && height_px <= MAX_RENDER_PX_H
-            {
-                decode_bytes
-            } else {
-                let bounded = fit_within_max_bounds(&dyn_img, MAX_RENDER_PX_W, MAX_RENDER_PX_H);
-                png_owned = encode_png(&bounded)?;
-                &png_owned
-            };
-            Ok(encode_kitty_stdout_payload(png_bytes))
-        }
+        TerminalImageProtocol::Kitty => kitty_stdout(bytes, fit, caps.cell_px, None, None),
         TerminalImageProtocol::Sixel => {
             let rendered = decode_and_render_for_protocol(bytes, fit, (0, 0, 0), caps)?;
             let mut out = rendered
@@ -742,4 +720,61 @@ fn format_label_for(fmt: Option<ImageFormat>) -> String {
         Some(other) => format!("{other:?}").to_ascii_uppercase(),
         None => "IMAGE".to_string(),
     }
+}
+
+/// Renders a Kitty PNG at its native size or scaled proportionally to explicit cell bounds.
+pub fn render_kitty_png_fitted(
+    bytes: &[u8],
+    width_cols: Option<u16>,
+    height_rows: Option<u16>,
+    cell_px: (u16, u16),
+) -> Result<String> {
+    reject_html_bytes(bytes)?;
+    kitty_stdout(
+        bytes,
+        FitBox::fixed(width_cols.unwrap_or(80), height_rows.unwrap_or(24)),
+        cell_px,
+        width_cols,
+        height_rows,
+    )
+}
+
+fn kitty_stdout(
+    bytes: &[u8],
+    fit: FitBox,
+    cell_px: (u16, u16),
+    width: Option<u16>,
+    height: Option<u16>,
+) -> Result<String> {
+    use crate::KittyFitAxis::*;
+    let svg_rasterized = if looks_like_svg_bytes(bytes) {
+        Some(rasterize_svg_png(bytes, fit, cell_px)?)
+    } else {
+        None
+    };
+    let decode_bytes = svg_rasterized.as_deref().unwrap_or(bytes);
+    let guessed = image::guess_format(decode_bytes).ok();
+    let dyn_img = image::load_from_memory(decode_bytes).context("Failed to decode image")?;
+    let (width_px, height_px) = (dyn_img.width(), dyn_img.height());
+    if width_px == 0 || height_px == 0 {
+        bail!("Image dimensions are 0x0");
+    }
+    let png_owned;
+    let png_bytes: &[u8] = if matches!(guessed, Some(ImageFormat::Png))
+        && width_px <= MAX_RENDER_PX_W
+        && height_px <= MAX_RENDER_PX_H
+    {
+        decode_bytes
+    } else {
+        let bounded = fit_within_max_bounds(&dyn_img, MAX_RENDER_PX_W, MAX_RENDER_PX_H);
+        png_owned = encode_png(&bounded)?;
+        &png_owned
+    };
+    let axis = match (width, height) {
+        (Some(w), Some(h)) => Some(choose_kitty_fit_axis(width_px, height_px, w, h, cell_px)),
+        (Some(w), None) => Some(Cols(w)),
+        (None, Some(h)) => Some(Rows(h)),
+        _ => None,
+    };
+    Ok(encode_kitty_stdout_payload(png_bytes, axis))
 }

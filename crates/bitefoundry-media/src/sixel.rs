@@ -225,9 +225,26 @@ pub fn emit_sixel_strip_with_scratch<W: io::Write>(
         "{strip:?} does not lie inside {geom:?}"
     );
     let start = usize::from(strip.row0) * row_bytes;
-    // `px_h <= rows * cell_h`, so the encoded span ends inside the strip's rows.
-    let encoded_end = start + (strip.px_h as usize) * (row_bytes / usize::from(geom.cell_h));
-    quantize_canvas_strip(&cur_rgba[start..encoded_end], scratch);
+    let end = start + usize::from(strip.rows) * row_bytes;
+    let pixels = &cur_rgba[start..end];
+    // Fit the full tail of an unaligned canvas into its last complete bands.
+    let fitted;
+    let pixels = if strip.px_h < strip_px_h {
+        let stride = row_bytes / usize::from(geom.cell_h);
+        fitted = (0..strip.px_h)
+            .flat_map(|y| {
+                let src =
+                    u64::from(y) * u64::from(strip_px_h - 1) / u64::from((strip.px_h - 1).max(1));
+                let at = src as usize * stride;
+                &pixels[at..at + stride]
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        &fitted
+    } else {
+        pixels
+    };
+    quantize_canvas_strip(pixels, scratch);
     let written = if tmux_passthrough || std::env::var_os("TMUX").is_some_and(|v| !v.is_empty()) {
         emit_tmux_sixel(out, geom, strip, tmux_passthrough, scratch)?
     } else {
@@ -241,7 +258,6 @@ pub fn emit_sixel_strip_with_scratch<W: io::Write>(
     };
     // A `prev_rgba` of another size only happens with a strip that spans the whole canvas.
     prev_rgba.resize(cur_rgba.len(), 0);
-    let end = start + usize::from(strip.rows) * row_bytes;
     prev_rgba[start..end].copy_from_slice(&cur_rgba[start..end]);
     Ok(written)
 }
@@ -733,7 +749,9 @@ fn median_cut(
         let total_pop: u64 = slice.iter().map(|b| b.count as u64).sum();
         let half_pop = total_pop / 2;
         let mut accum = 0u64;
-        let mut split_rel = 1usize;
+        // If the last bucket holds the median, isolate it instead of peeling
+        // off one low-frequency color per split.
+        let mut split_rel = slice.len() - 1;
         for (idx, b) in slice.iter().enumerate() {
             accum += b.count as u64;
             if accum >= half_pop && idx + 1 < slice.len() {
@@ -1291,6 +1309,16 @@ mod tests {
     }
 
     #[test]
+    fn dominant_white_is_not_merged_into_lavender() {
+        let mut rgba = vec![255; 4096 * 4];
+        for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().take(512).enumerate() {
+            pixel.copy_from_slice(&[i as u8, (i / 2) as u8, 190, 255]);
+        }
+        let (palette, indices) = quantize_rgba_to_256(&rgba, 64, 64);
+        assert_eq!(palette[indices[4095] as usize], (255, 255, 255));
+    }
+
+    #[test]
     fn strip_tail_and_idle() {
         let mut seen = [false; 6];
         for cell_h in 16..=20 {
@@ -1308,14 +1336,11 @@ mod tests {
                 for row in [7, rows - 1] {
                     let tail = row == rows - 1;
                     let y = if tail {
-                        safe - 1
+                        h - 1
                     } else {
                         usize::from(row * cell_h)
                     };
                     cur[y * 16 * 4] = 0;
-                    if tail {
-                        cur[safe * 16 * 4..].fill(0);
-                    }
                     let strip = compute_dirty_sixel_strip(&cur, &prev, geom)
                         .unwrap()
                         .unwrap();
@@ -1333,7 +1358,7 @@ mod tests {
                         .strip_prefix(&format!("\x1b[{};4H", strip.row0 + 3))
                         .unwrap();
                     let pixels = decode_strip(dcs, 16, end - top);
-                    assert_eq!(pixels[(y - top) * 16], (0, 100, 100));
+                    assert_eq!(pixels[(y.min(end - 1) - top) * 16], (0, 100, 100));
                     assert_eq!(prev, cur);
                     let mut idle = Vec::new();
                     if let Some(next) = compute_dirty_sixel_strip(&cur, &prev, geom).unwrap() {
@@ -1831,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_last_strip_keeps_its_unencoded_tail_dirty() {
+    fn a_failed_last_strip_keeps_its_tail_dirty() {
         // 20 px cells over 13 rows: the last row encodes 18 of its 20 pixel rows.
         let geom = CanvasBandGeom {
             rows: 13,
@@ -1866,7 +1891,7 @@ mod tests {
             compute_dirty_sixel_strips(&cur, &prev, geom).unwrap(),
             [last]
         );
-        // The retry records the unencoded tail too, so the next frame is clean.
+        // The retry fits the tail into the last band, so the next frame is clean.
         emit_all(&mut Vec::new(), &cur, &mut prev, geom, &[last]).unwrap();
         assert_eq!(prev, cur);
         assert_eq!(compute_dirty_sixel_strips(&cur, &prev, geom).unwrap(), []);

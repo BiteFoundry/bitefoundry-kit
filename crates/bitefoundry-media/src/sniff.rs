@@ -224,7 +224,7 @@ pub fn is_image_attachment(mime_type: &str, filename: &str) -> bool {
 /// verifying magic bytes so spoofed HTML/script payloads are rejected.
 pub fn decode_data_image_uri(uri: &str) -> Result<(Vec<u8>, String)> {
     let trimmed = uri.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed.len() < 5 || !trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"data:") {
         bail!("malformed data: URI");
     }
     if trimmed.len() > MAX_DATA_URI_BYTES * 2 {
@@ -590,6 +590,11 @@ pub(crate) fn rasterize_svg_png(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn non_ascii_prefix_is_not_a_data_uri() {
+        assert!(super::decode_data_image_uri("한글").is_err());
+    }
+
     #[test]
     fn warm_fonts_blocking_loads_fonts_only_with_svg_graphics() {
         let warmed = super::warm_fonts_blocking();

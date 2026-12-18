@@ -37,16 +37,17 @@ pub use halfblock::{
     render_halfblocks_rgba,
 };
 pub use kitty::{
-    choose_kitty_fit_axis, emit_kitty_dirty_bands, encode_iterm2_rgba, encode_kitty_band_rgba,
-    encode_png_rgba_fast, kitty_delete_all_sequence, kitty_delete_preview_sequence,
-    KITTY_BAND_ID_BASE, KITTY_BAND_ROWS,
+    choose_kitty_fit_axis, emit_kitty_dirty_bands, emit_kitty_dirty_bands_with_options,
+    encode_iterm2_rgba, encode_kitty_band_rgba, encode_png_rgba_fast, kitty_delete_all_sequence,
+    kitty_delete_preview_sequence, KittyImageIds, KITTY_BAND_ID_BASE, KITTY_BAND_ROWS,
 };
 pub use pixel_layer::{
     cached_pixel_payload_len, clamp_pixel_rect, clamp_pixel_rect_above_status,
     cleanup_kitty_graphics_with_passthrough, delete_kitty_image_with_passthrough,
-    emit_pixel_payloads, erase_pixel_plan, flush_kitty_cleanup_if_used, format_pixel_crop_key,
-    kitty_cleanup_sequence, mark_always_update_rects, mark_global_kitty_used, parse_pixel_key,
-    reconcile_and_emit_pixels, reset_global_kitty_used, resolve_cached_pixel_payload,
+    emit_pixel_payloads, erase_pixel_plan, flush_and_reset_always_update,
+    flush_kitty_cleanup_if_used, format_pixel_crop_key, kitty_cleanup_sequence,
+    mark_always_update_rects, mark_global_kitty_used, parse_pixel_key, reconcile_and_emit_pixels,
+    reconcile_and_emit_pixels_with_options, reset_global_kitty_used, resolve_cached_pixel_payload,
     rewrite_kitty_image_id, was_global_kitty_used, ParsedPixelKey, PixelLayerTracker,
     PixelPlacement, PixelReconcileOutcome, PixelReconcilePlan, KITTY_CLEANUP_SEQUENCE,
 };
@@ -72,7 +73,7 @@ pub use render::{
     decode_and_render_for_protocol, decode_and_render_halfblocks,
     decode_and_render_halfblocks_with_cell_px, render_ansi_stdout, render_ansi_stdout_with_caps,
     render_ansi_stdout_with_pref, render_for_stdout, render_for_stdout_with_protocol,
-    render_halfblocks, render_halfblocks_with_bg, RenderedTerminalImage,
+    render_halfblocks, render_halfblocks_with_bg, render_kitty_png_fitted, RenderedTerminalImage,
 };
 pub use sixel::{
     compute_dirty_sixel_strip, compute_dirty_sixel_strips, emit_sixel_strip,
@@ -90,6 +91,6 @@ pub use typography::{
     MAX_TYPO_INPUT_CHARS, MIN_TYPO_SLOT_PX_H, MIN_TYPO_SLOT_ROWS,
 };
 pub use win_console::{
-    restore_windows_console_mode_flags, WIN_ENABLE_EXTENDED_FLAGS, WIN_ENABLE_QUICK_EDIT_MODE,
-    WIN_ENABLE_VIRTUAL_TERMINAL_INPUT,
+    register_event_consumer, restore_windows_console_mode_flags, take_buffered_events,
+    WIN_ENABLE_EXTENDED_FLAGS, WIN_ENABLE_QUICK_EDIT_MODE, WIN_ENABLE_VIRTUAL_TERMINAL_INPUT,
 };

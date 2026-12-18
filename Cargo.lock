@@ -519,6 +519,7 @@ dependencies = [
 name = "bitefoundry-tui-chrome"
 version = "0.15.4"
 dependencies = [
+ "bitefoundry-media",
  "bitefoundry-theme",
  "bitefoundry-tui-mouse",
  "crossterm",
