@@ -60,8 +60,9 @@ pub use osc11::{
     TerminalBrightness, DEFAULT_OSC11_TIMEOUT,
 };
 pub use picker::{
-    clear_cjk_safe_area, draw_theme_picker, draw_theme_picker_layout, ThemePickerLayout,
-    ThemePickerOutcome, ThemePickerState,
+    clear_cjk_safe_area, draw_theme_picker, draw_theme_picker_layout,
+    draw_theme_picker_layout_with_confirm_label, ThemePickerLayout, ThemePickerOutcome,
+    ThemePickerState,
 };
 pub use styles::{SemanticStyles, StatusTone};
 pub use tokens::{BrandAccent, ThemeTokens};

@@ -5,8 +5,9 @@ use bitefoundry_mcp::{
     dispatch_request, dispatch_request_with_read_only_message, handle_json_line, run_io,
     tool_catalog, truncate_output_chars, validate_schema_additional_properties, Args, BoxFuture,
     LazyMcpHandler, McpError, McpHandler, McpServerConfig, McpToolDef, ReadOnlyPolicy,
-    ToolAnnotations, ToolCallOutput, INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION,
-    MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR, STREAMABLE_HTTP_PROTOCOL_VERSIONS,
+    ToolAnnotations, ToolCallOutput, ToolCallResponse, ToolImage, INVALID_PARAMS, INVALID_REQUEST,
+    LATEST_PROTOCOL_VERSION, MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, PARSE_ERROR,
+    STREAMABLE_HTTP_PROTOCOL_VERSIONS,
 };
 use serde_json::{json, Value};
 use tokio::io::BufReader;
@@ -893,4 +894,59 @@ async fn read_only_message_overrides_only_the_blocked_write_reason() {
         McpError::read_only_blocked("create_item").to_string()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn lazy_image_response_retains_blocks_across_warnings_and_truncation() {
+    struct Images(Vec<McpToolDef>);
+    impl McpHandler for Images {
+        fn tools(&self) -> &[McpToolDef] {
+            &self.0
+        }
+        fn call_tool<'a>(
+            &'a self,
+            _: &'a str,
+            _: Value,
+        ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>> {
+            panic!("lazy dispatch must use the response override")
+        }
+        fn call_tool_response<'a>(
+            &'a self,
+            _: &'a str,
+            _: Value,
+        ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
+            Box::pin(async {
+                let out = ToolCallOutput::json_structured(&json!({"text":"한글".repeat(900)}))?;
+                let mut response = ToolCallResponse::from(out)
+                    .with_image("image/png", "YWJj")
+                    .with_warning("one")
+                    .with_warnings(["two"]);
+                response.output_mut().is_error = false;
+                assert_eq!(
+                    response.images(),
+                    &[ToolImage {
+                        mime_type: "image/png".into(),
+                        data: "YWJj".into()
+                    }]
+                );
+                assert_eq!(response.output(), &response.clone().into_output());
+                Ok(response)
+            })
+        }
+    }
+    let handler = LazyMcpHandler::new(sample_tools(), || Ok(Images(sample_tools())));
+    for budget in [3000, 300] {
+        let cfg = McpServerConfig::new("images", "1").with_max_output_chars(budget);
+        let wire=handle_json_line(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_cjk","arguments":{}}}"#,&cfg,&handler).await.unwrap();
+        let msg: Value = serde_json::from_str(&wire).unwrap();
+        let meta = &msg["result"]["structuredContent"];
+        let text = msg["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), *meta);
+        assert!(text.chars().count() <= budget);
+        assert_eq!(meta["warnings"], json!(["one", "two"]));
+        assert_eq!(
+            msg,
+            json!({"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":text},{"type":"image","mimeType":"image/png","data":"YWJj"}],"structuredContent":meta,"isError":false}})
+        );
+    }
 }

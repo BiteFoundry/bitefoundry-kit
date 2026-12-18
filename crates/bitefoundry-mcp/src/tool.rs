@@ -195,6 +195,61 @@ pub struct ToolCallOutput {
     pub is_error: bool,
 }
 
+/// Base64 image data for one MCP image content block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub mime_type: String,
+    pub data: String,
+}
+
+/// Text and structured metadata, optionally accompanied by image blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallResponse {
+    output: ToolCallOutput,
+    images: Vec<ToolImage>,
+}
+
+impl From<ToolCallOutput> for ToolCallResponse {
+    fn from(output: ToolCallOutput) -> Self {
+        Self {
+            output,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl ToolCallResponse {
+    pub fn with_image(mut self, mime_type: impl Into<String>, data: impl Into<String>) -> Self {
+        self.images.push(ToolImage {
+            mime_type: mime_type.into(),
+            data: data.into(),
+        });
+        self
+    }
+    pub fn with_warning(self, warning: impl Into<String>) -> Self {
+        self.with_warnings([warning])
+    }
+    pub fn with_warnings(mut self, warnings: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.output = self.output.with_warnings(warnings);
+        self
+    }
+    pub fn output(&self) -> &ToolCallOutput {
+        &self.output
+    }
+    pub fn output_mut(&mut self) -> &mut ToolCallOutput {
+        &mut self.output
+    }
+    pub fn images(&self) -> &[ToolImage] {
+        &self.images
+    }
+    pub fn into_output(self) -> ToolCallOutput {
+        self.output
+    }
+    pub(crate) fn into_parts(self) -> (ToolCallOutput, Vec<ToolImage>) {
+        (self.output, self.images)
+    }
+}
+
 impl ToolCallOutput {
     /// Constructs a successful plain-text output.
     pub fn text(text: impl Into<String>) -> Self {

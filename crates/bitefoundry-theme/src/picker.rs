@@ -589,8 +589,27 @@ pub fn draw_theme_picker_layout(
     tokens: &ThemeTokens,
     hovered_filtered: Option<usize>,
 ) -> ThemePickerLayout {
+    draw_theme_picker_layout_with_confirm_label(
+        frame,
+        area,
+        state,
+        tokens,
+        hovered_filtered,
+        "Save",
+    )
+}
+
+/// Renders the picker with the caller's confirmation action in the footer.
+pub fn draw_theme_picker_layout_with_confirm_label(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut ThemePickerState,
+    tokens: &ThemeTokens,
+    hovered_filtered: Option<usize>,
+    confirm_label: &str,
+) -> ThemePickerLayout {
     let (layout, effective_scroll) =
-        draw_theme_picker_inner(frame, area, state, tokens, hovered_filtered);
+        draw_theme_picker_inner(frame, area, state, tokens, hovered_filtered, confirm_label);
     state.scroll = effective_scroll;
     layout
 }
@@ -605,7 +624,7 @@ pub fn draw_theme_picker(
     state: &ThemePickerState,
     tokens: &ThemeTokens,
 ) {
-    let _ = draw_theme_picker_inner(frame, area, state, tokens, None);
+    let _ = draw_theme_picker_inner(frame, area, state, tokens, None, "Save");
 }
 
 fn draw_theme_picker_inner(
@@ -614,6 +633,7 @@ fn draw_theme_picker_inner(
     state: &ThemePickerState,
     tokens: &ThemeTokens,
     hovered_filtered: Option<usize>,
+    confirm_label: &str,
 ) -> (ThemePickerLayout, usize) {
     if area.width < 12 || area.height < 6 {
         return (ThemePickerLayout::default(), state.scroll);
@@ -733,7 +753,7 @@ fn draw_theme_picker_inner(
         modal_style,
         hovered_filtered,
     );
-    render_footer(frame, chunks[2], tokens, modal_style);
+    render_footer(frame, chunks[2], tokens, modal_style, confirm_label);
 
     (
         ThemePickerLayout {
@@ -936,11 +956,22 @@ fn render_theme_list(
     (row_rects, scroll)
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, tokens: &ThemeTokens, base_style: Style) {
+fn render_footer(
+    frame: &mut Frame,
+    area: Rect,
+    tokens: &ThemeTokens,
+    base_style: Style,
+    confirm_label: &str,
+) {
     let hint = if area.width >= 54 {
-        " ↑/↓ Live Preview · Enter Save · / Filter · Esc Revert"
+        format!(" ↑/↓ Live Preview · Enter {confirm_label} · / Filter · Esc Revert")
     } else {
-        " ↑/↓ Preview · Enter Save · / Filter · Esc"
+        format!(" ↑/↓ Preview · Enter {confirm_label} · / Filter · Esc")
+    };
+    let hint = if hint.chars().count() > usize::from(area.width) {
+        hint.trim_start()
+    } else {
+        &hint
     };
     let line = Line::from(Span::styled(hint, tokens.muted_style()));
     frame.render_widget(Paragraph::new(line).style(base_style), area);
@@ -1137,6 +1168,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn apply_label_in_compact_and_wide_picker() {
+        for width in [50, 60, 100] {
+            let mut state = ThemePickerState::new(builtin_catalog(), "midnight-dark");
+            let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            term.draw(|frame| {
+                draw_theme_picker_layout_with_confirm_label(
+                    frame,
+                    frame.area(),
+                    &mut state,
+                    &builtin::midnight_dark(),
+                    None,
+                    "Apply",
+                );
+            })
+            .unwrap();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Enter Apply"));
+            assert!(!text.contains("Save"));
+            if width >= 60 {
+                assert!(text.contains("Esc Revert"));
+            }
+        }
+    }
     #[test]
     fn draw_theme_picker_layout_records_exact_hit_rects_and_scrolled_indices() {
         let catalog = builtin_catalog();

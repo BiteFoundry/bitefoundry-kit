@@ -15,7 +15,7 @@ use crate::protocol::{
     success_response, BoundedLine, JsonRpcResponse, INVALID_PARAMS, INVALID_REQUEST,
     MAX_RPC_LINE_BYTES, METHOD_NOT_FOUND, SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::tool::{tool_catalog, McpToolDef, ToolCallOutput};
+use crate::tool::{tool_catalog, McpToolDef, ToolCallOutput, ToolCallResponse};
 
 /// Boxed `Send` future returned by [`McpHandler::call_tool`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -112,6 +112,15 @@ pub trait McpHandler: Send + Sync {
         name: &'a str,
         args: Value,
     ) -> BoxFuture<'a, Result<ToolCallOutput, McpError>>;
+
+    /// Override to return image content alongside the usual tool output.
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
+        Box::pin(async move { self.call_tool(name, args).await.map(Into::into) })
+    }
 }
 
 type LazyInitFn<H> = Box<dyn Fn() -> BoxFuture<'static, Result<H, McpError>> + Send + Sync>;
@@ -185,6 +194,19 @@ impl<H: McpHandler + 'static> McpHandler for LazyMcpHandler<H> {
         Box::pin(async move {
             let handler = self.get_or_init().await?;
             handler.call_tool(name, args).await
+        })
+    }
+
+    fn call_tool_response<'a>(
+        &'a self,
+        name: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<ToolCallResponse, McpError>> {
+        Box::pin(async move {
+            self.get_or_init()
+                .await?
+                .call_tool_response(name, args)
+                .await
         })
     }
 }
@@ -366,7 +388,7 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
         };
         return format_tool_output(
             id,
-            ToolCallOutput::error(message),
+            ToolCallOutput::error(message).into(),
             config.max_output_chars,
             tool_def.is_read_only(),
         );
@@ -380,27 +402,31 @@ async fn handle_tool_call<H: McpHandler + ?Sized>(
         if !confirmed {
             return format_tool_output(
                 id,
-                ToolCallOutput::error(McpError::confirmation_required(&tool_def.name).to_string()),
+                ToolCallOutput::error(McpError::confirmation_required(&tool_def.name).to_string())
+                    .into(),
                 config.max_output_chars,
                 tool_def.is_read_only(),
             );
         }
     }
 
-    let output = match handler.call_tool(name, arguments).await {
+    let output = match handler.call_tool_response(name, arguments).await {
         Ok(output) => output,
-        Err(McpError::Coded { code, message }) => ToolCallOutput::coded_error(&code, &message),
-        Err(err) => ToolCallOutput::error(err.to_string()),
+        Err(McpError::Coded { code, message }) => {
+            ToolCallOutput::coded_error(&code, &message).into()
+        }
+        Err(err) => ToolCallOutput::error(err.to_string()).into(),
     };
     format_tool_output(id, output, config.max_output_chars, tool_def.is_read_only())
 }
 
 fn format_tool_output(
     id: Value,
-    mut output: ToolCallOutput,
+    response: ToolCallResponse,
     max_output_chars: usize,
     is_read_only: bool,
 ) -> crate::protocol::JsonRpcResponse {
+    let (mut output, images) = response.into_parts();
     let original_chars = output.text.chars().count();
     if original_chars > max_output_chars {
         let structured = output.structured_content.take();
@@ -423,10 +449,13 @@ fn format_tool_output(
         }
     }
     let mut result = Map::new();
-    result.insert(
-        "content".to_string(),
-        json!([{ "type": "text", "text": output.text }]),
+    let mut content = vec![json!({"type":"text","text":output.text})];
+    content.extend(
+        images
+            .into_iter()
+            .map(|image| json!({"type":"image","mimeType":image.mime_type,"data":image.data})),
     );
+    result.insert("content".to_string(), Value::Array(content));
     if let Some(structured) = output.structured_content {
         result.insert("structuredContent".to_string(), structured);
     }
@@ -718,7 +747,7 @@ mod tests {
 
     fn truncate_for(payload: &Value, max_chars: usize, is_read_only: bool) -> Value {
         let output = ToolCallOutput::json_structured(payload).unwrap();
-        let result = format_tool_output(Value::Null, output, max_chars, is_read_only)
+        let result = format_tool_output(Value::Null, output.into(), max_chars, is_read_only)
             .result
             .unwrap();
         let text = result["content"][0]["text"].as_str().unwrap();
