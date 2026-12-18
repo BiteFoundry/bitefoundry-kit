@@ -75,6 +75,21 @@ impl<'a> ImageRenderContext<'a> {
     }
 }
 
+/// Optional header and toolbar controls. Existing entry points enable both hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRenderOptions {
+    pub show_close_hint: bool,
+    pub protocol_button_enabled: bool,
+}
+impl Default for ImageRenderOptions {
+    fn default() -> Self {
+        Self {
+            show_close_hint: true,
+            protocol_button_enabled: true,
+        }
+    }
+}
+
 /// Renders [`ImagePreviewState`] into a [`ratatui::Frame`] and returns its [`ImagePreviewLayout`].
 pub fn draw_image_preview_modal(
     frame: &mut Frame,
@@ -84,6 +99,25 @@ pub fn draw_image_preview_modal(
     pending_pixels: &mut Vec<PixelLayerPlacement>,
 ) -> ImagePreviewLayout {
     render_image_preview_modal(frame.buffer_mut(), area, state, ctx, pending_pixels)
+}
+
+/// Renders [`ImagePreviewState`] into a [`ratatui::Frame`] and returns its [`ImagePreviewLayout`].
+pub fn draw_image_preview_modal_with_options(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut ImagePreviewState,
+    ctx: &ImageRenderContext<'_>,
+    pending_pixels: &mut Vec<PixelLayerPlacement>,
+    options: ImageRenderOptions,
+) -> ImagePreviewLayout {
+    render_image_preview_modal_with_options(
+        frame.buffer_mut(),
+        area,
+        state,
+        ctx,
+        pending_pixels,
+        options,
+    )
 }
 
 /// Renders a centered, CJK-safe image preview modal into `buf`, appending any pixel-protocol
@@ -96,6 +130,27 @@ pub fn render_image_preview_modal(
     ctx: &ImageRenderContext<'_>,
     pending_pixels: &mut Vec<PixelLayerPlacement>,
 ) -> ImagePreviewLayout {
+    render_image_preview_modal_with_options(
+        buf,
+        area,
+        state,
+        ctx,
+        pending_pixels,
+        ImageRenderOptions::default(),
+    )
+}
+
+/// Renders a centered, CJK-safe image preview modal into `buf`, appending any pixel-protocol
+/// placement (with `#crop:` key when panned/zoomed) to `pending_pixels` and masking active
+/// pixel cells with [`CellDiffOption::Skip`](ratatui::buffer::CellDiffOption::Skip).
+pub fn render_image_preview_modal_with_options(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &mut ImagePreviewState,
+    ctx: &ImageRenderContext<'_>,
+    pending_pixels: &mut Vec<PixelLayerPlacement>,
+    options: ImageRenderOptions,
+) -> ImagePreviewLayout {
     let area = area.intersection(buf.area);
     let rect = ImagePreviewState::modal_rect(area);
     if rect.width < 4 || rect.height < 3 {
@@ -105,7 +160,9 @@ pub fn render_image_preview_modal(
     }
 
     let styles = PreviewStyles::from_semantic(ctx.semantic);
-    let close_label = if styles.supports_tonal {
+    let close_label = if !options.show_close_hint {
+        "✕"
+    } else if styles.supports_tonal {
         " ✕ Esc "
     } else {
         "[✕ Esc]"
@@ -291,6 +348,7 @@ pub fn render_image_preview_modal(
         &styles,
         state,
         &mut layout,
+        options,
     );
     state.last_layout = layout;
     layout
@@ -366,6 +424,7 @@ fn render_image_toolbar(
     styles: &PreviewStyles,
     state: &ImagePreviewState,
     layout: &mut ImagePreviewLayout,
+    options: ImageRenderOptions,
 ) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -392,6 +451,9 @@ fn render_image_toolbar(
 
     let mut x = area.x.saturating_add(1).min(area.right());
     for (idx, (label, kind)) in pills.into_iter().enumerate() {
+        if matches!(kind, ToolbarPill::Protocol) && !options.protocol_button_enabled {
+            continue;
+        }
         let gap: u16 = if idx == 0 { 0 } else { 1 };
         let w = u16::try_from(label.width()).unwrap_or(u16::MAX);
         if x.saturating_add(gap).saturating_add(w) > area.right() {
@@ -429,7 +491,12 @@ fn render_image_toolbar(
         } else {
             ""
         };
-        let hint = format!("  ↑↓/Wheel: Scroll{open}{save} · Esc/q/v: Close ");
+        let close = if options.show_close_hint {
+            " · Esc/q/v: Close"
+        } else {
+            ""
+        };
+        let hint = format!("  ↑↓/Wheel: Scroll{open}{save}{close} ");
         Paragraph::new(Span::styled(
             truncate_width(&hint, usize::from(rem)),
             styles.muted,

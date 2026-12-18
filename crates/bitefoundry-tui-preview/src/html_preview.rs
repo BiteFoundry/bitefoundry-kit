@@ -6,6 +6,9 @@
 //! graphics through [`bitefoundry_media`] + Ratatui [`CellDiffOption::Skip`](ratatui::buffer::CellDiffOption::Skip)
 //! cell masking.
 
+mod effects;
+mod search;
+use effects::dom_nav_key;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -141,7 +144,11 @@ pub struct HtmlPreviewState {
     pub last_layout: HtmlPreviewLayout,
     pub scrollbar_drag: ScrollbarDrag<u8>,
     pub(crate) ensure_focus_visible: bool,
-    pub(crate) graphic_cache: HashMap<(usize, u16, TerminalImageProtocol), CachedHtmlGraphic>,
+    pub(crate) search: search::Search,
+    pub(crate) show_footer_hint: bool,
+    pub(crate) close_pill_compact: bool,
+    pending_script_url: Option<String>,
+    pub(crate) graphic_cache: HashMap<(usize, u16, TerminalImageProtocol, bool), CachedHtmlGraphic>,
     /// `(pixel_key, kitty_slot_index, payload)` of the viewport-cropped graphics drawn last frame,
     /// so a redraw at an unchanged scroll offset skips the crop and re-encode.
     pub(crate) cropped_payloads: Vec<(String, u32, Arc<str>)>,
@@ -172,14 +179,23 @@ impl HtmlPreviewState {
     /// Wraps an existing [`HtmlViewSession`] into an [`HtmlPreviewState`].
     #[must_use]
     pub fn from_session(mut session: HtmlViewSession) -> Self {
+        session.defer_script_urls();
         let init_effects = session.take_pending_effects();
         for eff in init_effects {
             if let HtmlEffect::Toast(msg) = eff {
                 session.last_status = Some(msg);
             }
         }
+        let pending_script_url = session.take_script_url().map(|(url, msg)| {
+            session.last_status = Some(msg);
+            url
+        });
         Self {
             session,
+            pending_script_url,
+            show_footer_hint: true,
+            close_pill_compact: false,
+            search: search::Search::default(),
             last_served_url: None,
             show_link_urls: false,
             show_browser_hint: true,
@@ -254,6 +270,7 @@ impl HtmlPreviewState {
         if self.session.editing_input.is_some() {
             let _ = self.session.finish_editing();
         }
+        self.search.reset();
         let raw = self.session.toggle_raw_mode();
         self.session.scroll_y = 0;
         if raw {
@@ -329,6 +346,8 @@ impl HtmlPreviewState {
             return HtmlPreviewOutcome::Close;
         }
 
+        // A caller may have reloaded by replacing the public session.
+        self.session.defer_script_urls();
         if self.session.editing_input.is_some() {
             return self.handle_editing_key(key);
         }
@@ -347,8 +366,9 @@ impl HtmlPreviewState {
                 meta: key.modifiers.contains(KeyModifiers::SUPER),
             };
             let (prevented, effects) = self.session.dispatch_key(dom_key, dom_code, mods);
-            if !effects.is_empty() {
-                return self.apply_effects(effects);
+            let outcome = self.apply_effects(effects);
+            if outcome != HtmlPreviewOutcome::Continue {
+                return outcome;
             }
             if prevented {
                 return HtmlPreviewOutcome::Continue;
@@ -378,6 +398,14 @@ impl HtmlPreviewState {
                 } else {
                     self.handle_scroll(i32::from((page_step / 2).max(4)))
                 }
+            }
+            KeyCode::Char('n' | 'N') if !has_ctrl && !self.search_query().is_empty() => {
+                if key.code == KeyCode::Char('n') {
+                    self.jump_to_next_match();
+                } else {
+                    self.jump_to_prev_match();
+                }
+                HtmlPreviewOutcome::ScrollChanged
             }
             KeyCode::Char('m' | 'M' | 'r' | 'R') if !has_ctrl => {
                 self.toggle_mode();
@@ -419,7 +447,7 @@ impl HtmlPreviewState {
             }
             KeyCode::Backspace => {
                 self.session.backspace();
-                HtmlPreviewOutcome::RequestReRender
+                self.apply_effects(vec![HtmlEffect::DomChanged])
             }
             KeyCode::Tab => {
                 let effects = self.session.finish_editing();
@@ -446,7 +474,7 @@ impl HtmlPreviewState {
             _ => {
                 if let Some(ch) = printable_text_char(key) {
                     self.session.input_char(ch);
-                    HtmlPreviewOutcome::RequestReRender
+                    self.apply_effects(vec![HtmlEffect::DomChanged])
                 } else {
                     HtmlPreviewOutcome::Continue
                 }
@@ -459,6 +487,7 @@ impl HtmlPreviewState {
         if self.session.editing_input.is_none() {
             return HtmlPreviewOutcome::Continue;
         }
+        self.session.defer_script_urls();
         let mut changed = false;
         for ch in text.chars() {
             if !ch.is_control() {
@@ -467,7 +496,7 @@ impl HtmlPreviewState {
             }
         }
         if changed {
-            HtmlPreviewOutcome::RequestReRender
+            self.apply_effects(vec![HtmlEffect::DomChanged])
         } else {
             HtmlPreviewOutcome::Continue
         }
@@ -525,6 +554,7 @@ impl HtmlPreviewState {
             let line_index =
                 usize::from(self.session.scroll_y) + usize::from(row - layout.viewport.y);
             let rel_col = col - layout.viewport.x;
+            self.session.defer_script_urls();
             let effects = self.session.click_at(line_index, rel_col);
             return self.apply_effects(effects);
         }
@@ -547,74 +577,4 @@ impl HtmlPreviewState {
     pub fn handle_scrollbar_release(&mut self) {
         self.scrollbar_drag.end();
     }
-
-    fn apply_effects(&mut self, effects: Vec<HtmlEffect>) -> HtmlPreviewOutcome {
-        let mut open_url: Option<String> = None;
-        let mut toast: Option<String> = None;
-        let mut dom_changed = false;
-
-        for effect in effects {
-            match effect {
-                HtmlEffect::None => {}
-                HtmlEffect::DomChanged => {
-                    dom_changed = true;
-                    self.graphic_cache.clear();
-                }
-                HtmlEffect::OpenUrl(url) => {
-                    if open_url.is_none() {
-                        open_url = Some(url);
-                    }
-                }
-                HtmlEffect::Toast(msg) => {
-                    self.session.last_status = Some(msg.clone());
-                    toast = Some(msg);
-                }
-                HtmlEffect::FormSubmitted { action, fields } => {
-                    let target = if action.trim().is_empty() {
-                        "local form"
-                    } else {
-                        action.as_str()
-                    };
-                    let summary = if fields.is_empty() {
-                        format!("Form submitted -> {target}")
-                    } else {
-                        let pairs = fields
-                            .iter()
-                            .map(|(k, v)| format!("{k}={v}"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("Form submitted -> {target} ({pairs})")
-                    };
-                    self.session.last_status = Some(summary.clone());
-                    toast = Some(summary);
-                }
-            }
-        }
-
-        if let Some(url) = open_url {
-            HtmlPreviewOutcome::OpenUrl(url)
-        } else if let Some(msg) = toast {
-            HtmlPreviewOutcome::Toast(msg)
-        } else if dom_changed {
-            HtmlPreviewOutcome::RequestReRender
-        } else {
-            HtmlPreviewOutcome::Continue
-        }
-    }
-}
-
-/// W3C `KeyboardEvent` `(key, code)` of the navigation keys forwarded to page scripts.
-fn dom_nav_key(code: KeyCode) -> Option<(&'static str, &'static str)> {
-    Some(match code {
-        KeyCode::Left => ("ArrowLeft", "ArrowLeft"),
-        KeyCode::Right => ("ArrowRight", "ArrowRight"),
-        KeyCode::Up => ("ArrowUp", "ArrowUp"),
-        KeyCode::Down => ("ArrowDown", "ArrowDown"),
-        KeyCode::PageUp => ("PageUp", "PageUp"),
-        KeyCode::PageDown => ("PageDown", "PageDown"),
-        KeyCode::Home => ("Home", "Home"),
-        KeyCode::End => ("End", "End"),
-        KeyCode::Char(' ') => (" ", "Space"),
-        _ => return None,
-    })
 }

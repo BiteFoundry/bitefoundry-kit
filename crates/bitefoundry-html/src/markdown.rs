@@ -15,8 +15,8 @@ use crate::layout::{
     render_wrapped_table, wrap_styled_spans, TableAlign, TableBorder, TableSpec, WrapPrefix,
 };
 use crate::render::{
-    parse_css_color, render_dom, ControlKind, HtmlTheme, InteractiveControl, RenderedGraphic,
-    RenderedHtml,
+    parse_css_color, render_dom_internal, ControlHit, ControlKind, HtmlTheme, InteractiveControl,
+    RenderedGraphic, RenderedHtml,
 };
 
 const MAX_RENDERED_LINES: usize = 2_000;
@@ -51,7 +51,7 @@ pub fn render_markdown_document(
     theme: &HtmlTheme,
     show_link_urls: bool,
 ) -> RenderedHtml {
-    render_markdown_document_with_focus(raw_md, width, theme, None, show_link_urls)
+    render_markdown_document_with_focus(raw_md, width, theme, None, show_link_urls, &mut Vec::new())
 }
 
 pub(crate) fn render_markdown_document_with_focus(
@@ -60,8 +60,9 @@ pub(crate) fn render_markdown_document_with_focus(
     theme: &HtmlTheme,
     focused_control: Option<usize>,
     show_link_urls: bool,
+    hits: &mut Vec<ControlHit>,
 ) -> RenderedHtml {
-    let mut sink = MdSink::new(width, theme, focused_control, show_link_urls);
+    let mut sink = MdSink::new(width, theme, focused_control, show_link_urls, hits);
     render_markdown_into(raw_md, &mut sink);
     sink.finish()
 }
@@ -246,6 +247,7 @@ struct TableData {
 }
 
 struct MdSink<'a> {
+    hits: &'a mut Vec<ControlHit>,
     lines: Vec<Line<'static>>,
     controls: Vec<InteractiveControl>,
     graphics: Vec<RenderedGraphic>,
@@ -263,8 +265,10 @@ impl<'a> MdSink<'a> {
         theme: &'a HtmlTheme,
         focused_control: Option<usize>,
         show_link_urls: bool,
+        hits: &'a mut Vec<ControlHit>,
     ) -> Self {
         Self {
+            hits,
             lines: Vec::new(),
             controls: Vec::new(),
             graphics: Vec::new(),
@@ -625,10 +629,28 @@ impl<'a> MdSink<'a> {
             doc.set_attr(det_id, "open", "");
         }
 
+        self.push_dom(&doc, quote_depth);
+    }
+    fn push_dom(&mut self, doc: &DomDocument, quote_depth: usize) {
         let pfx = self.quote_prefix_spans(quote_depth);
         let pfx_w: usize = pfx.iter().map(|s| s.content.width()).sum();
         let avail = self.max_width.saturating_sub(pfx_w).max(12) as u16;
-        let rendered = render_dom(&doc, avail, self.theme, None, None, self.show_link_urls);
+        let mut hits = Vec::new();
+        let rendered = render_dom_internal(
+            doc,
+            avail,
+            self.theme,
+            None,
+            None,
+            self.show_link_urls,
+            &mut hits,
+            #[cfg(feature = "graphics")]
+            None,
+            #[cfg(feature = "graphics")]
+            None,
+            #[cfg(feature = "graphics")]
+            0,
+        );
         if rendered.lines.is_empty() && rendered.graphics.is_empty() {
             return;
         }
@@ -646,6 +668,12 @@ impl<'a> MdSink<'a> {
                 return;
             }
         }
+        for (row, range, index) in hits {
+            let start = range.start.saturating_add(pfx_w as u16);
+            let end = range.end.saturating_add(pfx_w as u16);
+            self.hits
+                .push((base_line + row, start..end, self.controls.len() + index));
+        }
         for mut ctrl in rendered.controls {
             let idx = self.controls.len();
             ctrl.index = idx;
@@ -658,6 +686,7 @@ impl<'a> MdSink<'a> {
             self.controls.push(ctrl);
         }
         for mut g in rendered.graphics {
+            g.node_id = DomNodeId(self.graphics.len());
             g.line_start += base_line;
             self.graphics.push(g);
         }
@@ -686,41 +715,41 @@ impl<'a> MdSink<'a> {
 
         // Register interactive controls for each link emitted in this paragraph and apply focus style.
         if !links.is_empty() {
-            let mut scan_line = 0usize;
-            let mut scan_span = 0usize;
-            for link in links {
-                let mut found: Option<(usize, usize, u16, u16)> = None;
-                'search: for (li, line) in wrapped.iter().enumerate().skip(scan_line) {
-                    let start_si = if li == scan_line { scan_span } else { 0 };
-                    let mut col = 0usize;
-                    for (si, sp) in line.spans.iter().enumerate() {
-                        let sw = UnicodeWidthStr::width(sp.content.as_ref());
-                        if si >= start_si && sp.style.add_modifier.contains(Modifier::UNDERLINED) {
-                            let c_start = col.min(self.max_width) as u16;
-                            let c_end = (col + sw).min(self.max_width) as u16;
-                            found = Some((li, si, c_start, c_end));
-                            break 'search;
-                        }
-                        col += sw;
+            // Whitespace at a wrap may be discarded. Count the label's visible
+            // characters to keep continuation spans attached to the same control.
+            let visible = |s: &str| s.chars().filter(|ch| !ch.is_whitespace()).count();
+            let mut links = links.into_iter();
+            let mut remaining = 0;
+            let mut index = 0;
+            for (li, line) in wrapped.iter_mut().enumerate() {
+                let row = base_line + li;
+                let mut col = 0;
+                for span in &mut line.spans {
+                    let start = col;
+                    col = (col + span.width()).min(self.max_width);
+                    if !span.style.add_modifier.contains(Modifier::UNDERLINED) {
+                        continue;
                     }
-                }
-                if let Some((li, si, col_start, col_end)) = found {
-                    let ctrl_idx = self.controls.len();
-                    if self.focused_control == Some(ctrl_idx) {
-                        let orig_style = wrapped[li].spans[si].style;
-                        wrapped[li].spans[si].style = self.focused_style(orig_style);
+                    if remaining == 0 {
+                        let Some(link) = links.next() else { break };
+                        remaining = visible(&link.label);
+                        index = self.controls.len();
+                        self.controls.push(InteractiveControl {
+                            index,
+                            node_id: DomNodeId(index),
+                            kind: ControlKind::Link { href: link.href },
+                            label: link.label,
+                            line: row,
+                            col_start: start as u16,
+                            col_end: col as u16,
+                        });
+                    } else {
+                        self.hits.push((row, start as u16..col as u16, index));
                     }
-                    self.controls.push(InteractiveControl {
-                        index: ctrl_idx,
-                        node_id: DomNodeId(ctrl_idx),
-                        kind: ControlKind::Link { href: link.href },
-                        label: link.label,
-                        line: base_line + li,
-                        col_start,
-                        col_end,
-                    });
-                    scan_line = li;
-                    scan_span = si + 1;
+                    remaining = remaining.saturating_sub(visible(&span.content));
+                    if self.focused_control == Some(index) {
+                        span.style = self.focused_style(span.style);
+                    }
                 }
             }
         }
@@ -824,6 +853,13 @@ fn image_label(alt: &str, src: &str) -> String {
     let trimmed = alt.trim();
     if !trimmed.is_empty() {
         return trimmed.to_string();
+    }
+    if src
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    {
+        return "image".into();
     }
     let from_src = src
         .trim()
@@ -1337,7 +1373,32 @@ fn render_markdown_into(raw: &str, out: &mut MdSink<'_>) {
                 }
                 TagEnd::Image => {
                     if let Some(img) = active_image.take() {
-                        let tag_text = format!("[🖼 {}]", image_label(&img.alt_buf, &img.src));
+                        #[cfg(feature = "graphics")]
+                        if cur_cell.is_none()
+                            && img
+                                .src
+                                .as_bytes()
+                                .get(..5)
+                                .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+                        {
+                            flush_inline(
+                                &mut inline_buf,
+                                &mut pending_links,
+                                out,
+                                quote_depth,
+                                &mut pending_list_marker,
+                                list_stack.len(),
+                                active_heading,
+                            );
+                            let mut doc = DomDocument::parse("<img>");
+                            if let Some(id) = doc.query_selector("img") {
+                                doc.set_attr(id, "src", &img.src);
+                                doc.set_attr(id, "alt", &img.alt_buf);
+                                out.push_dom(&doc, quote_depth);
+                                continue;
+                            }
+                        }
+                        let tag_text = format!("[img: {}]", image_label(&img.alt_buf, &img.src));
                         if let Some(ref mut cell) = cur_cell {
                             cell.spans.push(Span::styled(tag_text, out.muted_style()));
                         } else {
@@ -1695,7 +1756,7 @@ fn handle_inline_html<F>(
         "img" => {
             let alt = el.attr("alt").unwrap_or("");
             let src = el.attr("src").unwrap_or("");
-            let label = format!("[🖼 {}]", image_label(alt, src));
+            let label = format!("[img: {}]", image_label(alt, src));
             if let Some(ref mut cell) = cur_cell {
                 cell.spans.push(Span::styled(label, out.muted_style()));
             } else {
@@ -1885,7 +1946,7 @@ mod tests {
         let text = rendered_text(&r);
 
         assert!(text.contains("Link"));
-        assert!(text.contains("[🖼 Logo]"));
+        assert!(text.contains("[img: Logo]"));
         assert!(text.contains("More"));
         assert!(text.contains("Inner"));
         assert!(text.contains("Bold"));

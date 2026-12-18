@@ -451,7 +451,8 @@ const BF_DOM_SHIM: &str = r#"
 
   g.__bf_dispatch_key_event = function(nodeId, key, code, ctrl, alt, shift, meta) {
     const ev = _createKeyEvent("keydown", key, code, ctrl, alt, shift, meta);
-    ev.target = nodeId >= 0 ? _wrap(nodeId) : (g.document.body || g.document);
+    if (nodeId < 0) nodeId = __bf_qsa(-1, "body")[0] ?? -1;
+    ev.target = nodeId >= 0 ? _wrap(nodeId) : g.document;
     function fire(self, list) {
       ev.currentTarget = self;
       if (self && typeof self.onkeydown === 'function' && self.onkeydown.call(self, ev) === false) {
@@ -1746,6 +1747,9 @@ impl JsSession {
                             return String::new();
                         };
                         let (w, h) = canvas_attrs_dims(&s.doc, nid);
+                        if !s.canvases.contains_key(&nid) && !canvas_bytes_fit(&s, nid, w, h) {
+                            return String::new();
+                        }
                         let surface = s
                             .canvases
                             .entry(nid)
@@ -1972,6 +1976,18 @@ mod tests {
     }
 
     #[test]
+    fn unfocused_keydown_bubbles_once_from_body() {
+        let mut session=HtmlViewSession::new(None,r#"<body><script>
+        [document.body,document,window].forEach(function(el,i){el.addEventListener('keydown',function(){alert(String(i))})})
+        </script></body>"#.into());
+        let (_, effects) = session.dispatch_key("Home", "Home", JsKeyModifiers::default());
+        assert_eq!(
+            effects,
+            ["0", "1", "2"].map(|s| HtmlEffect::Toast(s.to_string()))
+        );
+    }
+
+    #[test]
     fn keydown_dom_change_with_open_url_still_bumps_dom_version() {
         let html = r#"<p id="out">before</p><script>
             document.addEventListener('keydown', function() {
@@ -2013,11 +2029,11 @@ mod tests {
               var got = ['a', 'b', 'c'].map(function(id) {
                 return document.getElementById(id).getContext('2d') !== null;
               });
-              document.getElementById('out').textContent = 'ctx=' + got.join(',');
+              document.getElementById('out').textContent = 'ctx=' + got.join(',') + ';url=' + document.getElementById('c').toDataURL().length;
             </script>"#;
         let mut session = HtmlViewSession::new(None, big.into());
         let text = rendered_text(session.render(80, &HtmlTheme::dark(), false));
-        assert!(text.contains("ctx=true,true,false"), "{text}");
+        assert!(text.contains("ctx=true,true,false;url=0"), "{text}");
 
         let canvases: String = (0..20)
             .map(|i| format!(r#"<canvas id="s{i}" width="64" height="64"></canvas>"#))

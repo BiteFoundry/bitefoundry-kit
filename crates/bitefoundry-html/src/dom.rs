@@ -117,7 +117,8 @@ pub struct DomNode {
 struct StyleRule {
     /// Selector tokenized once at parse time; matching runs per element per rule.
     chain: Vec<SelectorStep>,
-    display_none: Option<bool>,
+    display: Option<String>,
+    variables: Vec<(String, String)>,
     color: Option<String>,
 }
 
@@ -352,25 +353,32 @@ impl DomDocument {
                         continue;
                     }
 
-                    let mut display_none = None;
+                    let mut display = None;
+                    let mut variables = Vec::new();
                     let mut color = None;
                     for decl in body.split(';') {
                         let Some((prop, val)) = decl.split_once(':') else {
                             continue;
                         };
-                        let prop = prop.trim().to_ascii_lowercase();
+                        let prop = prop.trim();
                         let val = val.trim().trim_end_matches("!important").trim().to_string();
+                        if prop.starts_with("--") {
+                            variables.push((prop.to_owned(), val));
+                            continue;
+                        }
+                        let prop = prop.to_ascii_lowercase();
                         if prop == "display" {
-                            display_none = Some(val.eq_ignore_ascii_case("none"));
+                            display = Some(val.to_ascii_lowercase());
                         } else if prop == "color" && !val.is_empty() {
                             color = Some(val);
                         }
                     }
-                    if display_none.is_some() || color.is_some() {
+                    if display.is_some() || color.is_some() || !variables.is_empty() {
                         for chain in tokenize_selector_list(selectors_str) {
                             self.style_rules.push(StyleRule {
                                 chain,
-                                display_none,
+                                display: display.clone(),
+                                variables: variables.clone(),
                                 color: color.clone(),
                             });
                         }
@@ -473,21 +481,26 @@ impl DomDocument {
         if el.hidden {
             return true;
         }
-        if let Some(ref disp) = el.inline_display {
-            return disp == "none";
+        el.display_none || self.display(id) == Some("none")
+    }
+
+    fn display(&self, id: DomNodeId) -> Option<&str> {
+        self.element(id)?.inline_display.as_deref().or_else(|| {
+            self.style_rules
+                .iter()
+                .rev()
+                .find(|rule| rule.display.is_some() && self.matches_chain(id, &rule.chain))?
+                .display
+                .as_deref()
+        })
+    }
+
+    pub(crate) fn display_break(&self, id: DomNodeId) -> Option<char> {
+        match self.display(id)? {
+            "block" => Some('\n'),
+            "inline-block" => Some(' '),
+            _ => None,
         }
-        if el.display_none {
-            return true;
-        }
-        let mut hidden_by_css = false;
-        for rule in &self.style_rules {
-            if let Some(dn) = rule.display_none {
-                if self.matches_chain(id, &rule.chain) {
-                    hidden_by_css = dn;
-                }
-            }
-        }
-        hidden_by_css
     }
 
     /// Effective CSS color from inline style or `<style>` rule.
@@ -603,6 +616,9 @@ impl DomDocument {
         let Some(el) = self.element(node_id) else {
             return false;
         };
+        if compound == ":root" {
+            return el.tag == "html";
+        }
         let bytes = compound.as_bytes();
         let mut i = 0;
         let len = bytes.len();
@@ -775,7 +791,7 @@ impl DomDocument {
             || self.ancestor_tag(id, "svg").is_some();
         let mut out = String::new();
         for &child in &node.children {
-            self.serialize_node(child, in_svg, &mut out);
+            self.serialize_node(child, in_svg, &mut out, None);
         }
         out
     }
@@ -786,11 +802,100 @@ impl DomDocument {
         let in_svg = self.element(id).is_some_and(|e| e.tag == "svg")
             || self.ancestor_tag(id, "svg").is_some();
         let mut out = String::new();
-        self.serialize_node(id, in_svg, &mut out);
+        self.serialize_node(id, in_svg, &mut out, None);
         out
     }
 
-    fn serialize_node(&self, id: DomNodeId, in_svg: bool, out: &mut String) {
+    #[cfg(feature = "graphics")]
+    pub(crate) fn themed_svg(&self, id: DomNodeId, theme: &crate::HtmlTheme) -> String {
+        let mut out = String::new();
+        self.serialize_node(id, true, &mut out, Some(theme));
+        out
+    }
+
+    fn variable(&self, mut id: DomNodeId, name: &str) -> Option<&str> {
+        loop {
+            if let Some(style) = self.get_attr(id, "style") {
+                for decl in style.rsplit(';') {
+                    if let Some((k, v)) = decl.split_once(':') {
+                        if k.trim() == name {
+                            return Some(v.trim());
+                        }
+                    }
+                }
+            }
+            for rule in self.style_rules.iter().rev() {
+                if let Some((_, v)) = rule.variables.iter().rev().find(|(k, _)| k == name) {
+                    if self.matches_chain(id, &rule.chain) {
+                        return Some(v);
+                    }
+                }
+            }
+            id = self.node(id)?.parent?;
+        }
+    }
+
+    fn svg_paint(&self, id: DomNodeId, mut value: &str, theme: &crate::HtmlTheme) -> String {
+        let mut out = String::new();
+        while let Some((prefix, rest)) = value.split_once("var(") {
+            let mut depth = 0;
+            let Some(end) = rest.find(|c| match c {
+                '(' => {
+                    depth += 1;
+                    false
+                }
+                ')' if depth == 0 => true,
+                ')' => {
+                    depth -= 1;
+                    false
+                }
+                _ => false,
+            }) else {
+                break;
+            };
+            out.push_str(prefix);
+            let (name, fallback) = rest[..end].split_once(',').unwrap_or((&rest[..end], ""));
+            let mut paint = self.variable(id, name.trim()).unwrap_or(fallback.trim());
+            // Follow aliases and nested fallbacks without recursing on cyclic CSS.
+            let mut seen = Vec::new();
+            while let Some(inner) = paint.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) {
+                let (key, alt) = inner.split_once(',').unwrap_or((inner, ""));
+                if seen.contains(&key) {
+                    paint = "";
+                    break;
+                }
+                seen.push(key);
+                paint = self.variable(id, key.trim()).unwrap_or(alt.trim());
+            }
+            if !paint.is_empty() {
+                out.push_str(paint);
+            } else {
+                let text = self
+                    .element(id)
+                    .is_some_and(|e| matches!(e.tag.as_str(), "text" | "tspan"))
+                    || matches!(name.trim(), "--fg" | "--text" | "--muted");
+                let color = if text { theme.text } else { theme.accent };
+                match color {
+                    ratatui_core::style::Color::Rgb(r, g, b) => {
+                        out.push_str(&format!("#{r:02x}{g:02x}{b:02x}"))
+                    }
+                    ratatui_core::style::Color::Reset => out.push_str("currentColor"),
+                    _ => out.push_str(&color.to_string()),
+                }
+            }
+            value = &rest[end + 1..];
+        }
+        out.push_str(value);
+        out
+    }
+
+    fn serialize_node(
+        &self,
+        id: DomNodeId,
+        in_svg: bool,
+        out: &mut String,
+        theme: Option<&crate::HtmlTheme>,
+    ) {
         let Some(node) = self.nodes.get(id.0) else {
             return;
         };
@@ -800,7 +905,7 @@ impl DomDocument {
             }
             DomNodeKind::Document => {
                 for &c in &node.children {
-                    self.serialize_node(c, in_svg, out);
+                    self.serialize_node(c, in_svg, out, theme);
                 }
             }
             DomNodeKind::Element(el) => {
@@ -821,13 +926,23 @@ impl DomDocument {
                     out.push(' ');
                     out.push_str(attr_name);
                     out.push_str("=\"");
-                    escape_xml_attr(v, out);
+                    if let Some(theme) = theme.filter(|_| {
+                        v.contains("var(")
+                            && matches!(
+                                k.as_str(),
+                                "fill" | "stroke" | "color" | "style" | "stop-color"
+                            )
+                    }) {
+                        escape_xml_attr(&self.svg_paint(id, v, theme), out);
+                    } else {
+                        escape_xml_attr(v, out);
+                    }
                     out.push('"');
                 }
                 out.push('>');
                 if !is_void_tag(&el.tag) {
                     for &c in &node.children {
-                        self.serialize_node(c, child_in_svg, out);
+                        self.serialize_node(c, child_in_svg, out, theme);
                     }
                     out.push_str("</");
                     out.push_str(tag_name);
@@ -1184,6 +1299,21 @@ impl DomDocument {
         None
     }
 
+    pub(crate) fn sensitive_fields(&self, form: DomNodeId) -> usize {
+        self.descendants_preorder(form)
+            .into_iter()
+            .filter_map(|id| self.element(id))
+            .filter(|el| {
+                el.tag == "input"
+                    && el.get_attr("name").is_some_and(|n| !n.is_empty())
+                    && matches!(
+                        el.input_type().to_ascii_lowercase().as_str(),
+                        "password" | "hidden"
+                    )
+            })
+            .count()
+    }
+
     /// Collects `(action, fields)` for the `<form>` enclosing `control_id` (or `control_id` itself if it's a `<form>`).
     pub fn collect_form_data(
         &self,
@@ -1227,6 +1357,84 @@ impl DomDocument {
         }
         Some((action, fields))
     }
+}
+
+/// Extract visible HTML text before any terminal decoration or wrapping.
+pub fn render_html_plain_text(html: &str) -> String {
+    fn collect(doc: &DomDocument, id: DomNodeId, pre: bool, out: &mut String) {
+        let Some(node) = doc.node(id) else { return };
+        let tag = match &node.kind {
+            DomNodeKind::Text(t) => {
+                if pre {
+                    out.push_str(t);
+                } else {
+                    for ch in t.chars() {
+                        if ch.is_ascii_whitespace() {
+                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+                return;
+            }
+            DomNodeKind::Document => "",
+            DomNodeKind::Element(el) => el.tag.as_str(),
+        };
+        if doc.is_effectively_hidden(id) {
+            return;
+        }
+        if matches!(tag, "svg" | "canvas") {
+            if let Some(alt) = doc
+                .get_attr(id, "aria-label")
+                .or_else(|| doc.get_attr(id, "title"))
+            {
+                out.push_str(alt);
+            }
+        }
+        if is_non_visual_tag(tag) {
+            return;
+        }
+        let separator = doc.display_break(id).or(match tag {
+            "td" | "th" => Some('\t'),
+            "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "form"
+            | "aside" | "figure" | "figcaption" | "li" | "ul" | "ol" | "pre" | "br" | "hr"
+            | "tr" | "table" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "dt"
+            | "dd" => Some('\n'),
+            _ => None,
+        });
+        let separate = |s: &mut String| {
+            if let Some(c) = separator {
+                if c == '\n' && !pre {
+                    while s.ends_with([' ', '\t']) {
+                        s.pop();
+                    }
+                }
+                if !s.is_empty() && !s.ends_with(['\n', c]) {
+                    s.push(c);
+                }
+            }
+        };
+        separate(out);
+        if tag == "img" {
+            out.push_str(doc.get_attr(id, "alt").unwrap_or(""));
+        }
+        for &child in &node.children {
+            collect(doc, child, pre || matches!(tag, "pre" | "code"), out);
+        }
+        separate(out);
+    }
+    let doc = DomDocument::parse(html);
+    let mut out = String::new();
+    collect(&doc, doc.root(), false, &mut out);
+    out.trim_matches('\n').to_owned()
+}
+
+/// Extract Markdown text through the same DOM and table handling as HTML.
+pub fn render_markdown_plain_text(markdown: &str) -> String {
+    render_html_plain_text(&crate::markdown_to_html_document(None, markdown))
 }
 
 fn is_non_visual_tag(tag: &str) -> bool {

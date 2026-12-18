@@ -14,10 +14,8 @@ use crate::js::JsSession;
 use crate::markdown::{
     markdown_to_html_document, render_markdown_document_with_focus, render_raw_markdown,
 };
-#[cfg(not(feature = "graphics"))]
-use crate::render::render_dom;
-#[cfg(feature = "graphics")]
-use crate::render::render_dom_with_graphics;
+use crate::render::{render_dom_internal, ControlHit};
+
 use crate::render::{render_raw_html, ControlKind, HtmlTheme, RenderedHtml};
 use crate::sniff::ContentKind;
 
@@ -110,6 +108,12 @@ pub struct HtmlViewSession {
     #[cfg(feature = "graphics")]
     graphic_png_cache: HashMap<(u64, DomNodeId), RasterizedImage>,
     pending_init_effects: Vec<HtmlEffect>,
+    extra_hits: Vec<ControlHit>,
+    #[cfg(feature = "graphics")]
+    raster_key: Option<(u64, u16, HtmlTheme)>,
+    defer_script_urls: bool,
+    script_url: Option<String>,
+    form_count: Option<usize>,
 }
 
 impl HtmlViewSession {
@@ -152,6 +156,12 @@ impl HtmlViewSession {
             #[cfg(feature = "graphics")]
             graphic_png_cache: HashMap::new(),
             pending_init_effects: Vec::new(),
+            extra_hits: Vec::new(),
+            #[cfg(feature = "graphics")]
+            raster_key: None,
+            defer_script_urls: false,
+            script_url: None,
+            form_count: None,
         };
 
         let init_effects = session.drain_shared_effects();
@@ -194,6 +204,12 @@ impl HtmlViewSession {
             #[cfg(feature = "graphics")]
             graphic_png_cache: HashMap::new(),
             pending_init_effects: Vec::new(),
+            extra_hits: Vec::new(),
+            #[cfg(feature = "graphics")]
+            raster_key: None,
+            defer_script_urls: false,
+            script_url: None,
+            form_count: None,
         }
     }
 
@@ -271,6 +287,7 @@ impl HtmlViewSession {
 
         let needs_rebuild = self.cached_render.is_none() || self.cache_key.as_ref() != Some(&key);
         if needs_rebuild {
+            self.extra_hits.clear();
             let rendered = match (self.source_kind, self.raw_mode) {
                 (SourceKind::Markdown, true) => {
                     let mut r = render_raw_markdown(&self.raw_html, width as usize, theme);
@@ -285,6 +302,7 @@ impl HtmlViewSession {
                     theme,
                     self.focused_control,
                     show_link_urls,
+                    &mut self.extra_hits,
                 ),
                 (SourceKind::Html, true) => RenderedHtml {
                     title: self.title.clone(),
@@ -297,31 +315,27 @@ impl HtmlViewSession {
                     let doc_guard = self.shared.lock().expect("DOM state lock poisoned");
                     #[cfg(feature = "graphics")]
                     {
-                        self.graphic_png_cache
-                            .retain(|&(ver, _), _| ver == self.dom_version);
-                        render_dom_with_graphics(
-                            &doc_guard.doc,
-                            width,
-                            theme,
-                            self.focused_control,
-                            self.editing_input,
-                            show_link_urls,
-                            Some(&doc_guard.canvases),
-                            Some(&mut self.graphic_png_cache),
-                            self.dom_version,
-                        )
+                        let raster_key = (self.dom_version, width, theme.clone());
+                        if self.raster_key.as_ref() != Some(&raster_key) {
+                            self.graphic_png_cache.clear();
+                            self.raster_key = Some(raster_key);
+                        }
                     }
-                    #[cfg(not(feature = "graphics"))]
-                    {
-                        render_dom(
-                            &doc_guard.doc,
-                            width,
-                            theme,
-                            self.focused_control,
-                            self.editing_input,
-                            show_link_urls,
-                        )
-                    }
+                    render_dom_internal(
+                        &doc_guard.doc,
+                        width,
+                        theme,
+                        self.focused_control,
+                        self.editing_input,
+                        show_link_urls,
+                        &mut self.extra_hits,
+                        #[cfg(feature = "graphics")]
+                        Some(&doc_guard.canvases),
+                        #[cfg(feature = "graphics")]
+                        Some(&mut self.graphic_png_cache),
+                        #[cfg(feature = "graphics")]
+                        self.dom_version,
+                    )
                 }
             };
 
@@ -421,6 +435,12 @@ impl HtmlViewSession {
             r.controls
                 .iter()
                 .find(|c| c.line == line_index && col >= c.col_start && col < c.col_end)
+                .or_else(|| {
+                    self.extra_hits
+                        .iter()
+                        .find(|(line, range, _)| *line == line_index && range.contains(&col))
+                        .and_then(|(_, _, index)| r.controls.get(*index))
+                })
                 .map(|c| (c.index, c.node_id, c.kind.clone()))
         });
 
@@ -564,6 +584,10 @@ impl HtmlViewSession {
                         if !submit_prevented {
                             if let Ok(st) = self.shared.lock() {
                                 if let Some((action, fields)) = st.doc.collect_form_data(fid) {
+                                    let count =
+                                        fields.len().saturating_sub(st.doc.sensitive_fields(fid));
+                                    self.form_count = Some(count);
+                                    self.last_status = Some(Self::form_summary(count));
                                     effects.push(HtmlEffect::FormSubmitted { action, fields });
                                 }
                             }
@@ -695,6 +719,36 @@ impl HtmlViewSession {
         false
     }
 
+    /// Route script requests separately from direct link activations for preview clients.
+    pub fn defer_script_urls(&mut self) {
+        self.defer_script_urls = true;
+        self.pending_init_effects.retain(|effect| {
+            if let HtmlEffect::OpenUrl(url) = effect {
+                self.script_url = Some(url.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+    /// Take the original URL and a terminal-safe, single-line notice.
+    pub fn take_script_url(&mut self) -> Option<(String, String)> {
+        let url = self.script_url.take()?;
+        let notice = format!(
+            "Script requested {}",
+            bitefoundry_runtime::sanitize_terminal_inline(&url)
+        );
+        Some((url, notice))
+    }
+    fn form_summary(count: usize) -> String {
+        let suffix = if count == 1 { "" } else { "s" };
+        format!("Form submitted ({count} field{suffix})")
+    }
+
+    pub fn submission_summary(&self, fields: &[(String, String)]) -> String {
+        Self::form_summary(self.form_count.unwrap_or(fields.len()))
+    }
+
     fn drain_shared_effects(&mut self) -> Vec<HtmlEffect> {
         let mut effects = Vec::new();
         if let Ok(mut st) = self.shared.lock() {
@@ -706,7 +760,13 @@ impl HtmlViewSession {
                 effects.push(HtmlEffect::Toast(msg));
             }
             for url in st.open_urls.drain(..) {
-                push_open_url(&mut effects, &url);
+                if self.defer_script_urls {
+                    if bitefoundry_runtime::is_openable_url(&url) {
+                        self.script_url = Some(url.trim().to_owned());
+                    }
+                } else {
+                    push_open_url(&mut effects, &url);
+                }
             }
         }
         effects

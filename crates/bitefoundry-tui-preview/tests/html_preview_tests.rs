@@ -597,8 +597,13 @@ fn js_keydown_runs_before_default_navigation() {
     );
     assert_eq!(
         state.handle_key(key(KeyCode::Home)),
-        HtmlPreviewOutcome::OpenUrl("https://example.com/first".to_string())
+        HtmlPreviewOutcome::Toast("Script requested https://example.com/first".to_string())
     );
+    assert_eq!(
+        state.take_pending_script_url().as_deref(),
+        Some("https://example.com/first")
+    );
+    assert_eq!(state.pending_script_url(), None);
     assert_eq!(state.scroll_y(), 5);
 
     // Unhandled Space on a focused control activates it.
@@ -630,4 +635,214 @@ fn js_keydown_runs_before_default_navigation() {
         text.contains("Slide One") && !text.contains("Slide Two"),
         "{text}"
     );
+}
+
+#[test]
+fn safe_submit_summary_and_compact_controls() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let area = Rect::new(0, 0, 110, 24);
+    let mut s=HtmlPreviewState::new(None,r#"<form action="/private"><input name="name" value="visible"><input name="key" type="password" value="passphrase"><input name="token" type="hidden" value="session123"><button>Send</button></form>"#.into()).with_browser_hint(false).with_compact_close_pill(true).with_footer_hint(false);
+    let (_, layout, _) = draw_html(&mut s, area, &ctx);
+    assert_eq!(layout.browser_button, Rect::default());
+    assert_eq!(layout.close_button.width, 1);
+    s.session.focused_control = Some(2);
+    let outcome = s.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        outcome,
+        HtmlPreviewOutcome::Toast("Form submitted (1 field)".into())
+    );
+    assert_eq!(
+        s.session.last_status.as_deref(),
+        Some("Form submitted (1 field)")
+    );
+    let (term, _, _) = draw_html(&mut s, area, &ctx);
+    let text = buffer_text(term.backend().buffer());
+    for banned in [
+        "passphrase",
+        "session123",
+        "private",
+        "token",
+        "key=",
+        "Esc",
+        "Browser",
+        "Tab/",
+    ] {
+        assert!(!text.contains(banned), "{text}");
+    }
+}
+
+#[cfg(feature = "html-js")]
+#[test]
+fn script_urls_are_deferred_for_click_and_form_but_direct_links_still_open() {
+    for html in [
+        r#"<button onclick="window.open('https://example.com/js')">Click</button>"#,
+        r#"<form onsubmit="window.open('https://example.com/js')"><button>Submit</button></form>"#,
+    ] {
+        let mut s = HtmlPreviewState::new(None, html.into());
+        s.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            HtmlPreviewOutcome::Toast("Script requested https://example.com/js".into())
+        );
+        assert_eq!(s.pending_script_url(), Some("https://example.com/js"));
+        s.clear_pending_script_url();
+        assert_eq!(s.pending_script_url(), None);
+    }
+    let mut s=HtmlPreviewState::new(None,r#"<a href="https://example.com/direct" onclick="window.open('https://example.com/js')">Link</a>"#.into());
+    s.handle_key(key(KeyCode::Tab));
+    assert_eq!(
+        s.handle_key(key(KeyCode::Enter)),
+        HtmlPreviewOutcome::OpenUrl("https://example.com/direct".into())
+    );
+    assert_eq!(s.pending_script_url(), Some("https://example.com/js"));
+}
+
+#[test]
+fn rich_and_raw_search_spans_jump_once_and_yield_to_next_tab() {
+    use ratatui::style::Modifier;
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let area = Rect::new(0, 0, 70, 14);
+    let mut s = HtmlPreviewState::new(
+        None,
+        format!(
+            "<input><button>top</button><p>한<b>글</b> 한글</p>{}<p>한글</p>",
+            "<p>filler</p>".repeat(50)
+        ),
+    );
+    s.set_search_query("한글");
+    let (term, _, _) = draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 3);
+    assert_eq!(s.active_search_match(), Some(0));
+    let cells = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .filter(|c| c.modifier.contains(Modifier::REVERSED))
+        .collect::<Vec<_>>();
+    assert!(cells.len() >= 4);
+    assert_eq!(
+        cells
+            .iter()
+            .filter(|c| c.modifier.contains(Modifier::UNDERLINED))
+            .count(),
+        2
+    );
+    s.handle_key(key(KeyCode::Tab));
+    assert!(s.jump_to_prev_match());
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.active_search_match(), Some(2));
+    assert!(s.scroll_y() > 50);
+    s.set_scroll_y(3);
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.scroll_y(), 3);
+    s.handle_key(key(KeyCode::Tab));
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.scroll_y(), 0);
+    s.set_mode(HtmlPreviewMode::Raw);
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 2);
+    s.set_mode(HtmlPreviewMode::Rich);
+    s.set_search_query("");
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.active_search_match(), None);
+    s.session.focused_control = Some(0);
+    s.handle_key(key(KeyCode::Enter));
+    for c in ['/', 'n'] {
+        s.handle_key(key(KeyCode::Char(c)));
+    }
+    let (term, _, _) = draw_html(&mut s, area, &ctx);
+    assert!(buffer_text(term.backend().buffer()).contains("/n"));
+}
+
+#[cfg(feature = "html-graphics")]
+#[test]
+fn remeasurement_and_theme_change_force_new_placement() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let area = Rect::new(0, 0, 90, 14);
+    let mut s = HtmlPreviewState::new(
+        None,
+        r#"<svg width="120" height="400"><rect width="120" height="400" fill="var(--bar)"/></svg>"#
+            .into(),
+    );
+    let caps = TerminalGraphicsCaps {
+        protocol: TerminalImageProtocol::Kitty,
+        cell_px: (8, 16),
+        cell_px_exact: false,
+    };
+    let draw = |s: &mut HtmlPreviewState, theme: &SemanticStyles, caps| {
+        draw_html(
+            s,
+            area,
+            &HtmlRenderContext::new(theme).with_graphics_caps(caps),
+        )
+        .2
+        .remove(0)
+    };
+    let a = draw(&mut s, &semantic, caps);
+    let exact = TerminalGraphicsCaps {
+        cell_px_exact: true,
+        ..caps
+    };
+    let b = draw(&mut s, &semantic, exact);
+    let c = draw(&mut s, &SemanticStyles::new(editorial_light()), exact);
+    assert_ne!(a.cache_key, b.cache_key);
+    assert_ne!(b.cache_key, c.cache_key);
+    assert_ne!(b.payload, c.payload);
+}
+
+#[test]
+fn ascii_image_marker_leaves_the_scrollbar_column_clear() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let mut s = HtmlPreviewState::new(None, "<p><img alt='thumbnail'>끝</p>".repeat(40));
+    let (term, layout, _) = draw_html(&mut s, Rect::new(0, 0, 32, 12), &ctx);
+    assert_eq!(layout.scrollbar.x, layout.viewport.right());
+    let buf = term.backend().buffer();
+    assert!(buffer_text(buf).contains("[img: thumbnail]"));
+    for y in layout.scrollbar.top()..layout.scrollbar.bottom() {
+        assert_ne!(buf[(layout.scrollbar.x, y)].symbol(), " ");
+    }
+}
+
+#[test]
+fn search_recomputes_for_markdown_width_and_reload() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let mut s = HtmlPreviewState::new_markdown(None, "abc **def**".into());
+    s.set_search_query("abc def");
+    let area = Rect::new(0, 0, 80, 16);
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 1);
+    s.session = bitefoundry_html::HtmlViewSession::new(
+        None,
+        "<p>abc def abc def abc def abc def abc def</p>".into(),
+    );
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 5);
+    s.set_search_query("abc def abc def abc def abc def abc def");
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 1);
+    draw_html(&mut s, Rect::new(0, 0, 26, 16), &ctx);
+    assert_eq!(s.search_match_count(), 0);
+}
+
+#[cfg(feature = "html-js")]
+#[test]
+fn search_observes_dom_edits_and_mouse_script_requests() {
+    let semantic = SemanticStyles::new(midnight_dark());
+    let ctx = HtmlRenderContext::new(&semantic);
+    let area = Rect::new(0, 0, 90, 20);
+    let mut s=HtmlPreviewState::new(None,r#"<button onclick="document.getElementById('out').textContent='changed'; window.open('https://example.com/click')">Go</button><p id="out">start</p>"#.into());
+    s.set_search_query("changed");
+    let (_, layout, _) = draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 0);
+    assert_eq!(
+        s.handle_mouse_click(layout.viewport.x, layout.viewport.y, &layout),
+        HtmlPreviewOutcome::Toast("Script requested https://example.com/click".into())
+    );
+    draw_html(&mut s, area, &ctx);
+    assert_eq!(s.search_match_count(), 1);
 }

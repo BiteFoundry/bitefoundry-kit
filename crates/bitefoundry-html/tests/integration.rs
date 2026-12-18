@@ -82,7 +82,7 @@ fn integration_interactive_controls_without_js() {
     assert!(t0.contains("(●)"));
     assert!(t0.contains("( )"));
     assert!(t0.contains("[▾ US]"));
-    assert!(t0.contains("[🖼 Chart Preview]"));
+    assert!(t0.contains("[img: Chart Preview]"));
     assert!(t0.contains("│ Note: all changes are local."));
     assert!(t0.contains("let x = 42;"));
     assert!(t0.contains("• One"));
@@ -387,7 +387,7 @@ fn integration_data_image_uris_and_spoof_rejection() {
     assert!(r.graphics[0].image_bytes.starts_with(b"\x89PNG"));
     assert!(r.graphics[1].image_bytes.starts_with(b"\x89PNG"));
     let text = rendered_text(&r.lines);
-    assert!(text.contains("[🖼 Spoofed]"));
+    assert!(text.contains("[img: Spoofed]"));
 }
 
 #[test]
@@ -428,4 +428,171 @@ fn markdown_html_session_raw_toggle_and_serve_html() {
     assert!(served.starts_with("<!DOCTYPE html>"));
     assert!(served.contains("<title>Guide</title>"));
     assert!(served.contains("https://bitefoundry.dev"));
+}
+
+#[test]
+fn visible_plain_text_has_no_terminal_decorations() {
+    use bitefoundry_html::{render_html_plain_text, render_markdown_plain_text};
+    let html = r#"<style>.kpi b{display:block}.tag{display:inline-block}.secret{display:none}</style>
+    <h1>Report</h1><div class="kpi"><b>-1.56 MiB</b>Linux x64</div>
+    <div>82,384 lines<span class="tag">experimental</span></div><span class="secret">secret</span>
+    <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+    <blockquote>actual │ literal</blockquote><pre>let  x = 1;</pre><img alt="v0.3.0">"#;
+    let text = render_html_plain_text(html);
+    for keep in [
+        "-1.56 MiB\nLinux x64",
+        "82,384 lines experimental",
+        "A\tB",
+        "1\t2",
+        "actual │ literal",
+        "let  x = 1;",
+        "v0.3.0",
+    ] {
+        assert!(text.contains(keep), "{keep}: {text:?}");
+    }
+    for hidden in ["secret", "════", "▌", "│ actual"] {
+        assert!(!text.contains(hidden));
+    }
+    let mut session = HtmlViewSession::new(None, html.into());
+    let rich = rendered_text(&session.render(80, &HtmlTheme::dark(), false).lines);
+    assert!(
+        rich.contains("-1.56 MiB\nLinux x64") && rich.contains("82,384 lines experimental"),
+        "{rich}"
+    );
+    assert!(rich.contains("[img: v0.3.0]"));
+    let md = render_markdown_plain_text(
+        "# Title\n\n> actual │ literal\n\n~~~\nfoo  bar\n~~~\n\nA|B\n---|---\n1|2\n",
+    );
+    assert!(
+        md.contains("actual │ literal") && md.contains("foo  bar") && md.contains("1\t2"),
+        "{md:?}"
+    );
+    assert!(!md.contains("══") && !md.contains("▌") && !md.contains("│ actual"));
+}
+
+#[test]
+fn every_wrapped_line_activates_the_original_control() {
+    let mut s = HtmlViewSession::new(
+        None,
+        format!(
+            r#"<a href="https://example.com">{}end</a><textarea>{}</textarea>"#,
+            "link ".repeat(18),
+            "input ".repeat(14)
+        ),
+    );
+    let theme = HtmlTheme::dark();
+    let r = s.render(18, &theme, false);
+    assert_eq!(r.controls.len(), 2);
+    let end = r.controls[1].line;
+    assert!(end > 2);
+    for line in 0..end {
+        let r = s.render(18, &theme, false);
+        let w = r.lines[line].width();
+        assert!(w > 0);
+        assert_eq!(
+            s.click_at(line, 0),
+            [bitefoundry_html::HtmlEffect::OpenUrl(
+                "https://example.com".into()
+            )]
+        );
+        assert_eq!(s.focused_control, Some(0));
+    }
+    s.focus_next_control();
+    assert_eq!(s.focused_control, Some(1));
+    let r = s.render(18, &theme, false);
+    let end = r.lines.len();
+    let start = r.controls[1].line;
+    assert!(end > start + 2);
+    for line in start..end {
+        s.render(18, &theme, false);
+        s.click_at(line, 1);
+        assert!(s.editing_input.is_some());
+        assert_eq!(s.focused_control, Some(1));
+        s.finish_editing();
+    }
+}
+
+#[test]
+fn markdown_data_images_preserve_neighbors_table_and_alt() {
+    let src="data:image/svg+xml,%3Csvg%20width='60'%20height='18'%3E%3Crect%20width='60'%20height='18'%20fill='red'/%3E%3C/svg%3E";
+    let md=format!("left ![v0.3.0]({src}) mid ![second]({src}) right\n\n|A|B|\n|---|---|\n|![cell]({src})|other|\n\n![remote](https://example.com/i.png) ![spoof](data:image/png,%3Chtml%3E)");
+    let rendered = bitefoundry_html::render_markdown_document(&md, 70, &HtmlTheme::dark(), false);
+    let text = rendered_text(&rendered.lines);
+    for word in ["left", "mid", "right", "cell", "other", "remote", "spoof"] {
+        assert!(text.contains(word), "{word}: {text}");
+    }
+    #[cfg(feature = "graphics")]
+    {
+        assert_eq!(rendered.graphics.len(), 2, "{text}");
+        let (a, b) = (&rendered.graphics[0], &rendered.graphics[1]);
+        assert_eq!(a.alt.as_deref(), Some("v0.3.0"));
+        assert_ne!(a.node_id, b.node_id);
+        assert!(a.line_start + a.line_count <= b.line_start);
+    }
+    #[cfg(not(feature = "graphics"))]
+    assert!(rendered.graphics.is_empty() && text.contains("v0.3.0") && text.contains("second"));
+}
+
+#[cfg(feature = "graphics")]
+#[test]
+fn svg_uses_declarations_fallbacks_and_live_theme() {
+    use resvg::tiny_skia::Pixmap;
+    let mut s = HtmlViewSession::new(
+        None,
+        r##"<style>:root {--brand:var(--color);--color:#123456}</style>
+        <svg width="600" height="50" style="--local:#665544">
+        <rect width="100" height="50" fill="var(--brand,red)"/>
+        <rect x="100" width="100" height="50" fill="var(--local)"/>
+        <rect x="200" width="100" height="50" fill="var(--other,var(--missing,#ab1144))"/>
+        <rect x="300" width="100" height="50" fill="var(--unknown)"/>
+        <rect x="400" width="100" height="50" fill="var(--fg)"/>
+        </svg>"##
+            .into(),
+    );
+    let dark = HtmlTheme::dark();
+    let bytes = s.render(80, &dark, false).graphics[0].image_bytes.clone();
+    let pix = Pixmap::decode_png(&bytes).unwrap();
+    let rgb = |x| {
+        let p = pix.pixel(x, 10).unwrap();
+        ratatui_core::style::Color::Rgb(p.red(), p.green(), p.blue())
+    };
+    use ratatui_core::style::Color::Rgb;
+    assert_eq!(rgb(50), Rgb(0x12, 0x34, 0x56));
+    assert_eq!(rgb(150), Rgb(0x66, 0x55, 0x44));
+    assert_eq!(rgb(250), Rgb(0xab, 0x11, 0x44));
+    assert_eq!(rgb(350), dark.accent);
+    assert_eq!(rgb(450), dark.text);
+    let light = HtmlTheme::light();
+    let new = &s.render(80, &light, false).graphics[0];
+    assert_ne!(bytes, new.image_bytes);
+    let old_width = new.width_px;
+    assert!(s.render(18, &light, false).graphics[0].width_px < old_width);
+}
+
+#[test]
+fn wrapped_markdown_links_keep_their_destination_and_tab_order() {
+    let mut s = HtmlViewSession::new_markdown(
+        None,
+        format!(
+            "[{}](https://example.com/a) [next](https://example.com/b)",
+            "long label ".repeat(12)
+        ),
+    );
+    let theme = HtmlTheme::dark();
+    let r = s.render(17, &theme, false);
+    assert_eq!(r.controls.len(), 2);
+    let next = r.controls[1].clone();
+    assert!(next.line > 2);
+    assert_eq!(
+        s.click_at(1, 0),
+        [bitefoundry_html::HtmlEffect::OpenUrl(
+            "https://example.com/a".into()
+        )]
+    );
+    assert_eq!(
+        s.click_at(next.line, next.col_start),
+        [bitefoundry_html::HtmlEffect::OpenUrl(
+            "https://example.com/b".into()
+        )]
+    );
 }

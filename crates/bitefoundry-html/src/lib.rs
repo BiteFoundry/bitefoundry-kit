@@ -49,7 +49,10 @@ pub use scraper;
 
 #[cfg(feature = "graphics")]
 pub use canvas::CanvasSurface;
-pub use dom::{DomDocument, DomNode, DomNodeId, DomNodeKind, ElementData};
+pub use dom::{
+    render_html_plain_text, render_markdown_plain_text, DomDocument, DomNode, DomNodeId,
+    DomNodeKind, ElementData,
+};
 #[cfg(feature = "graphics")]
 pub use graphics::{decode_data_image_uri, rasterize_svg_to_png, DecodedDataUri, RasterizedImage};
 #[cfg(feature = "js")]

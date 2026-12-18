@@ -99,8 +99,9 @@ pub use html_preview::{
 };
 pub use image_preview::{
     clamp_zoom_pct, compute_image_viewport, crop_cache_key, draw_image_preview_modal,
-    render_image_preview_modal, ImagePreviewLayout, ImagePreviewOutcome, ImagePreviewState,
-    ImageRenderContext, ImageViewportGeometry, DEFAULT_ZOOM_PCT, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
-    ZOOM_STEP_PCT,
+    draw_image_preview_modal_with_options, render_image_preview_modal,
+    render_image_preview_modal_with_options, ImagePreviewLayout, ImagePreviewOutcome,
+    ImagePreviewState, ImageRenderContext, ImageRenderOptions, ImageViewportGeometry,
+    DEFAULT_ZOOM_PCT, MAX_ZOOM_PCT, MIN_ZOOM_PCT, ZOOM_STEP_PCT,
 };
 pub use pixel::{mask_pixel_cells, rect_contains, PixelLayerPlacement};
