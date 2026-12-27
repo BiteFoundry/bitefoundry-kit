@@ -77,9 +77,9 @@ impl GridCols {
     pub fn resolve_cols(self, tile_count: usize, cell_w: u32, cell_h: u32) -> usize {
         match self {
             Self::Auto => {
-                let ratio = f64::from(cell_h) / f64::from(cell_w.max(1));
-                let cols = (tile_count as f64 * ratio).sqrt().round() as usize;
-                cols.clamp(1, tile_count.max(1))
+                // Multiply first: dividing first can round an exact half down.
+                let squared = tile_count as f64 * f64::from(cell_h) / f64::from(cell_w.max(1));
+                (squared.sqrt().round() as usize).max(1)
             }
             Self::Fixed(cols) => cols.max(1),
         }
@@ -423,12 +423,13 @@ mod tests {
         }
         assert!(GridCols::from_usize(0).is_err());
 
-        // round(sqrt(n * h / w)), never more columns than tiles.
+        // round(sqrt(n * h / w)), at least 1 and not limited by the tile count.
         assert_eq!(GridCols::Auto.resolve_cols(4, 100, 100), 2);
         assert_eq!(GridCols::Auto.resolve_cols(12, 1240, 1754), 4);
         assert_eq!(GridCols::Auto.resolve_cols(6, 1920, 1080), 2);
         assert_eq!(GridCols::Auto.resolve_cols(100, 100, 100), 10);
-        assert_eq!(GridCols::Auto.resolve_cols(2, 10, 1000), 2);
+        assert_eq!(GridCols::Auto.resolve_cols(11, 880, 980), 4);
+        assert_eq!(GridCols::Auto.resolve_cols(2, 800, 3200), 3);
         assert_eq!(GridCols::Auto.resolve_cols(1, 1000, 10), 1);
         assert_eq!(GridCols::Auto.resolve_cols(0, 0, 10), 1);
         assert_eq!(GridCols::Fixed(9).resolve_cols(20, 100, 100), 9);
