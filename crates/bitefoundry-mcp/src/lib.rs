@@ -48,12 +48,17 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod args;
+pub mod catalog;
 pub mod error;
 pub mod protocol;
 pub mod server;
 pub mod tool;
 
 pub use args::Args;
+pub use catalog::{
+    assert_mcp_schema_portable, assert_tool_annotations_contract, check_mcp_schema_portable,
+    invalid_op_params_error, op_failed_error, OpCatalog, OpMode, OpSpec,
+};
 pub use error::{McpError, McpResult};
 pub use protocol::{
     error_response, error_response_with_data, negotiate_protocol_version,
