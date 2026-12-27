@@ -533,7 +533,8 @@ fn check_value(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
 ///
 /// Reports every problem, one per line: array-valued `"type"` (rejected by Gemini), names that are
 /// not `snake_case`, tool schemas without `"additionalProperties": false`, read-only tools marked
-/// destructive or confirm-gated, and examples that fail the catalog's own request validation.
+/// destructive or confirm-gated, and examples that fail the catalog's own request validation or
+/// the published `inputSchema` of the `<app>_inspect` / `<app>_edit` tool they call.
 pub fn check_mcp_schema_portable(tools: &[McpToolDef], catalog: &OpCatalog) -> Result<(), String> {
     let mut problems = Vec::new();
     for tool in tools {
@@ -567,10 +568,24 @@ pub fn check_mcp_schema_portable(tools: &[McpToolDef], catalog: &OpCatalog) -> R
             }
         }
         let example = &spec.full_request_example;
-        let resolved = match spec.mode {
-            OpMode::ReadOnly => catalog.validate_inspect_request(example).map(|s| vec![s]),
-            OpMode::BatchEdit | OpMode::StandaloneEdit => catalog.validate_edit_request(example),
+        let (tool_name, resolved) = match spec.mode {
+            OpMode::ReadOnly => (
+                format!("{}_inspect", catalog.app),
+                catalog.validate_inspect_request(example).map(|s| vec![s]),
+            ),
+            OpMode::BatchEdit | OpMode::StandaloneEdit => (
+                format!("{}_edit", catalog.app),
+                catalog.validate_edit_request(example),
+            ),
         };
+        match tools.iter().find(|tool| tool.name == tool_name) {
+            None => problems.push(format!("op '{label}': missing tool '{tool_name}'")),
+            Some(tool) => {
+                if let Err(err) = check_value(&tool.input_schema, example, &tool_name) {
+                    problems.push(format!("op '{label}': example violates inputSchema: {err}"));
+                }
+            }
+        }
         match resolved {
             Err(output) => problems.push(format!("op '{label}': bad example: {}", output.text)),
             Ok(specs) if !specs.iter().any(|s| std::ptr::eq(*s, spec)) => {
@@ -676,15 +691,28 @@ mod tests {
                 "read",
                 "List functions",
                 OpMode::ReadOnly,
+                // `path` XOR `params.prefix`: declaring `params` lets the root schema see it.
                 json!({
+                    "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "prefix": { "type": "string" }
+                        "params": { "type": "object" }
                     },
-                    "oneOf": [{ "required": ["path"] }, { "required": ["prefix"] }]
+                    "additionalProperties": false,
+                    "oneOf": [
+                        { "required": ["path"] },
+                        {
+                            "properties": { "params": { "required": ["prefix"] } },
+                            "required": ["params"]
+                        }
+                    ]
                 }),
-                no_params(),
-                json!({ "op": "functions", "prefix": "SU" }),
+                json!({
+                    "type": "object",
+                    "properties": { "prefix": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+                json!({ "op": "functions", "params": { "prefix": "SU" } }),
             ),
             OpSpec::new(
                 "table",
@@ -776,13 +804,55 @@ mod tests {
     }
 
     fn tools() -> Vec<McpToolDef> {
-        let schema = no_params();
+        let string = json!({ "type": "string" });
+        let help = json!({
+            "type": "object",
+            "properties": { "op": string, "action": string },
+            "additionalProperties": false
+        });
+        let inspect = json!({
+            "type": "object",
+            "properties": {
+                "op": string,
+                "action": string,
+                "path": string,
+                "dir": string,
+                "params": { "type": "object" }
+            },
+            "required": ["op"],
+            "additionalProperties": false
+        });
+        let edit = json!({
+            "type": "object",
+            "properties": {
+                "path": string,
+                "dir": string,
+                "output_path": string,
+                "ops": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": string,
+                            "action": string,
+                            "params": { "type": "object" }
+                        },
+                        "required": ["op"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["ops"],
+            "additionalProperties": false
+        });
         vec![
-            McpToolDef::read_only("xlsx_help", "Help", schema.clone()),
+            McpToolDef::read_only("xlsx_help", "Help", help),
+            McpToolDef::read_only("xlsx_inspect", "Inspect", inspect),
             McpToolDef::new(
                 "xlsx_edit",
                 "Edit",
-                schema,
+                edit,
                 ToolAnnotations::destructive().with_idempotent(false),
             ),
         ]
@@ -887,19 +957,12 @@ mod tests {
         );
         let listed = inspect(json!({ "op": "table", "action": "list", "path": "a", "params": {} }));
         assert_eq!(listed.unwrap().action.as_deref(), Some("list"));
-        assert!(inspect(json!({ "op": "functions", "path": "a" })).is_ok());
-        assert!(inspect(json!({ "op": "functions", "prefix": "SU" })).is_ok());
 
         fails(json!({ "op": "info" }), "missing required key 'path'");
         fails(json!({ "op": "info", "path": "" }), "below minLength 1");
         fails(
             json!({ "op": "info", "path": "a", "dir": "b" }),
             "unknown key 'dir'",
-        );
-        fails(json!({ "op": "functions" }), "no oneOf alternative matches");
-        fails(
-            json!({ "op": "functions", "path": "a", "prefix": "b" }),
-            "exactly one of these alternatives",
         );
         fails(json!({ "op": "table", "path": "a" }), "requires an action");
         fails(
@@ -908,6 +971,34 @@ mod tests {
         );
         fails(json!({ "path": "a" }), "'op' must be a non-empty string");
         fails(json!({ "op": "set", "path": "a" }), "call xlsx_edit");
+    }
+
+    #[test]
+    fn root_requirements_can_make_path_and_a_param_exclusive() {
+        let catalog = catalog();
+        let inspect = |args: Value| catalog.validate_inspect_request(&args);
+        for args in [
+            json!({ "op": "functions", "path": "a" }),
+            json!({ "op": "functions", "path": "a", "params": {} }),
+            json!({ "op": "functions", "params": { "prefix": "SU" } }),
+        ] {
+            assert_eq!(inspect(args).unwrap().op, "functions");
+        }
+        for (args, expected) in [
+            (
+                json!({ "op": "functions", "path": "a", "params": { "prefix": "SU" } }),
+                "exactly one of these alternatives",
+            ),
+            (json!({ "op": "functions" }), "no oneOf alternative matches"),
+            (
+                json!({ "op": "functions", "params": {} }),
+                "no oneOf alternative matches",
+            ),
+        ] {
+            let output = inspect(args.clone()).unwrap_err();
+            let err = error(&output);
+            assert!(message(err).contains(expected), "{args}: {err}");
+        }
     }
 
     #[test]
@@ -1059,14 +1150,14 @@ mod tests {
                 .contains("missing required key 'path'")
         );
         assert!(with_spec(|s| {
-            s.full_request_example = json!({ "op": "functions", "prefix": "SU" });
+            s.full_request_example = json!({ "op": "functions", "params": { "prefix": "SU" } });
         })
         .contains("example calls a different op"));
 
         let mut bad_tools = tools();
         bad_tools[0].name = "xlsx-help".into();
         bad_tools[0].requires_confirm = true;
-        bad_tools[1].input_schema = nullable;
+        bad_tools[2].input_schema = nullable;
         let problems = check_mcp_schema_portable(&bad_tools, &catalog()).unwrap_err();
         for expected in [
             "'xlsx-help': name is not snake_case",
@@ -1079,11 +1170,50 @@ mod tests {
     }
 
     #[test]
+    fn portability_check_validates_examples_against_the_published_tool_schema() {
+        // The catalog accepts both examples; only the tools' inputSchema forbids the root key.
+        let mut specs = sample_specs();
+        specs[0].root_requirements["properties"]["sheet"] = json!({ "type": "string" });
+        specs[0].full_request_example = json!({ "op": "info", "path": "a", "sheet": "S" });
+        let index = specs.last_mut().unwrap();
+        index.full_request_example =
+            json!({ "dir": "docs", "recursive": true, "ops": [{ "op": "index" }] });
+        let catalog = OpCatalog::new("xlsx", specs);
+        let [info, .., index] = catalog.specs() else {
+            unreachable!()
+        };
+        assert!(catalog
+            .validate_inspect_request(&info.full_request_example)
+            .is_ok());
+        assert!(catalog
+            .validate_edit_request(&index.full_request_example)
+            .is_ok());
+
+        let problems = check_mcp_schema_portable(&tools(), &catalog).unwrap_err();
+        let problems: Vec<&str> = problems.lines().collect();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("op 'info'"));
+        assert!(problems[0].contains("xlsx_inspect: unknown key 'sheet'"));
+        assert!(problems[1].contains("op 'index'"));
+        assert!(problems[1].contains("xlsx_edit: unknown key 'recursive'"));
+    }
+
+    #[test]
+    fn portability_check_reports_missing_tools() {
+        let problems = check_mcp_schema_portable(&tools()[..1], &catalog()).unwrap_err();
+        assert_eq!(problems.lines().count(), catalog().specs().len());
+        assert!(problems.contains("op 'info': missing tool 'xlsx_inspect'"));
+        assert!(problems.contains("op 'table/create': missing tool 'xlsx_edit'"));
+        assert!(problems.contains("op 'index': missing tool 'xlsx_edit'"));
+    }
+
+    #[test]
     fn annotations_contract_ignores_order() {
         assert_tool_annotations_contract(
             &tools(),
             &[
                 ("xlsx_help", true, false, Some(true), false),
+                ("xlsx_inspect", true, false, Some(true), false),
                 ("xlsx_edit", false, true, Some(false), false),
             ],
         );
@@ -1096,6 +1226,7 @@ mod tests {
             &tools(),
             &[
                 ("xlsx_help", true, false, Some(true), false),
+                ("xlsx_inspect", true, false, Some(true), false),
                 ("xlsx_edit", false, true, Some(false), true),
             ],
         );
