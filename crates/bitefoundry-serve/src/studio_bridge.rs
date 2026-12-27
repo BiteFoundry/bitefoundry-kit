@@ -14,7 +14,10 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, PoisonError, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, RwLock, TryLockError,
+    },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
@@ -47,7 +50,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Longer than [`GOTO_TIMEOUT`], so the Studio's own answer arrives first.
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+/// How often `GET /api/selection` retries while the TUI is updating the snapshot.
+const SELECTION_RETRY: Duration = Duration::from_millis(5);
 
 /// What the Studio currently shows, as returned by `GET /api/selection`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -64,24 +68,41 @@ pub struct SelectionSnapshot {
 pub type SharedSelection = Arc<RwLock<SelectionSnapshot>>;
 
 /// A `POST /api/goto` waiting for the TUI. Dropping it unanswered rejects the request.
+///
+/// It can expire while queued, so check [`is_active`](Self::is_active) right before navigating.
 #[derive(Debug)]
 pub struct GotoRequest {
     /// JSON body as sent by the client.
     pub payload: Value,
     reply: oneshot::Sender<Result<Value, ApiError>>,
+    closing: Arc<AtomicBool>,
 }
 
 impl GotoRequest {
-    /// Answers `200 OK` with `body`; call only once the cursor or view has actually moved.
+    /// Whether the client still waits for this request. `false` once it timed out or disconnected,
+    /// or its bridge was rotated or dropped; discard the request then instead of navigating.
+    pub fn is_active(&self) -> bool {
+        !self.closing.load(Ordering::SeqCst) && !self.reply.is_closed()
+    }
+
+    /// Answers `200 OK` with `body`; call only once the cursor or view has actually moved. Does
+    /// nothing if the request is no longer [active](Self::is_active).
     pub fn accept(self, body: Value) {
-        let _ = self.reply.send(Ok(body));
+        self.answer(Ok(body));
     }
 
     /// Declines with one machine-readable reason, which becomes the JSON error `code`: `404` for
     /// `not_found`, `400` for `invalid_target`, and `409` for state such as `dirty`,
-    /// `active_interaction` or `editing_story`.
+    /// `active_interaction` or `editing_story`. Does nothing if the request is no longer
+    /// [active](Self::is_active).
     pub fn reject(self, reason: &str) {
-        let _ = self.reply.send(Err(goto_error(reason)));
+        self.answer(Err(goto_error(reason)));
+    }
+
+    fn answer(self, result: Result<Value, ApiError>) {
+        if self.is_active() {
+            let _ = self.reply.send(result);
+        }
     }
 }
 
@@ -125,6 +146,8 @@ pub struct StudioBridge {
     registry: PathBuf,
     registration: PathBuf,
     instance_id: String,
+    /// Set first on drop: queued requests expire and handlers stop waiting for the TUI.
+    closing: Arc<AtomicBool>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -134,7 +157,8 @@ impl StudioBridge {
     /// for `file_path`.
     ///
     /// `on_goto` runs on the server thread and must not block: forward the request into the TUI's
-    /// event channel and answer it there with [`GotoRequest::accept`] or [`GotoRequest::reject`].
+    /// event channel and answer it there with [`GotoRequest::accept`] or [`GotoRequest::reject`],
+    /// or discard it if it is no longer [active](GotoRequest::is_active).
     pub fn start(
         app: &str,
         file_path: &Path,
@@ -180,11 +204,15 @@ impl StudioBridge {
             StudioBridgeError::Registration(format!("{}: {err}", registry.display()))
         })?;
 
+        let closing = Arc::new(AtomicBool::new(false));
         let router = Router::new()
-            .route("/api/selection", get(get_selection).with_state(selection))
+            .route(
+                "/api/selection",
+                get(get_selection).with_state((selection, closing.clone())),
+            )
             .route(
                 "/api/goto",
-                post(post_goto_route).with_state(on_goto.clone()),
+                post(post_goto_route).with_state((on_goto.clone(), closing.clone())),
             );
         let (stop, stopped) = oneshot::channel();
         let (ready, started) = mpsc::channel();
@@ -201,6 +229,7 @@ impl StudioBridge {
             registration: registry.join(format!("{prefix}{instance_id}.json")),
             registry,
             instance_id: instance_id.clone(),
+            closing,
             stop: Some(stop),
             thread: Some(thread),
         };
@@ -224,6 +253,7 @@ impl StudioBridge {
 
 impl Drop for StudioBridge {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::SeqCst);
         cleanup_owned_state_file::<Registration, _>(&self.registration, &self.instance_id, |r| {
             &r.instance_id
         });
@@ -279,13 +309,29 @@ fn run_server(router: Router, stopped: oneshot::Receiver<()>, ready: &mpsc::Send
     });
 }
 
-async fn get_selection(State(selection): State<SharedSelection>) -> Json<SelectionSnapshot> {
-    let snapshot = selection.read().unwrap_or_else(PoisonError::into_inner);
-    Json(snapshot.clone())
+/// Never blocks on the lock: the TUI may hold it while it waits for this thread to shut down.
+async fn get_selection(
+    State((selection, closing)): State<(SharedSelection, Arc<AtomicBool>)>,
+) -> Result<Json<SelectionSnapshot>, ApiError> {
+    loop {
+        match selection.try_read() {
+            Ok(snapshot) => return Ok(Json(snapshot.clone())),
+            Err(TryLockError::Poisoned(err)) => return Ok(Json(err.into_inner().clone())),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if closing.load(Ordering::SeqCst) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "studio_closing",
+                "Studio is closing this file",
+            ));
+        }
+        tokio::time::sleep(SELECTION_RETRY).await;
+    }
 }
 
 async fn post_goto_route(
-    State(on_goto): State<GotoHandler>,
+    State((on_goto, closing)): State<(GotoHandler, Arc<AtomicBool>)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
@@ -293,7 +339,11 @@ async fn post_goto_route(
     let payload = serde_json::from_slice(&body)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
     let (reply, answer) = oneshot::channel();
-    on_goto(GotoRequest { payload, reply });
+    on_goto(GotoRequest {
+        payload,
+        reply,
+        closing,
+    });
     match tokio::time::timeout(GOTO_TIMEOUT, answer).await {
         Ok(Ok(result)) => result.map(Json),
         Ok(Err(_)) => Err(goto_error("studio_closing")),
@@ -386,6 +436,9 @@ pub enum StudioClientError {
         code: String,
         message: String,
     },
+    /// A Studio is running but its answer could not be read or understood.
+    #[error("studio_response_error: {reason}")]
+    Response { reason: String },
     #[error("cannot read Studio registrations in {dir}: {reason}")]
     Registry { dir: String, reason: String },
 }
@@ -401,8 +454,9 @@ pub fn post_goto(app: &str, path: &Path, payload: &Value) -> Result<Value, Studi
     call_studio(&registry_dir(), app, path, "POST", "/api/goto", &body)
 }
 
-/// Tries matching registrations, most recently active first. One left behind by a crashed Studio
-/// is skipped: its port refuses, or belongs to a process that does not know the token.
+/// Tries matching registrations, most recently active first. One whose Studio is gone is skipped:
+/// its port refuses, closes without an answer, or belongs to a process that does not speak HTTP or
+/// know the token. Any other failure comes from a running Studio and is returned.
 fn call_studio<T: DeserializeOwned>(
     registry: &Path,
     app: &str,
@@ -419,30 +473,51 @@ fn call_studio<T: DeserializeOwned>(
         }
     })?;
     for registration in registrations {
-        let Some((status, response)) = send_request(&registration, method, route, body)
-            .ok()
-            .and_then(|raw| parse_response(&raw))
-        else {
-            continue;
+        let raw = match send_request(&registration, method, route, body) {
+            Ok(raw) if raw.starts_with(b"HTTP/1.") => raw,
+            Ok(_) => continue,
+            Err(err) if is_disconnect(&err) => continue,
+            Err(err) => return Err(response_error(format!("no answer: {err}"))),
         };
-        if status == 200 {
-            if let Ok(value) = serde_json::from_slice(&response) {
-                return Ok(value);
-            }
-        } else if status != 401 {
-            if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(&response) {
-                return Err(StudioClientError::Rejected {
-                    status,
-                    code: envelope.error.code,
-                    message: envelope.error.message,
-                });
-            }
+        let Some((status, response)) = parse_response(&raw) else {
+            return Err(response_error("incomplete or malformed HTTP response"));
+        };
+        if status == 401 {
+            continue;
         }
+        if status == 200 {
+            return serde_json::from_slice(&response)
+                .map_err(|err| response_error(format!("unexpected JSON: {err}")));
+        }
+        return Err(match serde_json::from_slice::<ErrorEnvelope>(&response) {
+            Ok(envelope) => StudioClientError::Rejected {
+                status,
+                code: envelope.error.code,
+                message: envelope.error.message,
+            },
+            Err(_) => response_error(format!("HTTP status {status}")),
+        });
     }
     Err(StudioClientError::NoActiveStudio {
         app: app.to_string(),
         path: file_path,
     })
+}
+
+fn response_error(reason: impl Into<String>) -> StudioClientError {
+    StudioClientError::Response {
+        reason: reason.into(),
+    }
+}
+
+fn is_disconnect(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 fn find_registrations(
@@ -496,8 +571,11 @@ fn send_request(
     );
     stream.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
-    stream.take(MAX_RESPONSE_BYTES).read_to_end(&mut raw)?;
-    Ok(raw)
+    match stream.read_to_end(&mut raw) {
+        // An answer that broke off is not the same as no answer; `parse_response` judges it.
+        Err(err) if raw.is_empty() => Err(err),
+        _ => Ok(raw),
+    }
 }
 
 /// Splits a complete HTTP/1.x response into its status and decoded body.
@@ -542,8 +620,8 @@ fn decode_chunked(mut rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Shortens `selection.text_preview` until the compact JSON of `response` fits `max_chars`, so MCP
-/// output limits never cut coordinates. Other fields stay as they are, even if they exceed the limit
-/// on their own.
+/// output limits never cut coordinates. If even an empty preview is too long, the key is removed.
+/// Other fields stay as they are, even if they exceed the limit on their own.
 pub fn trim_text_preview(response: &mut Value, max_chars: usize) {
     let mut excess = response
         .to_string()
@@ -558,7 +636,15 @@ pub fn trim_text_preview(response: &mut Value, max_chars: usize) {
     }
     excess += 1; // for the ellipsis
     while excess > 0 {
-        let Some(removed) = preview.pop() else { return };
+        let Some(removed) = preview.pop() else {
+            // An excess of 1 is only the ellipsis: the empty preview itself fits.
+            if excess > 1 {
+                if let Some(Value::Object(selection)) = response.get_mut("selection") {
+                    selection.remove("text_preview");
+                }
+            }
+            return;
+        };
         excess = excess.saturating_sub(match removed {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
             '\0'..='\u{1f}' => 6,
@@ -726,10 +812,83 @@ mod tests {
 
         let mut impossible = full.clone();
         trim_text_preview(&mut impossible, 10);
-        assert_eq!(impossible["selection"]["text_preview"], "");
         assert_eq!(
-            impossible["selection"]["active"],
-            full["selection"]["active"]
+            impossible["selection"],
+            json!({ "active": full["selection"]["active"] })
         );
+    }
+
+    #[test]
+    fn preview_key_is_dropped_when_only_the_coordinates_fit() {
+        let len = |value: &Value| value.to_string().chars().count();
+        let mut coordinates = json!({ "app": "xlsx", "selection": { "active": "" } });
+        let padding = "A".repeat(139 - len(&coordinates));
+        coordinates["selection"]["active"] = json!(padding);
+        assert_eq!(len(&coordinates), 139);
+        let mut full = coordinates.clone();
+        full["selection"]["text_preview"] = json!("some text");
+
+        for limit in [139, 151, 156] {
+            let mut trimmed = full.clone();
+            trim_text_preview(&mut trimmed, limit);
+            assert_eq!(trimmed, coordinates, "{limit}");
+        }
+        for (limit, preview) in [(157, ""), (158, "…"), (159, "s…")] {
+            let mut trimmed = full.clone();
+            trim_text_preview(&mut trimmed, limit);
+            assert_eq!(trimmed["selection"]["text_preview"], preview, "{limit}");
+            assert_eq!(len(&trimmed), limit);
+        }
+    }
+
+    #[test]
+    fn a_broken_answer_from_a_running_server_is_not_no_active_studio() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = temp.path().join("registry");
+        let file = temp.path().join("a.docx");
+        secure_private_dir(&registry).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (prefix, file_path) = registration_key("docx", &file);
+        let json = serde_json::to_vec(&Registration {
+            pid: 1,
+            instance_id: "fake".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            token: "t".to_string(),
+            file_path,
+        })
+        .unwrap();
+        write_secret_file_atomic(&registry.join(format!("{prefix}fake.json")), &json).unwrap();
+
+        for (answer, expected) in [
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{}",
+                "studio_response_error",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]",
+                "studio_response_error",
+            ),
+            (
+                "HTTP/1.1 413 Too Large\r\n\r\ntoo large",
+                "studio_response_error",
+            ),
+            ("SSH-2.0-OpenSSH\r\n", "no_active_studio"),
+            ("", "no_active_studio"),
+        ] {
+            let error = thread::scope(|scope| {
+                let client = scope.spawn(|| select(&registry, &file).unwrap_err());
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+                drop(stream);
+                client.join().unwrap().to_string()
+            });
+            assert!(error.starts_with(expected), "{answer:?}: {error}");
+        }
     }
 }
