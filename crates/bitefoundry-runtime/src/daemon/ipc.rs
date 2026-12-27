@@ -11,13 +11,12 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
 };
 
-use crate::util::{canonicalize_existing_ancestor, hex_encode};
+pub use crate::secret_file::dir_short_hash;
 
 /// Default timeout for short one-shot IPC roundtrips (status, nudge, shutdown).
 pub const DEFAULT_IPC_CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
@@ -185,23 +184,6 @@ impl AsyncWrite for IpcStream {
             IpcStream::PipeClient(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
-}
-
-/// Computes a stable 12-character hex hash of `dir` after canonicalizing its existing ancestor.
-pub fn dir_short_hash(dir: &Path) -> String {
-    let canonical = canonicalize_existing_ancestor(dir);
-    let mut hasher = Sha256::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        hasher.update(canonical.as_os_str().as_bytes());
-    }
-    #[cfg(not(unix))]
-    {
-        hasher.update(canonical.to_string_lossy().as_bytes());
-    }
-    let digest = hex_encode(hasher.finalize());
-    digest[..12].to_string()
 }
 
 fn path_byte_len(path: &Path) -> usize {

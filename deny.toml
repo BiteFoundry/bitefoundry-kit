@@ -21,6 +21,8 @@ allow = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
 ]
+# `notify` (file watching in `bitefoundry-runtime`'s `studio-watch`) is the only CC0-1.0 crate.
+exceptions = [{ allow = ["CC0-1.0"], crate = "notify" }]
 
 [bans]
 multiple-versions = "warn"

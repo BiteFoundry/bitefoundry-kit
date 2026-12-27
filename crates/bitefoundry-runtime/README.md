@@ -11,6 +11,8 @@ Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps (`atlassian`, 
 - **`tls`** (`tls` feature, optional; `tls-ws` adds WebSocket `rustls::ClientConfig`): Corporate/custom extra PEM CA loading (app-specific `*_EXTRA_CA_PEM` file path or inline PEM, plus `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` fallbacks), per-certificate `rustls::RootCertStore` usability validation with warn-once skipping, `CaReport` diagnostics for `doctor`, unknown-issuer detection (`is_unknown_issuer`), and actionable recovery hints (`tls_trust_hint`).
 - **`sync`** (`sync` feature, optional): Lock-free `SyncSharedState` (idle clock, `activity_seq`, auth-expiry pause, `WindowFocusState`), exponential jittered `ErrorBackoffState`, `idle_multiplier` (`1x` / `4x` / `10x`), `PeriodicBackoffTracker`, and generic per-endpoint `EndpointCircuitBreaker<K>` (`Closed` / `Open` / `HalfOpen`, `parse_retry_after_secs`).
 - **`cli`** (`cli` feature, optional): Adaptive single/multi-thread Tokio runtime selection (`needs_multi_thread_runtime`, `run_with_adaptive_runtime` with 8 MiB Windows debug stack guard), fast-path version/help inspection (`try_fast_help_or_version`), structured `JsonErrorEnvelope`, and inline/file/stdin (`-`) text arguments (`read_text_input`, `read_required_text_input`).
+- **`live_watch`** (`studio-watch` feature, optional, independent of `daemon`): `LiveWatcher` watches a file's parent directory through `notify` (120 ms debounce, 150 ms `FileStamp` polling when the OS watcher cannot start), and `ExternalChangeTracker` tells external edits from the app's own saves byte for byte, keeping "ignore this version" separate from the save-conflict baseline.
+- **`secret_file`** (`daemon` or `studio-watch` feature): `write_secret_file_atomic` (`0600`), `cleanup_owned_state_file`, `ensure_parent`, and `dir_short_hash` for plain paths.
 
 ## Cargo Features
 
@@ -22,6 +24,7 @@ Shared runtime infrastructure for BiteFoundry Rust CLI & TUI apps (`atlassian`, 
 | `tls-ws` | No | Extends `tls` with `websocket_tls_config()` (`rustls-native-certs` + `webpki-roots`) |
 | `sync` | No | Enables adaptive sync state, error/idle backoff, and generic circuit breaker (`bitefoundry_runtime::sync`) |
 | `cli` | No | Enables CLI runtime selection, fast version/help check, and `JsonErrorEnvelope` (`bitefoundry_runtime::cli`) |
+| `studio-watch` | No | Enables live file watching and shared secret-file helpers without `daemon` (`bitefoundry_runtime::live_watch`, `bitefoundry_runtime::secret_file`) |
 
 ## License
 
