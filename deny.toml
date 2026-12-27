@@ -3,6 +3,8 @@ version = 2
 ignore = [
     # chrono is marked unmaintained (not a security vulnerability); tracked for future chrono -> jiff migration.
     "RUSTSEC-2026-0543",
+    # zbus 4.4.0 D-Bus unknown header field DoS (fixed in zbus >=5.18/6.0); keyring 3.6.3 and secret-service 4.0.0 still pin zbus = "^4".
+    "RUSTSEC-2026-0724",
 ]
 
 [licenses]
