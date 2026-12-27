@@ -20,6 +20,7 @@
 //! ```
 
 pub mod cache;
+pub mod contact_sheet;
 pub mod halfblock;
 pub mod kitty;
 pub mod pixel_layer;
@@ -32,6 +33,10 @@ pub mod typography;
 pub mod win_console;
 
 pub use cache::DecodedImageCache;
+pub use contact_sheet::{
+    encode_banded_png_rgba, encode_contact_sheet_rgba, encode_contact_sheet_streaming,
+    ContactSheetLayout, ContactSheetOptions, GridCols, DEFAULT_BAND_BUDGET_BYTES,
+};
 pub use halfblock::{
     compute_halfblock_dims, compute_pixel_fit_for_protocol, halfblock_lines_to_ansi,
     render_halfblocks_rgba,
