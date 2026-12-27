@@ -24,7 +24,7 @@
 //! ```
 
 use std::{
-    fs, io,
+    fs, io, mem,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
@@ -33,7 +33,7 @@ use std::{
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::{util::canonicalize_existing_ancestor, watch::FileStamp};
+use crate::watch::FileStamp;
 
 /// How long events are collected after the first one before a change is reported.
 pub const DEBOUNCE: Duration = Duration::from_millis(120);
@@ -55,22 +55,28 @@ impl LiveWatcher {
     /// Watches `path` and calls `on_change` on a background thread after each burst of changes.
     ///
     /// The parent directory is watched, so a save that renames a temporary file over `path` keeps
-    /// being seen. If the OS watcher cannot start, the file's [`FileStamp`] is polled every
+    /// being seen. If `path` is a symlink, both the link and the file it currently leads to are
+    /// watched. Where the OS watcher cannot be used, the file's [`FileStamp`] is polled every
     /// [`POLL_INTERVAL`] instead. Fails only when the thread cannot be created.
     pub fn spawn(path: &Path, on_change: impl FnMut() + Send + 'static) -> io::Result<Self> {
-        let path = canonicalize_existing_ancestor(path);
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let (signals, received) = mpsc::channel();
-        let watcher = watch_parent(&path, signals.clone()).ok();
-        let polling = watcher.is_none();
+        let mut watches = Watches {
+            path: path.clone(),
+            active: Vec::new(),
+            signals: signals.clone(),
+        };
+        let polling = watches.refresh().is_err();
         let stamp = FileStamp::capture(&path);
         thread::Builder::new()
             .name("live-watch".to_string())
-            .spawn(move || match watcher {
-                Some(watcher) => {
-                    report_events(&received, on_change);
-                    drop(watcher);
+            .spawn(move || {
+                if polling {
+                    drop(watches);
+                    poll_stamps(&received, &path, stamp, on_change);
+                } else {
+                    report_events(&received, watches, on_change);
                 }
-                None => poll_stamps(&received, &path, stamp, on_change),
             })?;
         Ok(Self { signals, polling })
     }
@@ -85,6 +91,56 @@ impl Drop for LiveWatcher {
     /// Signals the thread without joining it: `on_change` may be waiting on the dropping thread.
     fn drop(&mut self) {
         let _ = self.signals.send(Signal::Stop);
+    }
+}
+
+/// OS watchers for `path` and, while it is a symlink, for everything it leads through.
+struct Watches {
+    path: PathBuf,
+    active: Vec<(PathBuf, RecommendedWatcher)>,
+    signals: Sender<Signal>,
+}
+
+impl Watches {
+    /// Watches where the links lead now, and checks again afterwards in case one was replaced
+    /// before its watcher started. Watchers that are still needed keep running.
+    fn refresh(&mut self) -> notify::Result<()> {
+        loop {
+            let chain = link_chain(&self.path)?;
+            if self.active.iter().map(|(path, _)| path).eq(&chain) {
+                return Ok(());
+            }
+            let mut old = mem::take(&mut self.active);
+            for path in chain {
+                let watcher = match old.iter().position(|(watched, _)| *watched == path) {
+                    Some(index) => old.swap_remove(index).1,
+                    None => watch_parent(&path, self.signals.clone())?,
+                };
+                self.active.push((path, watcher));
+            }
+        }
+    }
+}
+
+/// `path` itself, then each symlink target up to the final file, which may not exist.
+fn link_chain(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut chain = Vec::new();
+    let mut next = path.to_path_buf();
+    loop {
+        let (Some(dir), Some(name)) = (next.parent(), next.file_name()) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let dir = fs::canonicalize(dir)?;
+        let entry = dir.join(name);
+        if chain.contains(&entry) {
+            return Ok(chain); // a link cycle
+        }
+        let target = fs::read_link(&entry);
+        chain.push(entry);
+        match target {
+            Ok(target) => next = dir.join(target),
+            Err(_) => return Ok(chain),
+        }
     }
 }
 
@@ -108,7 +164,7 @@ fn watch_parent(path: &Path, signals: Sender<Signal>) -> notify::Result<Recommen
     Ok(watcher)
 }
 
-fn report_events(received: &Receiver<Signal>, mut on_change: impl FnMut()) {
+fn report_events(received: &Receiver<Signal>, mut watches: Watches, mut on_change: impl FnMut()) {
     while let Ok(Signal::Changed) = received.recv() {
         let until = Instant::now() + DEBOUNCE;
         loop {
@@ -117,6 +173,12 @@ fn report_events(received: &Receiver<Signal>, mut on_change: impl FnMut()) {
                 Err(RecvTimeoutError::Timeout) => break,
                 Ok(Signal::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             }
+        }
+        // Before reporting, so that edits made after the app reads the file are seen.
+        if watches.refresh().is_err() {
+            let stamp = FileStamp::capture(&watches.path);
+            on_change();
+            return poll_stamps(received, &watches.path, stamp, on_change);
         }
         on_change();
     }
@@ -128,7 +190,9 @@ fn poll_stamps(
     mut last: Option<FileStamp>,
     mut on_change: impl FnMut(),
 ) {
-    while let Err(RecvTimeoutError::Timeout) = received.recv_timeout(POLL_INTERVAL) {
+    while let Ok(Signal::Changed) | Err(RecvTimeoutError::Timeout) =
+        received.recv_timeout(POLL_INTERVAL)
+    {
         let now = FileStamp::capture(path);
         if now.is_some() && now != last {
             last = now;
@@ -174,15 +238,17 @@ impl ExternalChangeTracker {
     /// Reads the whole file, so call it when [`LiveWatcher`] reports a change rather than on every
     /// frame. A file that is missing or cannot be read right now counts as unchanged.
     pub fn has_external_change(&mut self) -> bool {
-        self.observed = fs::read(&self.path)
-            .ok()
-            .filter(|now| *now != self.saved && self.ignored.as_ref() != Some(now));
+        let now = fs::read(&self.path).ok();
+        if now.is_some() && now != self.ignored {
+            self.ignored = None; // the dismissed version is gone; its return is a new change
+        }
+        self.observed = now.filter(|now| *now != self.saved && self.ignored.as_ref() != Some(now));
         self.observed.is_some()
     }
 
-    /// Dismisses the version last reported by [`has_external_change`](Self::has_external_change).
-    /// Any other external version is reported again, and [`save_conflicts`](Self::save_conflicts)
-    /// is unaffected.
+    /// Dismisses the version last reported by [`has_external_change`](Self::has_external_change),
+    /// until `has_external_change` sees other content in the file. Any other external version is
+    /// reported again, and [`save_conflicts`](Self::save_conflicts) is unaffected.
     pub fn keep_my_edits(&mut self) {
         if let Some(observed) = self.observed.take() {
             self.ignored = Some(observed);
@@ -327,6 +393,74 @@ mod tests {
         tracker.record_loaded_or_saved_bytes("v4");
         assert!(!tracker.has_external_change());
         assert!(!tracker.save_conflicts());
+    }
+
+    #[test]
+    fn a_dismissed_version_is_reported_again_after_the_file_changed_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "A").unwrap();
+        let mut tracker = ExternalChangeTracker::new(&path, "A");
+
+        fs::write(&path, "B").unwrap();
+        assert!(tracker.has_external_change());
+        tracker.keep_my_edits();
+        assert!(!tracker.has_external_change());
+
+        fs::write(&path, "A").unwrap();
+        assert!(!tracker.has_external_change());
+        fs::write(&path, "B").unwrap();
+        assert!(tracker.has_external_change());
+        assert!(tracker.save_conflicts());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn follows_a_symlink_that_is_atomically_replaced() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = |name: &str| {
+            let sub = dir.path().join(name);
+            fs::create_dir(&sub).unwrap();
+            let file = sub.join(format!("{name}.txt"));
+            fs::write(&file, name).unwrap();
+            file
+        };
+        let (old, new) = (target("old"), target("new"));
+        let link = dir.path().join("link.txt");
+        symlink(&old, &link).unwrap();
+        let (watcher, rx) = watch(&link);
+        assert!(!watcher.is_polling());
+        let settle = || while rx.recv_timeout(DEBOUNCE * 3).is_ok() {};
+
+        replace(&old, "saved through the first target");
+        rx.recv_timeout(WAIT).expect("first target");
+        settle();
+
+        let relink = |to: &Path| {
+            let tmp = dir.path().join("link.tmp");
+            symlink(to, &tmp).unwrap();
+            fs::rename(&tmp, &link).unwrap();
+        };
+        relink(&new);
+        rx.recv_timeout(WAIT).expect("link replaced");
+        settle();
+        for version in ["two", "three"] {
+            replace(&new, version);
+            rx.recv_timeout(WAIT).expect(version);
+            settle();
+        }
+        fs::write(&old, "no longer open").unwrap();
+        assert!(rx.recv_timeout(DEBOUNCE * 3).is_err());
+
+        // A target directory that does not exist yet cannot be watched, so it is polled.
+        let later = dir.path().join("later").join("a.txt");
+        relink(&later);
+        rx.recv_timeout(WAIT).expect("link to a missing directory");
+        settle();
+        fs::create_dir(later.parent().unwrap()).unwrap();
+        fs::write(&later, "created").unwrap();
+        rx.recv_timeout(WAIT).expect("target created");
     }
 
     #[test]

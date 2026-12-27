@@ -263,3 +263,92 @@ fn drop_is_quick_with_a_stalled_client_and_an_unanswered_goto() {
         Err(StudioClientError::NoActiveStudio { .. })
     ));
 }
+
+#[test]
+fn queued_goto_expires_when_the_bridge_rotates() {
+    let (old, new) = (document("goto-old.xlsx"), document("goto-new.xlsx"));
+    let (events, tui) = mpsc::channel::<GotoRequest>();
+    let bridge = StudioBridge::start("xlsx", &old, selection("old"), move |request| {
+        let _ = events.send(request);
+    })
+    .unwrap();
+    let send_goto = |path: &Path| {
+        let path = path.to_path_buf();
+        thread::spawn(move || post_goto("xlsx", &path, &json!({})))
+    };
+    let old_client = send_goto(&old);
+    let queued = tui.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(queued.is_active());
+
+    let _bridge = bridge.rotate(&new, selection("new")).unwrap();
+    assert!(!queued.is_active());
+    queued.accept(json!({ "ok": true }));
+    assert!(old_client.join().unwrap().is_err());
+
+    let new_client = send_goto(&new);
+    let request = tui.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(request.is_active());
+    request.accept(json!({ "ok": true }));
+    assert_eq!(new_client.join().unwrap(), Ok(json!({ "ok": true })));
+}
+
+#[test]
+fn queued_goto_expires_when_the_client_was_told_studio_busy() {
+    let path = document("goto-timeout.xlsx");
+    let (events, tui) = mpsc::channel::<GotoRequest>();
+    let _bridge = StudioBridge::start("xlsx", &path, selection("x"), move |request| {
+        let _ = events.send(request);
+    })
+    .unwrap();
+    let error = post_goto("xlsx", &path, &json!({})).unwrap_err();
+    assert!(error.to_string().starts_with("studio_busy"), "{error}");
+    let queued = tui.try_recv().unwrap();
+    assert!(!queued.is_active());
+    queued.reject("dirty");
+}
+
+#[test]
+fn closing_does_not_wait_for_a_selection_lock_held_by_the_caller() {
+    let (old, new) = (document("lock-old.xlsx"), document("lock-new.xlsx"));
+    let shared = selection("x");
+    let start = || StudioBridge::start("xlsx", &old, shared.clone(), |_| {}).unwrap();
+    let rotate: fn(StudioBridge, &Path) = |bridge, new| {
+        bridge.rotate(new, selection("new")).unwrap();
+    };
+    let close: fn(StudioBridge, &Path) = |bridge, _| drop(bridge);
+
+    for stop in [rotate, close] {
+        let bridge = start();
+        let registration = registrations(&old).remove(0).1;
+        let port = registration["port"].as_u64().unwrap() as u16;
+        let _writing = shared.write().unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            client,
+            "GET /api/selection HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {}\r\n\r\n",
+            registration["token"].as_str().unwrap()
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        // On another thread, so that a deadlock fails the test instead of hanging it.
+        let (done, finished) = mpsc::channel();
+        let new = new.clone();
+        thread::spawn(move || {
+            stop(bridge, &new);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_millis(200))
+            .expect("closing must not wait for the selection lock");
+    }
+}
+
+#[test]
+fn selection_larger_than_64_mib_is_read_completely() {
+    let path = document("large.xlsx");
+    let text = "x".repeat(64 * 1024 * 1024 + 1);
+    let _bridge = start(&path, &text);
+    assert!(preview(&path) == text);
+}
