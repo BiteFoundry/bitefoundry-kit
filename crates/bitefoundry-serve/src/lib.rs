@@ -3,6 +3,9 @@
 //! The opt-in `mcp` feature adds [`mcp_router`], a stateless Streamable HTTP `POST /mcp`
 //! transport for `bitefoundry-mcp` handlers.
 //!
+//! [`studio_bridge`] lets agents of the same OS user read the selection of a running Studio TUI and
+//! navigate it.
+//!
 //! # Example
 //!
 //! ```rust
@@ -40,6 +43,7 @@ pub mod guard;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod server;
+pub mod studio_bridge;
 
 pub use auth::{auth_middleware, constant_time_eq, AuthConfig};
 pub use config::{

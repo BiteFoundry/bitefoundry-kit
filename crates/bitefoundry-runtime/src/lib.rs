@@ -30,6 +30,10 @@
 //!   with a distinguishable [`desktop::DesktopError`].
 //! - [`watch`]: Synchronous `(mtime, len)` [`watch::FileStamp`] capture and a
 //!   [`watch::FileStampTracker`] for "changed on disk since load/save" checks.
+//! - [`live_watch`] (feature `studio-watch`, optional): Debounced background file watcher and a
+//!   byte-exact external-change tracker for live-reloading Studio TUIs.
+//! - [`secret_file`] (feature `daemon` or `studio-watch`): Atomic `0600` state files, owner-checked
+//!   cleanup, and short path hashes.
 //!
 //! ```
 //! use bitefoundry_runtime::safe_text::{sanitize_terminal_inline, sanitize_terminal_text};
@@ -68,6 +72,12 @@ pub mod updater;
 
 #[cfg(feature = "daemon")]
 pub mod daemon;
+
+#[cfg(any(feature = "daemon", feature = "studio-watch"))]
+pub mod secret_file;
+
+#[cfg(feature = "studio-watch")]
+pub mod live_watch;
 
 #[cfg(feature = "tls")]
 pub mod tls;
