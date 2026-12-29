@@ -17,6 +17,7 @@
 | `bitefoundry-html` | Native interactive HTML & CommonMark/GFM Markdown renderer, rich AST ingress, strict content sniffer, optional QuickJS sandbox (`js`), SVG/canvas graphics (`graphics`), lazy localhost server (`serve`) | Rendering rich HTML/Markdown documents or sniffing untrusted attachments |
 | `bitefoundry-media` | Terminal inline image engine (Kitty, iTerm2, Sixel, Truecolor half-blocks), ConPTY/POSIX probing, bounded decode cache, pixel-layer reconciliation | Displaying inline images in CLI stdout or TUI panes |
 | `bitefoundry-pixel-ui` | Opt-in HiDPI drawing surfaces (`PixelSurface`, `DrawCtx`, `TextShapeCache`), glyph rendering, terminal image compositor (`PixelCompositor`), and studio widgets (`ContextMenu`, `OverlayScrollbars`, `Toast`, `paint_theme_picker_pixel`) | Building cell-aligned HiDPI studio UIs over Kitty/iTerm2/Sixel |
+| `bitefoundry-gfx` | wgpu window renderer (`Gpu`: instanced SDF quads + dual-atlas glyphs, `render_with_overlay`, `render_with_underlay` for the caller's own MSAA/depth passes), cosmic-text shaping, single-owner winit IME state machine, Windows IME focus restore | Native GPU desktop apps that open their own window (not terminal apps) |
 | `bitefoundry-tui-preview` | Zero-`tokio` HTML/Markdown and inline image preview modals bridging `tui-chrome`, `media`, `html`, `theme`, and `tui-mouse` | Drop-in document and attachment preview overlays in TUI apps |
 
 ## Already Implemented — Do Not Duplicate
@@ -54,6 +55,7 @@ Before creating a local module in an app, reuse these existing primitives:
 | Crate | Features | Public Modules (`src/lib.rs`) | Description |
 |---|---|---|---|
 | `bitefoundry-auth` | `m365` | `external`, `jwt`, `pkce`, `store`, `m365` | Hardened OAuth2 PKCE, OS keyring/0600 token storage, external token brokers, JWT diagnostics, and Microsoft 365 Entra ID auth for BiteFoundry apps |
+| `bitefoundry-gfx` | — | `atlas`, `color`, `gpu`, `ime`, `layout`, `text`, `win_ime` | Flat wgpu renderer (SDF quads, dual glyph atlas), underlay composition hook, cosmic-text shaping, and winit/Windows IME handling for native BiteFoundry desktop apps |
 | `bitefoundry-html` | `js` (default), `serve` (default), `graphics` (default) | `canvas`, `dom`, `graphics`, `js`, `layout`, `markdown`, `render`, `rich_ast`, `serve`, `session`, `sniff` | Shared native interactive HTML renderer, semantic rich AST ingress parser, on-demand sandboxed QuickJS runtime, content sniffer, and lazy localhost Axum server for BiteFoundry terminal apps |
 | `bitefoundry-mcp` | — | `args`, `catalog`, `error`, `protocol`, `server`, `tool` | Shared stdio JSON-RPC 2.0 Model Context Protocol (MCP) server framework for BiteFoundry apps |
 | `bitefoundry-media` | `serde` (default), `svg-graphics` (default) | `cache`, `contact_sheet`, `halfblock`, `kitty`, `pixel_layer`, `probe`, `protocol`, `render`, `sixel`, `sniff`, `typography`, `win_console` | Shared terminal image preview engine (Kitty, iTerm2, Sixel, Halfblock, ConPTY/POSIX probing) for BiteFoundry Rust TUI apps |
