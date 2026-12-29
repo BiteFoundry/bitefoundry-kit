@@ -119,7 +119,7 @@ impl TextSystem {
         let (fonts, cache) = (&mut self.fonts, &mut self.cache);
         atlas.prepare(&keys, |key| {
             cache
-                .get_image(fonts, key)
+                .get_image_uncached(fonts, key)
                 .as_ref()
                 .and_then(Raster::from_swash)
         });
@@ -393,5 +393,22 @@ mod tests {
         sync_terminal_lines(&mut buf, "abc 한글 123\nplain!", &mono, &fallback);
         assert!(buf.lines[0].shape_opt().is_some());
         assert!(buf.lines[1].shape_opt().is_none());
+    }
+
+    #[test]
+    fn resolve_rasterizes_glyphs_without_populating_unbounded_swash_image_cache() {
+        let mut ts = TextSystem::default();
+        let mut atlas = Atlas::default();
+        let attrs = Attrs::new();
+        let mut buf = Buffer::new(&mut ts.fonts, Metrics::new(15.0, 22.0));
+        buf.set_text("Hello 한글 123", &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut ts.fonts, false);
+        ts.queue(&buf, 1.0, [1.0; 4], [0.0, 0.0, 500.0, 500.0], |_, _| (0.0, 0.0));
+        let glyphs = ts.resolve(&mut atlas);
+        assert!(!glyphs.is_empty(), "atlas should still resolve visible glyphs");
+        assert!(
+            ts.cache.image_cache.is_empty(),
+            "SwashCache::image_cache must stay empty when Atlas owns rasterized glyphs"
+        );
     }
 }
