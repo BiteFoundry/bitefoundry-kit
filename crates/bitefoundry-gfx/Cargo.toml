@@ -3,7 +3,7 @@ name = "bitefoundry-gfx"
 version.workspace = true
 # win_ime.rs uses let-chains, which need edition 2024; the workspace is still on 2021.
 edition = "2024"
-description = "Flat wgpu renderer (SDF quads, dual glyph atlas), underlay composition hook, cosmic-text shaping, and winit/Windows IME handling for native BiteFoundry desktop apps"
+description = "Flat wgpu renderer (SDF quads, dual glyph atlas), underlay composition hook, cosmic-text shaping, IME-aware text editing, and Windows IME mode handling for native BiteFoundry desktop apps"
 license.workspace = true
 repository.workspace = true
 
@@ -13,9 +13,7 @@ cosmic-text = "0.19.0"
 etagere = "0.3.1"
 pollster = "0.4"
 swash = "0.2.11"
-taffy = { version = "0.17.0", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 unicode-segmentation = "1"
-unicode-width = "0.2"
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "metal", "vulkan", "wgsl"] }
 winit = "0.30.13"
 

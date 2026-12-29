@@ -81,7 +81,7 @@ type Underlay<'a> = dyn FnOnce(
         &wgpu::Queue,
         &mut wgpu::CommandEncoder,
         &wgpu::TextureView,
-        [u32; 2],
+        (u32, u32),
         wgpu::TextureFormat,
     ) + 'a;
 
@@ -107,7 +107,7 @@ impl Base<'_> {
             }
             Self::Underlay(underlay) => {
                 let target = view.texture();
-                let size = [target.width(), target.height()];
+                let size = (target.width(), target.height());
                 underlay(device, queue, encoder, view, size, target.format());
                 wgpu::LoadOp::Load
             }
@@ -235,7 +235,7 @@ impl Gpu {
             &wgpu::Queue,
             &mut wgpu::CommandEncoder,
             &wgpu::TextureView,
-            [u32; 2],
+            (u32, u32),
             wgpu::TextureFormat,
         ),
     ) -> Frame {
@@ -798,7 +798,7 @@ mod tests {
 
     fn scene_base<'a>() -> Base<'a> {
         Base::Underlay(Box::new(|device, _, encoder, view, size, format| {
-            assert_eq!((size, format), ([SIDE; 2], FORMAT));
+            assert_eq!((size, format), ((SIDE, SIDE), FORMAT));
             scene(device, encoder, view, format);
         }))
     }
