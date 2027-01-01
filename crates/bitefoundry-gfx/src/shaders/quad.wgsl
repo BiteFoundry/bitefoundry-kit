@@ -80,6 +80,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let inner_half = in.half_size - vec2<f32>(w.x + w.z, w.y + w.w) * 0.5;
     let inner_radii = max(in.corner_radii - max(max(w.x, w.y), max(w.z, w.w)), vec4<f32>(0.0));
     let inner = rounded_rect_sdf(in.local - inner_center, inner_half, inner_radii);
-    let color = mix(premultiplied(in.border_rgba), premultiplied(in.bg_rgba), clamp(0.5 - inner, 0.0, 1.0));
+    // Without a border the two shapes are one, and its edge coverage must apply only once.
+    let fill = select(clamp(0.5 - inner, 0.0, 1.0), 1.0, all(w == vec4<f32>(0.0)));
+    let color = mix(premultiplied(in.border_rgba), premultiplied(in.bg_rgba), fill);
     return color * clamp(0.5 - outer, 0.0, 1.0);
 }

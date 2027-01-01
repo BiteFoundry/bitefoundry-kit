@@ -7,14 +7,29 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 
-use cosmic_text::{SwashContent, SwashImage};
+use cosmic_text::{CacheKey, SwashContent, SwashImage};
 use etagere::{AtlasAllocator, size2};
 use swash::scale::Source;
 
 pub const INITIAL_SIDE: u32 = 1024;
 pub const MAX_SIDE: u32 = 4096;
 
-/// A rasterized glyph ready for upload: 1 byte/px coverage, or premultiplied RGBA.
+/// A caller's own picture (an icon, a thumbnail) at one size. Sprites are drawn 1:1, so another
+/// size is another sprite; so are other pixels, which need another `id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpriteKey {
+    pub id: u64,
+    pub size_px: u16,
+}
+
+/// What the atlas of a `TextSystem` holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtlasKey {
+    Glyph(CacheKey),
+    Sprite(SpriteKey),
+}
+
+/// A rasterized glyph or sprite ready for upload: 1 byte/px coverage, or premultiplied RGBA.
 pub struct Raster {
     pub width: u32,
     pub height: u32,

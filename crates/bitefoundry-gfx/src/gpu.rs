@@ -1,5 +1,6 @@
 //! wgpu 31 device/surface setup and the two instanced draws (SDF quads, dual-atlas glyphs).
 
+use std::fmt;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,6 +54,46 @@ pub struct Frame {
     /// part of the frame's wall time but not of its CPU submission work.
     pub blocked: Duration,
 }
+
+/// One layer of a frame: its quads, and its glyphs over them.
+#[derive(Clone, Copy, Default)]
+pub struct Layer<'a> {
+    pub quads: &'a [QuadInstance],
+    pub glyphs: &'a [GlyphInstance],
+}
+
+/// Why `Gpu::new` could not set up drawing to a window.
+#[derive(Debug)]
+pub enum GpuError {
+    /// The window has no GPU surface, e.g. because no graphics API is installed.
+    Surface(wgpu::CreateSurfaceError),
+    /// No GPU can present to the window.
+    Adapter(wgpu::RequestAdapterError),
+    /// The GPU was found but could not be opened.
+    Device(wgpu::RequestDeviceError),
+    /// The GPU offers no color format this renderer can draw in.
+    Format,
+}
+
+impl fmt::Display for GpuError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let driver = if cfg!(windows) {
+            "install or update the graphics driver (DirectX 12 or Vulkan)"
+        } else if cfg!(target_os = "macos") {
+            "a Mac with Metal is needed"
+        } else {
+            "install a Vulkan driver (e.g. the package mesa-vulkan-drivers)"
+        };
+        match self {
+            Self::Surface(e) => write!(f, "cannot create a GPU surface: {e}; {driver}"),
+            Self::Adapter(e) => write!(f, "no GPU can draw to this window: {e}; {driver}"),
+            Self::Device(e) => write!(f, "cannot open the GPU: {e}; {driver}"),
+            Self::Format => write!(f, "the GPU has no usable window color format; {driver}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuError {}
 
 pub struct Gpu {
     window: Arc<Window>,
@@ -124,30 +165,30 @@ struct AtlasTextures {
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>) -> Self {
+    pub fn new(window: Arc<Window>) -> Result<Self, GpuError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance
             .create_surface(window.clone())
-            .expect("create wgpu surface");
+            .map_err(GpuError::Surface)?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),
             ..Default::default()
         }))
-        .expect("no GPU adapter can present to this window");
+        .map_err(GpuError::Adapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
-            .expect("request wgpu device");
+            .map_err(GpuError::Device)?;
 
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width, size.height)
-            .expect("surface is not supported by the adapter");
+            .ok_or(GpuError::Format)?;
         // Colors, glyph coverage and color-emoji texels are all blended in the display encoding,
         // so the target must not apply an sRGB transfer on write.
         let formats = surface.get_capabilities(&adapter).formats;
         config.format = formats
             .into_iter()
             .find(|f| !f.has_srgb_suffix())
-            .expect("surface offers no non-sRGB format");
+            .ok_or(GpuError::Format)?;
         config.present_mode = wgpu::PresentMode::AutoVsync;
 
         let mut gpu = Self {
@@ -160,7 +201,7 @@ impl Gpu {
             config,
         };
         gpu.resize(size.width, size.height);
-        gpu
+        Ok(gpu)
     }
 
     /// Applies a new surface size. A 0x0 window (minimized) is remembered but never configured.
@@ -210,12 +251,22 @@ impl Gpu {
         overlay_quads: &[QuadInstance],
         overlay_glyphs: &[GlyphInstance],
     ) -> Frame {
-        self.draw(
+        self.render_layers(
             atlas,
-            Base::Clear(clear),
-            [quads, overlay_quads],
-            [glyphs, overlay_glyphs],
+            clear,
+            &layered(quads, glyphs, overlay_quads, overlay_glyphs),
         )
+    }
+
+    /// Draws and presents one frame of any number of layers, the first at the bottom. Each
+    /// covers the ones before it, glyphs included: a tooltip over a menu over a modal sheet.
+    pub fn render_layers<K: Copy + Eq + Hash>(
+        &mut self,
+        atlas: &mut Atlas<K>,
+        clear: [f32; 4],
+        layers: &[Layer],
+    ) -> Frame {
+        self.draw(atlas, Base::Clear(clear), layers)
     }
 
     /// Draws and presents one frame whose bottom layer is the caller's own passes (a CAD
@@ -242,8 +293,7 @@ impl Gpu {
         self.draw(
             atlas,
             Base::Underlay(Box::new(underlay)),
-            [quads, overlay_quads],
-            [glyphs, overlay_glyphs],
+            &layered(quads, glyphs, overlay_quads, overlay_glyphs),
         )
     }
 
@@ -251,8 +301,7 @@ impl Gpu {
         &mut self,
         atlas: &mut Atlas<K>,
         base: Base,
-        quads: [&[QuadInstance]; 2],
-        glyphs: [&[GlyphInstance]; 2],
+        layers: &[Layer],
     ) -> Frame {
         self.sync_atlas(atlas);
         if self.config.width == 0 || self.config.height == 0 {
@@ -305,7 +354,7 @@ impl Gpu {
         let view = frame.texture.create_view(&Default::default());
         let commands = self
             .painter
-            .paint(&self.device, &self.queue, &view, base, quads, glyphs);
+            .paint(&self.device, &self.queue, &view, base, layers);
         self.queue.submit([commands]);
         let presenting = Instant::now();
         self.queue.present(frame);
@@ -411,34 +460,19 @@ impl Painter {
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&viewport));
     }
 
-    /// One frame's commands: `base`, then the UI pass over it with the main and overlay layers.
+    /// One frame's commands: `base`, then the UI pass over it with its layers in order.
     fn paint(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &wgpu::TextureView,
         base: Base,
-        [quads, overlay_quads]: [&[QuadInstance]; 2],
-        [glyphs, overlay_glyphs]: [&[GlyphInstance]; 2],
+        layers: &[Layer],
     ) -> wgpu::CommandBuffer {
-        upload(
-            device,
-            queue,
-            &mut self.quad_buffer,
-            [
-                bytemuck::cast_slice(quads),
-                bytemuck::cast_slice(overlay_quads),
-            ],
-        );
-        upload(
-            device,
-            queue,
-            &mut self.glyph_buffer,
-            [
-                bytemuck::cast_slice(glyphs),
-                bytemuck::cast_slice(overlay_glyphs),
-            ],
-        );
+        let quads = layers.iter().map(|layer| layer.quads);
+        upload(device, queue, &mut self.quad_buffer, quads);
+        let glyphs = layers.iter().map(|layer| layer.glyphs);
+        upload(device, queue, &mut self.glyph_buffer, glyphs);
         let mut encoder = device.create_command_encoder(&Default::default());
         let load = base.record(device, queue, &mut encoder, view);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -454,9 +488,8 @@ impl Painter {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.globals_bind, &[]);
-        let counts = [quads, overlay_quads].map(<[QuadInstance]>::len);
-        let layers = layers(counts, [glyphs.len(), overlay_glyphs.len()]);
-        for (quads, glyphs) in layers.into_iter().flatten() {
+        let counts = layers.iter().map(|l| (l.quads.len(), l.glyphs.len()));
+        for (quads, glyphs) in ranges(counts) {
             pass.set_pipeline(&self.quad_pipeline);
             pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
             pass.draw(0..4, quads);
@@ -616,37 +649,52 @@ fn instance_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     })
 }
 
-/// The instances one layer draws: its quads and its glyphs.
-type Layer = (Range<u32>, Range<u32>);
-
-/// The main layer and the overlay layer: the overlay's instances follow the main ones in both
-/// buffers. Without an overlay there is one layer, and the frame is drawn as `render` always
-/// drew it.
-fn layers(quads: [usize; 2], glyphs: [usize; 2]) -> [Option<Layer>; 2] {
-    let [quads, glyphs] = [quads, glyphs].map(|[main, overlay]| [main as u32, overlay as u32]);
-    let overlay = (
-        quads[0]..quads[0] + quads[1],
-        glyphs[0]..glyphs[0] + glyphs[1],
-    );
-    let shown = quads[1] + glyphs[1] > 0;
-    [Some((0..quads[0], 0..glyphs[0])), shown.then_some(overlay)]
+/// The two layers of `render_with_overlay` and `render_with_underlay`.
+fn layered<'a>(
+    quads: &'a [QuadInstance],
+    glyphs: &'a [GlyphInstance],
+    overlay_quads: &'a [QuadInstance],
+    overlay_glyphs: &'a [GlyphInstance],
+) -> [Layer<'a>; 2] {
+    let overlay = Layer {
+        quads: overlay_quads,
+        glyphs: overlay_glyphs,
+    };
+    [Layer { quads, glyphs }, overlay]
 }
 
-/// Writes this frame's instances, the main layer's and then the overlay's, growing the buffer
-/// when the frame outgrows it.
-fn upload(
+/// The instances each layer draws, from its numbers of quads and glyphs: those of a layer follow
+/// those of the one before it in both buffers. Empty layers draw nothing and are left out.
+fn ranges(
+    counts: impl Iterator<Item = (usize, usize)>,
+) -> impl Iterator<Item = (Range<u32>, Range<u32>)> {
+    let (mut quad, mut glyph) = (0, 0);
+    counts
+        .filter(|&counts| counts != (0, 0))
+        .map(move |(quads, glyphs)| {
+            let from = (quad, glyph);
+            quad += quads as u32;
+            glyph += glyphs as u32;
+            (from.0..quad, from.1..glyph)
+        })
+}
+
+/// Writes this frame's instances, one layer after the other, growing the buffer when the frame
+/// outgrows it.
+fn upload<'a, T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     buffer: &mut wgpu::Buffer,
-    bytes: [&[u8]; 2],
+    layers: impl Iterator<Item = &'a [T]> + Clone,
 ) {
-    let len = (bytes[0].len() + bytes[1].len()) as u64;
+    let len = layers.clone().map(size_of_val).sum::<usize>() as u64;
     if buffer.size() < len {
         *buffer = instance_buffer(device, len.next_power_of_two());
     }
-    queue.write_buffer(buffer, 0, bytes[0]);
-    if !bytes[1].is_empty() {
-        queue.write_buffer(buffer, bytes[0].len() as u64, bytes[1]);
+    let mut at = 0;
+    for layer in layers.filter(|layer| !layer.is_empty()) {
+        queue.write_buffer(buffer, at, bytemuck::cast_slice(layer));
+        at += size_of_val(layer) as u64;
     }
 }
 
@@ -655,19 +703,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_overlay_layer_is_drawn_after_the_main_one_from_the_instances_that_follow_it() {
+    fn each_layer_is_drawn_from_the_instances_that_follow_those_of_the_one_before_it() {
+        let drawn = |counts: &[(usize, usize)]| ranges(counts.iter().copied()).collect::<Vec<_>>();
         // `render` has no overlay: one layer, the whole of both buffers.
-        assert_eq!(layers([7, 0], [40, 0]), [Some((0..7, 0..40)), None]);
+        assert_eq!(drawn(&[(7, 40), (0, 0)]), [(0..7, 0..40)]);
         // An overlay of quads alone (a sheet with no text yet) is still a layer of its own.
+        assert_eq!(drawn(&[(7, 40), (2, 0)]), [(0..7, 0..40), (7..9, 40..40)]);
+        assert_eq!(drawn(&[(0, 0), (3, 12)]), [(0..3, 0..12)]);
         assert_eq!(
-            layers([7, 2], [40, 0]),
-            [Some((0..7, 0..40)), Some((7..9, 40..40))]
+            drawn(&[(1, 2), (0, 5), (0, 0), (4, 1)]),
+            [(0..1, 0..2), (1..1, 2..7), (1..5, 7..8)]
         );
-        assert_eq!(
-            layers([0, 3], [0, 12]),
-            [Some((0..0, 0..0)), Some((0..3, 0..12))]
-        );
-        // The second write of a buffer starts where the first ended: on a whole instance, which
+        // Each write of a buffer starts where the one before it ended: on a whole instance, which
         // is a multiple of wgpu's 4-byte copy alignment for both instance types.
         assert_eq!(size_of::<QuadInstance>() % 4, 0);
         assert_eq!(size_of::<GlyphInstance>() % 4, 0);
@@ -781,9 +828,6 @@ mod tests {
 
     /// Paints one frame into `frame` as `Gpu::draw` does, with two UI quads and one overlay quad.
     fn paint(device: &wgpu::Device, queue: &wgpu::Queue, frame: &wgpu::Texture, base: Base) {
-        let mut painter = Painter::new(device, FORMAT);
-        painter.resize(queue, SIDE, SIDE);
-        painter.sync_atlas(device, queue, &mut Atlas::<u8>::default());
         let all = [0.0, 0.0, SIDE as f32, SIDE as f32];
         let quad = |rect, color| crate::color::quad(rect, color, all);
         let ui = [
@@ -791,9 +835,48 @@ mod tests {
             quad([40.0, 4.0, 60.0, 24.0], [0.0, 0.0, 0.0, 0.5]),
         ];
         let overlay = [quad([14.0, 40.0, 24.0, 60.0], [1.0, 0.0, 0.0, 1.0])];
+        let layers = layered(&ui, &[], &overlay, &[]);
+        paint_layers(
+            device,
+            queue,
+            frame,
+            base,
+            &mut Atlas::<u8>::default(),
+            &layers,
+        );
+    }
+
+    fn paint_layers<K: Copy + Eq + Hash>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &wgpu::Texture,
+        base: Base,
+        atlas: &mut Atlas<K>,
+        layers: &[Layer],
+    ) {
+        let mut painter = Painter::new(device, FORMAT);
+        painter.resize(queue, SIDE, SIDE);
+        painter.sync_atlas(device, queue, atlas);
         let view = frame.create_view(&Default::default());
-        let (quads, glyphs) = ([&ui[..], &overlay[..]], [&[][..]; 2]);
-        queue.submit([painter.paint(device, queue, &view, base, quads, glyphs)]);
+        queue.submit([painter.paint(device, queue, &view, base, layers)]);
+    }
+
+    /// A device of this machine's GPU. Without one the test that asks is skipped, and says so.
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        use std::io::Write;
+        // Straight to stderr: the test harness hides the output of `eprintln!` in a passing test.
+        let report = |line: String| writeln!(std::io::stderr(), "gpu composition: {line}").unwrap();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                report(format!("SKIPPED, no adapter: {error}"));
+                return None;
+            }
+        };
+        let info = adapter.get_info();
+        report(format!("on {} ({:?})", info.name, info.backend));
+        Some(pollster::block_on(adapter.request_device(&Default::default())).unwrap())
     }
 
     fn scene_base<'a>() -> Base<'a> {
@@ -821,18 +904,9 @@ mod tests {
 
     #[test]
     fn ui_quads_compose_over_an_msaa_depth_underlay_on_a_gpu() {
-        use std::io::Write;
-        // Straight to stderr: the test harness hides the output of `eprintln!` in a passing test.
-        let report = |line: String| writeln!(std::io::stderr(), "gpu composition: {line}").unwrap();
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = match pollster::block_on(instance.request_adapter(&Default::default())) {
-            Ok(adapter) => adapter,
-            Err(error) => return report(format!("SKIPPED, no adapter: {error}")),
+        let Some((device, queue)) = gpu() else {
+            return;
         };
-        let info = adapter.get_info();
-        report(format!("on {} ({:?})", info.name, info.backend));
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
         let frame = target(&device, FORMAT, 1);
 
         paint(&device, &queue, &frame, scene_base());
@@ -849,6 +923,118 @@ mod tests {
         // The path of `render`: nothing of the last frame is left.
         paint(&device, &queue, &frame, Base::Clear([0.0, 0.0, 1.0, 1.0]));
         assert_eq!(pixels(&device, &queue, &frame)(4, 32), [0, 0, 255, 255]);
+    }
+
+    /// The layers of the two tests below: a quad and a sprite in each of 0, 1 and 3, every layer
+    /// 8 px to the right of the one before it, and the sprites in the lower half.
+    fn stacked(device: &wgpu::Device, queue: &wgpu::Queue, frame: &wgpu::Texture) {
+        use crate::atlas::{Raster, SpriteKey};
+        let all = [0.0, 0.0, SIDE as f32, SIDE as f32];
+        let (mut text, mut atlas) = (crate::text::TextSystem::default(), Atlas::default());
+        let mut quads = vec![Vec::new(); 4];
+        // The upper layers are queued first: the order of drawing is that of the layers.
+        for layer in [3, 1, 0u8] {
+            let (x, level) = (f32::from(layer) * 8.0, f32::from(layer) / 3.0);
+            let rect = [x, 0.0, x + 32.0, SIDE as f32];
+            quads[usize::from(layer)].push(crate::color::quad(rect, [1.0, level, 0.0, 1.0], all));
+            let (key, tint) = (SpriteKey { id: 1, size_px: 32 }, [0.0, level, 1.0, 1.0]);
+            text.queue_sprite(layer, key, [x, 32.0], tint, all, || Raster {
+                width: 32,
+                height: 32,
+                left: 0,
+                top: 0,
+                is_color: false,
+                data: vec![255; 32 * 32],
+            });
+        }
+        let glyphs = text.resolve_layers(&mut atlas);
+        let layers: Vec<Layer> = quads
+            .iter()
+            .zip(&glyphs)
+            .map(|(quads, glyphs)| Layer { quads, glyphs })
+            .collect();
+        let clear = Base::Clear([0.0; 4]);
+        paint_layers(device, queue, frame, clear, &mut atlas, &layers);
+    }
+
+    #[test]
+    fn layers_with_an_empty_one_between_them_make_a_valid_pass() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        stacked(&device, &queue, &target(&device, FORMAT, 1));
+    }
+
+    #[test]
+    fn a_layer_covers_the_quads_and_the_glyphs_of_those_before_it_on_a_gpu() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let frame = target(&device, FORMAT, 1);
+        stacked(&device, &queue, &frame);
+        let at = pixels(&device, &queue, &frame);
+        for (x, green) in [(4, 0), (12, 85), (28, 255), (52, 255)] {
+            assert_eq!(at(x, 16), [255, green, 0, 255], "the quad at {x}");
+            assert_eq!(at(x, 48), [0, green, 255, 255], "the sprite at {x}");
+        }
+        assert_eq!(at(60, 16), [0; 4]);
+    }
+
+    #[test]
+    fn the_edge_of_a_quad_is_covered_once_with_and_without_a_border_on_a_gpu() {
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let frame = target(&device, FORMAT, 1);
+        let all = [0.0, 0.0, SIDE as f32, SIDE as f32];
+        // Its left edge goes through the middle of the pixels at x = 10.
+        let fill = QuadInstance {
+            corner_radii: [6.0; 4],
+            ..crate::color::quad([10.5, 8.0, 50.5, 56.0], [1.0; 4], all)
+        };
+        let bordered = QuadInstance {
+            border_widths: [2.0; 4],
+            border_rgba: [1.0, 0.0, 0.0, 1.0],
+            ..fill
+        };
+        let shadow = QuadInstance {
+            shadow_blur: 4.0,
+            ..fill
+        };
+        // The pixels at x = 10 and at x = 12, where the inner edge of the border is.
+        for (quad, edge, inside) in [
+            (fill, [128; 4], [255; 4]),
+            (bordered, [128, 0, 0, 128], [255, 128, 128, 255]),
+            // smoothstep of 0 and of 2 px inside, from -4 to 4.
+            (shadow, [128; 4], [215; 4]),
+        ] {
+            let layers = [Layer {
+                quads: &[quad],
+                glyphs: &[],
+            }];
+            let (clear, mut atlas) = (Base::Clear([0.0; 4]), Atlas::<u8>::default());
+            paint_layers(&device, &queue, &frame, clear, &mut atlas, &layers);
+            let at = pixels(&device, &queue, &frame);
+            for (x, expected) in [(10, edge), (12, inside)] {
+                let got = at(x, 32);
+                let close = got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(close, "x = {x}: {got:?}, not {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_without_a_gpu_is_told_what_to_install() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::empty(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let error = pollster::block_on(instance.request_adapter(&Default::default())).unwrap_err();
+        let text = GpuError::Adapter(error).to_string();
+        assert!(
+            text.starts_with("no GPU can draw to this window: "),
+            "{text}"
+        );
+        let api = ["DirectX 12", "Metal", "Vulkan"];
+        assert!(api.iter().any(|api| text.contains(api)), "{text}");
     }
 
     fn pixels(

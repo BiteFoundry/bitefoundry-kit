@@ -1,38 +1,96 @@
 //! cosmic-text glue: logical-px layout, HiDPI glyph snapping, atlas-backed glyph instances.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use cosmic_text::{
-    Attrs, AttrsList, Buffer, BufferLine, CacheKey, Cursor, Family, FontSystem, LayoutGlyph,
-    LayoutRun, LineEnding, Metrics, Scroll, Shaping, SwashCache,
+    Attrs, AttrsList, Buffer, BufferLine, Cursor, Family, FontSystem, LayoutGlyph, LayoutRun,
+    LineEnding, Metrics, Scroll, Shaping, Style, SwashCache, Weight, fontdb,
 };
 
-use crate::atlas::{Atlas, Raster};
+use crate::atlas::{Atlas, AtlasKey, Raster, SpriteKey};
 use crate::gpu::GlyphInstance;
 
 struct Queued {
-    key: CacheKey,
+    key: AtlasKey,
     x: i32,
     y: i32,
     fg_rgba: [f32; 4],
     clip_rect: [f32; 4],
-    /// Queued by `queue_overlay`: drawn over the rest of the frame.
-    overlay: bool,
+    layer: u8,
 }
+
+type Rasterize = dyn Fn() -> Raster + Send + Sync;
 
 pub struct TextSystem {
     pub fonts: FontSystem,
     cache: SwashCache,
     queued: Vec<Queued>,
+    /// How to draw the sprites queued for this frame, for those the atlas does not hold.
+    sprites: HashMap<SpriteKey, Box<Rasterize>>,
 }
 
 impl Default for TextSystem {
     fn default() -> Self {
-        let mut fonts = FontSystem::new();
-        // cosmic-text's default monospace family is not installed on Windows or macOS, and its
-        // fallback there can be a legacy CJK font (which draws `\` as a won sign).
-        if cfg!(windows) {
-            fonts.db_mut().set_monospace_family("Consolas");
-        } else if cfg!(target_os = "macos") {
-            fonts.db_mut().set_monospace_family("Menlo");
+        Self::with_fonts(&[], None, None)
+    }
+}
+
+/// The monospace family of this platform. cosmic-text's default is not installed on Windows or
+/// macOS, and its fallback there can be a legacy CJK font (which draws `\` as a won sign).
+fn platform_monospace(db: &fontdb::Database) -> Option<String> {
+    if cfg!(windows) {
+        Some("Consolas".to_owned())
+    } else if cfg!(target_os = "macos") {
+        Some("Menlo".to_owned())
+    } else {
+        // `FontSystem` overwrites the alias that fontdb read from fontconfig; read it again.
+        let mut system = fontdb::Database::new();
+        system.load_system_fonts();
+        upright_monospace(db, system.family_name(&Family::Monospace))
+    }
+}
+
+/// `alias` if it has an upright regular face, or else another family that has one. Without such
+/// a family cosmic-text takes the first monospace face it finds, which can be an oblique one.
+fn upright_monospace(db: &fontdb::Database, alias: &str) -> Option<String> {
+    let upright = || {
+        db.faces().filter(|face| {
+            face.monospaced
+                && face.style == Style::Normal
+                && face.weight == Weight::NORMAL
+                && !face.post_script_name.contains("Emoji")
+        })
+    };
+    [alias, "Noto Sans Mono", "DejaVu Sans Mono"]
+        .into_iter()
+        .find(|name| upright().any(|face| face.families.iter().any(|(family, _)| family == name)))
+        .map(str::to_owned)
+        .or_else(|| Some(upright().next()?.families.first()?.0.clone()))
+}
+
+impl TextSystem {
+    /// A text system that also has `extra_fonts` (the bytes of font files an app bundles), with
+    /// the families to use for `Family::SansSerif` and `Family::Monospace`. `None` keeps the
+    /// default of the platform. With a bundled font, no font needs to be installed.
+    pub fn with_fonts(
+        extra_fonts: &[&[u8]],
+        sans_family: Option<&str>,
+        mono_family: Option<&str>,
+    ) -> Self {
+        let extra = extra_fonts
+            .iter()
+            .map(|font| fontdb::Source::Binary(Arc::new(font.to_vec())));
+        Self::warmed(FontSystem::new_with_fonts(extra), sans_family, mono_family)
+    }
+
+    fn warmed(mut fonts: FontSystem, sans_family: Option<&str>, mono_family: Option<&str>) -> Self {
+        if let Some(family) = sans_family {
+            fonts.db_mut().set_sans_serif_family(family);
+        }
+        let mono = mono_family.map(str::to_owned);
+        if let Some(family) = mono.or_else(|| platform_monospace(fonts.db())) {
+            fonts.db_mut().set_monospace_family(family);
         }
         // Warm CJK/Hangul/emoji fallback faces once at startup so the first interactive frame
         // never stalls scanning/mmapping system fallback fonts.
@@ -45,11 +103,10 @@ impl Default for TextSystem {
             fonts,
             cache: SwashCache::new(),
             queued: Vec::new(),
+            sprites: HashMap::new(),
         }
     }
-}
 
-impl TextSystem {
     /// Queues the shaped, visible glyphs of `buffer` for this frame. Layout stays in logical px;
     /// `origin` (physical px, chosen per glyph) and `scale` go through `LayoutGlyph::physical`,
     /// so the raster size and subpixel bin of the cache key match the display scale.
@@ -61,11 +118,11 @@ impl TextSystem {
         clip_rect: [f32; 4],
         origin: impl FnMut(&LayoutRun, &LayoutGlyph) -> (f32, f32),
     ) {
-        self.queue_layer(buffer, scale, fg_rgba, clip_rect, false, origin);
+        self.queue_layer(0, buffer, scale, fg_rgba, clip_rect, origin);
     }
 
-    /// The same for the overlay layer (a modal sheet): `resolve_layered` gives its glyphs
-    /// apart from the rest, to be drawn over everything else of the frame.
+    /// The same for the overlay layer (a modal sheet), which is layer 1: `resolve_layered` gives
+    /// its glyphs apart from the rest, to be drawn over everything else of the frame.
     pub fn queue_overlay(
         &mut self,
         buffer: &Buffer,
@@ -74,16 +131,17 @@ impl TextSystem {
         clip_rect: [f32; 4],
         origin: impl FnMut(&LayoutRun, &LayoutGlyph) -> (f32, f32),
     ) {
-        self.queue_layer(buffer, scale, fg_rgba, clip_rect, true, origin);
+        self.queue_layer(1, buffer, scale, fg_rgba, clip_rect, origin);
     }
 
-    fn queue_layer(
+    /// The same for any layer of `Gpu::render_layers`: 0 is the bottom one.
+    pub fn queue_layer(
         &mut self,
+        layer: u8,
         buffer: &Buffer,
         scale: f32,
         fg_rgba: [f32; 4],
         clip_rect: [f32; 4],
-        overlay: bool,
         mut origin: impl FnMut(&LayoutRun, &LayoutGlyph) -> (f32, f32),
     ) {
         for run in buffer.layout_runs() {
@@ -91,45 +149,78 @@ impl TextSystem {
             for glyph in run.glyphs {
                 let physical = glyph.physical(origin(&run, glyph), scale);
                 self.queued.push(Queued {
-                    key: physical.cache_key,
+                    key: AtlasKey::Glyph(physical.cache_key),
                     x: physical.x,
                     y: physical.y + line_y,
                     fg_rgba,
                     clip_rect,
-                    overlay,
+                    layer,
                 });
             }
         }
     }
 
-    /// Resolves every queued glyph in the atlas first, then emits the instances with final UVs.
-    pub fn resolve(&mut self, atlas: &mut Atlas<CacheKey>) -> Vec<GlyphInstance> {
-        let (mut glyphs, overlay) = self.resolve_layered(atlas);
-        glyphs.extend(overlay);
-        glyphs
+    /// Queues a sprite with its top left corner at `pos` (physical px), among the glyphs of
+    /// `layer`. A mask is drawn in `tint`; of a color raster (premultiplied) only the alpha of
+    /// `tint` applies. `raster` runs in `resolve`, and only if the atlas does not hold `key`.
+    pub fn queue_sprite(
+        &mut self,
+        layer: u8,
+        key: SpriteKey,
+        pos: [f32; 2],
+        tint: [f32; 4],
+        clip_rect: [f32; 4],
+        raster: impl Fn() -> Raster + Send + Sync + 'static,
+    ) {
+        self.sprites.entry(key).or_insert_with(|| Box::new(raster));
+        self.queued.push(Queued {
+            key: AtlasKey::Sprite(key),
+            x: pos[0].round() as i32,
+            y: pos[1].round() as i32,
+            fg_rgba: tint,
+            clip_rect,
+            layer,
+        });
     }
 
-    /// `resolve`, with the glyphs of the overlay layer apart: `(frame, overlay)`. Both layers
-    /// are resolved by one `Atlas::prepare`, so the atlas holds the glyphs of both at once.
+    /// Resolves every queued glyph and sprite in the atlas first, then emits the instances with
+    /// final UVs, the lowest layer first.
+    pub fn resolve(&mut self, atlas: &mut Atlas<AtlasKey>) -> Vec<GlyphInstance> {
+        self.resolve_layers(atlas).into_iter().flatten().collect()
+    }
+
+    /// `resolve` for `Gpu::render_with_overlay`: `(frame, overlay)`, the overlay being layer 1
+    /// and any above it.
     pub fn resolve_layered(
         &mut self,
-        atlas: &mut Atlas<CacheKey>,
+        atlas: &mut Atlas<AtlasKey>,
     ) -> (Vec<GlyphInstance>, Vec<GlyphInstance>) {
-        let keys: Vec<CacheKey> = self.queued.iter().map(|q| q.key).collect();
+        let mut layers = self.resolve_layers(atlas).into_iter();
+        let frame = layers.next().unwrap_or_default();
+        (frame, layers.flatten().collect())
+    }
+
+    /// `resolve`, with the glyphs of each layer apart, up to the highest one queued; a layer
+    /// without glyphs is empty. All layers are resolved by one `Atlas::prepare`, so the atlas
+    /// holds the glyphs of all of them at once.
+    pub fn resolve_layers(&mut self, atlas: &mut Atlas<AtlasKey>) -> Vec<Vec<GlyphInstance>> {
+        let keys: Vec<AtlasKey> = self.queued.iter().map(|q| q.key).collect();
         let (fonts, cache) = (&mut self.fonts, &mut self.cache);
-        atlas.prepare(&keys, |key| {
-            cache
+        let sprites = std::mem::take(&mut self.sprites);
+        atlas.prepare(&keys, |key| match key {
+            AtlasKey::Glyph(key) => cache
                 .get_image_uncached(fonts, key)
                 .as_ref()
-                .and_then(Raster::from_swash)
+                .and_then(Raster::from_swash),
+            AtlasKey::Sprite(key) => Some(sprites[&key]()),
         });
-        let (mut frame, mut overlay) = (Vec::new(), Vec::new());
+        let count = self.queued.iter().map(|q| usize::from(q.layer) + 1).max();
+        let mut layers = vec![Vec::new(); count.unwrap_or(0)];
         for q in self.queued.drain(..) {
             let Some(slot) = atlas.get(q.key) else {
                 continue;
             };
-            let layer = if q.overlay { &mut overlay } else { &mut frame };
-            layer.push(GlyphInstance {
+            layers[usize::from(q.layer)].push(GlyphInstance {
                 pos: [(q.x + slot.left) as f32, (q.y - slot.top) as f32],
                 size: [slot.width as f32, slot.height as f32],
                 uv_rect: [
@@ -143,7 +234,7 @@ impl TextSystem {
                 is_color: slot.is_color as u32,
             });
         }
-        (frame, overlay)
+        layers
     }
 
     /// Advance of one monospace cell in logical px.
@@ -316,6 +407,123 @@ mod tests {
     }
 
     #[test]
+    fn a_bundled_font_is_enough_where_no_font_is_installed() {
+        // Stands in for the file an app bundles: the font this machine draws an `A` with.
+        let mut ts = TextSystem::default();
+        let mut buffer = Buffer::new(&mut ts.fonts, Metrics::new(15.0, 22.0));
+        buffer.set_text("A", &Attrs::new(), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut ts.fonts, false);
+        let id = buffer.layout_runs().next().unwrap().glyphs[0].font_id;
+        let family = ts.fonts.db().face(id).unwrap().families[0].0.clone();
+        let bytes = ts.fonts.db().with_face_data(id, |data, _| data.to_vec());
+        let bytes = bytes.unwrap();
+        let mono = Attrs::new().family(Family::Monospace);
+
+        let mut db = fontdb::Database::new();
+        db.load_font_data(bytes.clone());
+        let bare = FontSystem::new_with_locale_and_db("en-US".to_owned(), db);
+        let mut ts = TextSystem::warmed(bare, Some(&family), None);
+        assert!(ts.cell_width(Metrics::new(15.0, 22.0), &mono) > 0.0);
+
+        let installed = TextSystem::default().fonts.db().len();
+        let mut ts = TextSystem::with_fonts(&[&bytes], Some(&family), Some(&family));
+        let db = ts.fonts.db();
+        assert!(db.len() > installed);
+        assert_eq!(db.family_name(&Family::SansSerif), family);
+        assert_eq!(db.family_name(&Family::Monospace), family);
+        assert!(ts.cell_width(Metrics::new(15.0, 22.0), &mono) > 0.0);
+    }
+
+    #[test]
+    fn monospace_is_the_alias_of_the_system_unless_that_has_no_upright_face() {
+        let db = |faces: &[(&str, Style)]| {
+            let mut db = fontdb::Database::new();
+            for &(family, style) in faces {
+                db.push_face_info(fontdb::FaceInfo {
+                    id: fontdb::ID::dummy(),
+                    source: fontdb::Source::Binary(Arc::new([])),
+                    index: 0,
+                    families: vec![(family.to_owned(), fontdb::Language::English_UnitedStates)],
+                    post_script_name: family.replace(' ', ""),
+                    style,
+                    weight: Weight::NORMAL,
+                    stretch: fontdb::Stretch::Normal,
+                    monospaced: true,
+                });
+            }
+            db
+        };
+        let (upright, oblique) = (Style::Normal, Style::Oblique);
+        let all = db(&[
+            ("DejaVu Sans Mono", oblique),
+            ("DejaVu Sans Mono", upright),
+            ("Hack", upright),
+            ("Slanted", oblique),
+        ]);
+        assert_eq!(upright_monospace(&all, "Hack").unwrap(), "Hack");
+        for alias in ["Slanted", "Not Installed"] {
+            assert_eq!(upright_monospace(&all, alias).unwrap(), "DejaVu Sans Mono");
+        }
+        let other = db(&[("Noto Color Emoji", upright), ("Hack", upright)]);
+        assert_eq!(upright_monospace(&other, "Not Installed").unwrap(), "Hack");
+        assert_eq!(upright_monospace(&db(&[]), "Hack"), None);
+    }
+
+    #[test]
+    fn sprites_and_glyphs_share_the_atlas_and_are_rasterized_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DRAWN: AtomicUsize = AtomicUsize::new(0);
+        let square = |side: u16, is_color: bool| {
+            move || {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                let (side, bpp) = (u32::from(side), if is_color { 4 } else { 1 });
+                Raster {
+                    width: side,
+                    height: side,
+                    left: 0,
+                    top: 0,
+                    is_color,
+                    data: vec![0xff; (side * side * bpp) as usize],
+                }
+            }
+        };
+        let sprite = |id, size_px| SpriteKey { id, size_px };
+        let (mut ts, mut atlas) = (TextSystem::default(), Atlas::default());
+        let mut text = Buffer::new(&mut ts.fonts, Metrics::new(15.0, 22.0));
+        text.set_text("a", &Attrs::new(), Shaping::Advanced, None);
+        text.shape_until_scroll(&mut ts.fonts, false);
+        let (tint, clip) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 99.0, 99.0]);
+        for frame in 0..2 {
+            ts.queue_sprite(3, sprite(1, 16), [5.4, 6.6], tint, clip, square(16, false));
+            ts.queue_sprite(0, sprite(1, 16), [0.0, 0.0], tint, clip, square(16, false));
+            ts.queue_sprite(0, sprite(1, 24), [0.0, 0.0], tint, clip, square(24, false));
+            ts.queue_sprite(1, sprite(2, 16), [0.0, 0.0], tint, clip, square(16, true));
+            ts.queue_layer(3, &text, 1.0, tint, clip, |_, _| (0.0, 0.0));
+            let layers = ts.resolve_layers(&mut atlas);
+            assert_eq!(
+                layers.iter().map(Vec::len).collect::<Vec<_>>(),
+                [2, 1, 0, 2]
+            );
+            let [icon, glyph] = layers[3][..] else {
+                unreachable!()
+            };
+            assert_eq!((icon.pos, icon.size), ([5.0, 7.0], [16.0; 2]));
+            assert_eq!((icon.fg_rgba, icon.clip_rect), (tint, clip));
+            assert_eq!(icon.uv_rect, layers[0][0].uv_rect, "one key, one slot");
+            assert_ne!(icon.uv_rect, glyph.uv_rect);
+            assert_eq!(
+                layers[0][1].size, [24.0; 2],
+                "another size is another sprite"
+            );
+            assert_eq!((icon.is_color, layers[1][0].is_color), (0, 1));
+            // Three sprites and a glyph, all of the first frame.
+            assert_eq!(DRAWN.load(Ordering::Relaxed), 3);
+            assert_eq!(atlas.pending_glyphs, if frame == 0 { 4 } else { 0 });
+            atlas.clear_dirty();
+        }
+    }
+
+    #[test]
     fn offsets_and_cursors_round_trip() {
         let text = "한글\n\nab👍";
         for offset in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
@@ -403,9 +611,14 @@ mod tests {
         let mut buf = Buffer::new(&mut ts.fonts, Metrics::new(15.0, 22.0));
         buf.set_text("Hello 한글 123", &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut ts.fonts, false);
-        ts.queue(&buf, 1.0, [1.0; 4], [0.0, 0.0, 500.0, 500.0], |_, _| (0.0, 0.0));
+        ts.queue(&buf, 1.0, [1.0; 4], [0.0, 0.0, 500.0, 500.0], |_, _| {
+            (0.0, 0.0)
+        });
         let glyphs = ts.resolve(&mut atlas);
-        assert!(!glyphs.is_empty(), "atlas should still resolve visible glyphs");
+        assert!(
+            !glyphs.is_empty(),
+            "atlas should still resolve visible glyphs"
+        );
         assert!(
             ts.cache.image_cache.is_empty(),
             "SwashCache::image_cache must stay empty when Atlas owns rasterized glyphs"
